@@ -255,8 +255,13 @@ NEW_EGRESS_SLOT_SEC = 300
 # Sustained traffic that is almost all download (video, music, app updates).
 NEW_EGRESS_STREAM_MIN_RX = 20 * 1024 * 1024
 NEW_EGRESS_STREAM_RATIO = 20
-# How long a destination first rated as web use is re-checked.
-NEW_EGRESS_RECHECK_MS = 6 * 3600000
+# How long after the first web rating heavy download still counts as streaming.
+NEW_EGRESS_STREAM_MAX_MS = 6 * 3600000
+# How long a destination first rated as web use is re-checked. Longer than the
+# streaming limit, so a stream that outlasts the limit is still seen.
+NEW_EGRESS_RECHECK_MS = 12 * 3600000
+# An upload this large that exceeds the download is never web use.
+NEW_EGRESS_UPLOAD_MIN_TX = 5 * 1024 * 1024
 WEB_PORTS = {80, 443}
 
 STANDARD_EGRESS_PORTS = {53, 80, 123, 443, 853}
@@ -782,16 +787,19 @@ def push_to_goosewatch(events: list[dict], metadata: dict) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def is_web_use(sig: DestBeaconSignals) -> bool:
+def is_web_use(sig: DestBeaconSignals, allow_streaming: bool = True) -> bool:
     """
     True when flows to a new destination look like opening a website or
     streaming: a named domain, web ports only, and either activity in fewer than
-    NEW_EGRESS_MIN_SLOTS five-minute slots or traffic that is almost all download.
-    Missing byte counts never look like streaming.
+    NEW_EGRESS_MIN_SLOTS five-minute slots or, while allow_streaming is set, traffic
+    that is almost all download. Mostly-upload traffic is never web use, and missing
+    byte counts never look like streaming.
     """
     if is_public_ip(sig.dest) or not sig.flow_ports or not sig.flow_ports <= WEB_PORTS:
         return False
-    if sig.rx_bytes >= max(NEW_EGRESS_STREAM_MIN_RX, sig.tx_bytes * NEW_EGRESS_STREAM_RATIO):
+    if sig.tx_bytes >= NEW_EGRESS_UPLOAD_MIN_TX and sig.tx_bytes > sig.rx_bytes:
+        return False
+    if allow_streaming and sig.rx_bytes >= max(NEW_EGRESS_STREAM_MIN_RX, sig.tx_bytes * NEW_EGRESS_STREAM_RATIO):
         return True
     slots = {int(t // NEW_EGRESS_SLOT_SEC) for t in sig.flow_timestamps}
     return len(slots) < NEW_EGRESS_MIN_SLOTS
@@ -1000,7 +1008,8 @@ def run_scan(dry_run: bool = False) -> int:
     # pairs with sustained outbound activity or a large upload. Only evaluated
     # once the baseline is warm, and deduplicated per pair per 6h.
     # Web use is MEDIUM instead of HIGH, and stays under re-check so it still
-    # becomes HIGH if the traffic turns into sustained egress or a large upload.
+    # becomes HIGH if the traffic turns into sustained egress, streams for longer
+    # than NEW_EGRESS_STREAM_MAX_MS, or uploads a lot.
     egress_seen: dict = state.get("egress_emitted") or {}
     egress_web: dict = {
         k: v for k, v in (state.get("egress_web") or {}).items()
@@ -1023,7 +1032,10 @@ def run_scan(dry_run: bool = False) -> int:
                 continue
             if now_ms - int(egress_seen.get(dedupe_key, 0)) < 6 * 3600000:
                 continue
-            web_use = not large and is_web_use(sig)
+            first_web_ms = int(egress_web.get(dedupe_key, now_ms))
+            web_use = not large and is_web_use(
+                sig, allow_streaming=now_ms - first_web_ms < NEW_EGRESS_STREAM_MAX_MS
+            )
             if web_use:
                 if dedupe_key in egress_web:
                     continue

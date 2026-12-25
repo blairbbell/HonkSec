@@ -88,8 +88,21 @@ class NewDestination(unittest.TestCase):
         # Same destination later uploads as much as it downloads.
         self.assertEqual(self.scan(steady, rx=30 * mib, tx=30 * mib), [self.SUSTAINED])
 
+    def test_streaming_past_the_limit_becomes_high_once(self) -> None:
+        mib, steady, pair = 1024 * 1024, [1, 6, 11, 16, 21] * 5, f"{DEVICE}|new.example"
+        stream = {"rx": 200 * mib, "tx": 2 * mib}
+        self.assertEqual(self.scan(steady, **stream), [self.WEB])
+        self.state["seen"][pair]["first"] -= 7 * 3600
+        rated = self.state["egress_web"][pair]
+        self.state["egress_web"][pair] = rated - 5 * 3600000
+        self.assertEqual(self.scan(steady, **stream), [])
+        self.state["egress_web"][pair] = rated - 7 * 3600000
+        self.assertEqual(self.scan([1] * 25, **stream), [])  # a short visit is still web use
+        self.assertEqual(self.scan(steady, **stream), [self.SUSTAINED])
+        self.assertEqual(self.scan(steady, **stream), [])
+
     def test_risky_bursts_stay_high(self) -> None:
-        for kw in ({"dest": PUBLIC_IP}, {"port": 4444}, {"tx": 60 * 1024 * 1024}):
+        for kw in ({"dest": PUBLIC_IP}, {"port": 4444}, {"tx": 60 * 1024 * 1024}, {"tx": 10 * 1024 * 1024}):
             self.state = {"runs": 5, "seen": {}}
             self.assertEqual(self.scan([1] * 25, **kw), [self.SUSTAINED], kw)
 
