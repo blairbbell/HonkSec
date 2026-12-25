@@ -18,8 +18,8 @@ Purpose:
     3. Every lookup returns a DeviceVerdict with:
          - verdict:         "learning" | "nominal" | "drift" | "unknown"
          - verdict_code:    0=unknown, 1=learning, 2=nominal, 3=drift
-         - baseline_frozen: bool (True ONLY when maturity=="FROZEN" and
-                            baseline_frozen==1)
+         - baseline_frozen: bool (True ONLY when baseline_frozen==1 and
+                            maturity is "ESTABLISHED" or "FROZEN")
          - stale:           bool (True when age_sec > max_age_sec or missing)
          - age_sec:         int  (seconds since last BirdBrain evaluation)
          - confidence:      int  (0..100; 0 when unknown or stale)
@@ -72,6 +72,10 @@ VERDICT_TO_CODE: dict[str, int] = {
     VERDICT_NOMINAL: 2,
     VERDICT_DRIFT: 3,
 }
+
+# Maturity labels that can carry a frozen baseline. birdbrain.py and GooseWatch
+# store "ESTABLISHED" when they set baseline_frozen=1; "FROZEN" is also accepted.
+FROZEN_MATURITIES = frozenset({"ESTABLISHED", "FROZEN"})
 
 # Event codes / flags that represent protected high-signal indicators
 # (honeypot hits, persistence tampering, credential access, threat intel).
@@ -252,7 +256,7 @@ def compute_verdict_record(
 
     maturity = str(row.get("maturity") or "LEARNING").strip().upper()
     frozen_flag = int(row.get("baseline_frozen") or 0) == 1
-    baseline_frozen = bool(frozen_flag and maturity == "FROZEN")
+    baseline_frozen = bool(frozen_flag and maturity in FROZEN_MATURITIES)
 
     days_observed = max(0, int(row.get("days_observed") or 0))
     dev_score = max(0, min(100, int(row.get("live_deviation_score") or 0)))
@@ -327,7 +331,7 @@ def build_verdicts_document(
     """Build the complete schema_version=1 verdicts document from profile rows."""
     ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     by_key: dict[str, dict[str, Any]] = {}
-    ip_to_key: dict[str, str] = {}
+    ip_owners: dict[str, set[str]] = {}
     mac_to_key: dict[str, str] = {}
     counts = {
         VERDICT_LEARNING: 0,
@@ -348,10 +352,12 @@ def build_verdicts_document(
             counts["frozen"] += 1
         if rec["host_mac"]:
             mac_to_key[rec["host_mac"]] = pkey
-        for ip in rec["observed_ips"]:
-            ip_to_key[ip] = pkey
-        if rec["host_ip"]:
-            ip_to_key[rec["host_ip"]] = pkey
+        for ip in rec["observed_ips"]:  # includes host_ip
+            ip_owners.setdefault(ip, set()).add(pkey)
+
+    # An address that several devices have used does not identify one of them.
+    # Leave it out, so an IP-only lookup is unknown and the event alerts.
+    ip_to_key = {ip: next(iter(keys)) for ip, keys in ip_owners.items() if len(keys) == 1}
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -457,6 +463,13 @@ class VerdictStore:
             return self._mac_to_key[mac_l]
         if mac_l and mac_l in self._by_key:
             return mac_l
+        key = self._resolve_address(ip_s, ent_s, ent_l)
+        # The address belongs to a different MAC, so this is not that device.
+        known_mac = str((self._by_key.get(key) or {}).get("host_mac") or "")
+        return "" if mac_l and known_mac and known_mac != mac_l else key
+
+    def _resolve_address(self, ip_s: str, ent_s: str, ent_l: str) -> str:
+        """Profile key for an IP or entity name, or '' when unknown."""
         if ip_s and ip_s in self._ip_to_key:
             return self._ip_to_key[ip_s]
         if ip_s and ip_s.lower() in self._by_key:

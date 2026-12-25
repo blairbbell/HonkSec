@@ -44,7 +44,7 @@ bazel build //:birdbrain-audit
 
 At the end of each run, BirdBrain atomically publishes a small read-only snapshot of its per-device verdicts (`sensor/birdbrain_verdict.py`, schema_version 1) to `BIRDBRAIN_VERDICTS_PATH` (default `/var/lib/honksec/birdbrain/verdicts.json`). Publishing is fail-safe: an error is logged and never aborts BirdBrain.
 
-Each verdict is `learning`, `nominal`, `drift`, or `unknown`, with a frozen flag (true only when the baseline is FROZEN), a stale flag (older than `BIRDBRAIN_VERDICT_MAX_AGE_SEC`, default 6 hours), and a confidence value. Consumers look devices up by MAC first, then IP. If the file is missing, unreadable, malformed, or stale, lookups return `unknown` and stale, so consumers behave exactly as in Phase 1.
+Each verdict is `learning`, `nominal`, `drift`, or `unknown`, with a frozen flag (true only when `baseline_frozen` is 1 and the profile is `ESTABLISHED`), a stale flag (older than `BIRDBRAIN_VERDICT_MAX_AGE_SEC`, default 6 hours), and a confidence value. Consumers look devices up by MAC first, then IP. An IP that several devices have used, or that belongs to a different MAC than the event's, resolves to `unknown`. If the file is missing, unreadable, malformed, or stale, lookups return `unknown` and stale, so consumers behave exactly as in Phase 1.
 
 BirdBrain also skips GooseLane rows with `dst_port = -2` (direction unknown), because their source/destination order is only a canonical ordering and must not teach either device a peer.
 
@@ -80,6 +80,7 @@ The rule runs inside BirdBrain's existing pass, reads local SQLite files only, a
 BB_RATTLE_BIN=/path/to/birdbrain-audit python3 birdbrain/tests/test_birdbrain_false_alarms.py
 BB_RATTLE_BIN=/path/to/birdbrain-audit python3 birdbrain/tests/test_birdbrain_admin_probe.py
 python3 henhouse/tests/test_henhouse_false_alarms.py
+python3 birdbrain/tests/test_birdbrain_verdict_frozen.py
 ```
 
 The tests use temporary databases, synthetic devices, and generic RFC 1918 example addresses (`172.31.86.0/24`, `172.22.88.0/24`). Documentation addresses appear only in the cases that check they are ignored.
