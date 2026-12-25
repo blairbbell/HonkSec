@@ -103,7 +103,7 @@ Site-specific addresses are configured, never hard-coded:
 ## Phase 2: BirdBrain verdict correlation and GooseLane reply folding
 
 - **BirdBrain** publishes a read-only `verdicts.json` snapshot of per-device verdicts (`birdbrain/sensor/birdbrain_verdict.py`).
-- **honksec-dedup 2.0.0** can quiet a LOW/MEDIUM event from a non-protected source when that device has a FROZEN, fresh NOMINAL verdict. Quieted events are kept as evidence and never change repeat-group state.
+- **honksec-dedup 2.0.0** can quiet a LOW/MEDIUM event from a non-protected source when that device has a FROZEN, fresh NOMINAL verdict. Quieted events are kept as evidence and sent once per 6 hours as known noise, so GooseChain can still corroborate them.
 - **GooseChain / goosechain-audit 4.1.0** applies the same nominal quieting, but never quiets an incident that two or more tools agree on. Drift raises confidence. Missing, stale, or corrupt verdicts behave as in Phase 1.
 - **GooseLane 1.1.0** folds reply traffic into the original connection direction and service port, with bounded labelled rows for ambiguous or unknown directions.
 

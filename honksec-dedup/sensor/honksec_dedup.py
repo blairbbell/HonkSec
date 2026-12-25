@@ -35,6 +35,11 @@ BIRDBRAIN_VERDICTS_PATH = os.environ.get(
 # fail-safe columns and nothing is ever quieted.
 ENABLE_PHASE2 = os.environ.get("HONKSEC_DEDUP_PHASE2", "1") != "0"
 
+# noise_reason on events quieted by a NOMINAL verdict. They are still sent to
+# GooseWatch, marked as known noise, so GooseChain can corroborate them with other
+# plugins. goosechain.py and gooseintel.py match on this exact value.
+NOMINAL_NOISE_REASON = "birdbrain-nominal"
+
 SEV_NAME_TO_RANK = {"INFO": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "VERY_HIGH": 3, "CRITICAL": 4}
 
 
@@ -111,7 +116,33 @@ def _load_phase2_verdict_helpers(
         return None, None
 
 
+def _mark_quieted(ev: dict[str, Any]) -> dict[str, Any]:
+    """Copy of a quieted event marked as known noise; an existing noise reason is kept."""
+    already_noise = str(ev.get("known_noise") or 0) not in ("0", "False")
+    reason = str(ev.get("noise_reason") or "") if already_noise else ""
+    return {**ev, "known_noise": 1, "noise_reason": reason or NOMINAL_NOISE_REASON, "actionable": 0}
+
+
+def _outside_baseline(tool_id: str, ev: dict[str, Any], dev_key: str, vstore: Any) -> bool:
+    """True when the event names a LAN peer, port or site not in the device's frozen baseline."""
+    checks: list[tuple[str, str]] = []
+    if tool_id == "goosebeacon":
+        checks.append(("domain", _beacon_dest(ev)))
+    else:
+        dst, port = str(ev.get("dst_ip") or "").strip(), int(ev.get("dst_port") or 0)
+        if dst:
+            checks.append(("lan_peer", dst))
+        if port > 0:
+            checks.append(("dst_port", str(port)))
+    ident = {"ip": str(ev.get("src_ip") or ""), "mac": str(ev.get("src_mac") or ""), "entity": dev_key}
+    return any(
+        vstore.lookup(**ident, behavior_type=kind, behavior_value=value).behavior_known is not True
+        for kind, value in checks
+    )
+
+
 def _phase2_columns(
+    tool_id: str,
     ev: dict[str, Any],
     dev_key: str,
     bb_mod: Any,
@@ -128,7 +159,9 @@ def _phase2_columns(
     bb_verdict, bb_frozen, bb_stale, is_protected = 0, 0, 1, 1
     if enable_phase2 and bb_mod is not None and vstore is not None:
         try:
-            is_protected = 1 if bb_mod.is_protected_event(ev) else 0
+            # Sensors put their tool id on the payload, not on each event, so add
+            # it here; otherwise PROTECTED_SOURCE_TOOLS would never match.
+            is_protected = 1 if bb_mod.is_protected_event({**ev, "source_tool": tool_id}) else 0
             dv = vstore.lookup(
                 ip=str(ev.get("src_ip") or ""),
                 mac=str(ev.get("src_mac") or ""),
@@ -137,6 +170,10 @@ def _phase2_columns(
             bb_verdict = int(dv.verdict_code)
             bb_frozen = 1 if dv.baseline_frozen else 0
             bb_stale = 1 if dv.stale else 0
+            # A verdict can be older than the event, so it says nothing about a
+            # peer, port or site the device never used before: alert on those.
+            if bb_verdict == 2 and _outside_baseline(tool_id, ev, dev_key, vstore):
+                is_protected = 1
         except Exception:
             bb_verdict, bb_frozen, bb_stale, is_protected = 0, 0, 1, 1
     return bb_verdict, bb_frozen, bb_stale, is_protected
@@ -153,7 +190,20 @@ def extract_behavior_key(tool_id: str, ev: dict[str, Any]) -> tuple[str, str]:
         m_fail = re.search(r"failed=(\d+)", str(ev.get("message") or ""))
         auth_kind = "accepted_only" if (m_fail and int(m_fail.group(1)) == 0) else "failed_auth"
         return src, f"{code}|{dst}|{auth_kind}"
+    if tool_id == "goosebeacon":
+        # dst_ip is only a sample address: one CDN-hosted site answers from many
+        # IPs, so group on the destination GooseBeacon scored (domain or raw IP).
+        dst = _beacon_dest(ev) or dst
     return src, f"{code}|{dst}|{dport}|{flags}|{noise}"
+
+
+def _beacon_dest(ev: dict[str, Any]) -> str:
+    """Destination (domain or raw IP) that GooseBeacon scored, or '' when absent."""
+    try:
+        raw = json.loads(ev.get("raw_json") or "{}")
+    except (TypeError, ValueError):
+        return ""
+    return str(raw.get("dest") or "").strip().lower() if isinstance(raw, dict) else ""
 
 
 def ensure_repeats_db(db_path: str = DEFAULT_REPEATS_DB) -> sqlite3.Connection:
@@ -236,7 +286,12 @@ def group_events(
     verdicts_path: str | None = None,
     enable_phase2: bool = ENABLE_PHASE2,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Filter a plugin's outgoing events through 6h repeat grouping and the Phase 2 nominal-quiet gate."""
+    """
+    Filter a plugin's outgoing events through 6h repeat grouping and the Phase 2
+    nominal-quiet gate. Quieted events are returned once per window, marked as
+    known noise, so other plugins can still corroborate them; "kept" in the
+    returned counts covers only the events that alert.
+    """
     if not events:
         return [], {"kept": 0, "grouped": 0, "quieted_nominal": 0}
     bb_mod, vstore = (
@@ -248,6 +303,7 @@ def group_events(
     kept: list[dict[str, Any]] = []
     grouped_cnt = 0
     quieted_cnt = 0
+    alerting_cnt = 0
     try:
         ordered = sorted(events, key=lambda e: int(e.get("ts_ms") or int(time.time() * 1000)))
         for idx, ev in enumerate(ordered):
@@ -269,7 +325,7 @@ def group_events(
                 same_beh = 1 if prev_beh == beh_sig else 0
             # Phase 2 BirdBrain columns for this event (fail-safe: stale + protected).
             bb_verdict, bb_frozen, bb_stale, is_protected = _phase2_columns(
-                ev, dev_key, bb_mod, vstore, enable_phase2
+                tool_id, ev, dev_key, bb_mod, vstore, enable_phase2
             )
             tsv_row = _build_dedup_row(
                 idx, sev, prev_sev, within_win, same_beh, is_first, cur_cnt,
@@ -277,8 +333,19 @@ def group_events(
             )
             verdict = decide_via_rattle([tsv_row]).get(str(idx), {})
             if verdict.get("quiet_nominal"):
-                # Evidence only: record it, do not return it, and leave the
-                # repeat-group state unchanged.
+                # Record it as evidence and leave the alerting repeat group
+                # unchanged. The first one per window is still returned, marked
+                # as known noise, tracked under its own group key.
+                qkey = f"nominal|{gkey}"
+                sent = conn.execute(
+                    "SELECT first_seen_ms, severity_rank FROM repeat_groups WHERE group_key = ?", (qkey,)
+                ).fetchone()
+                if sent is None or not 0 <= ts_ms - int(sent[0]) <= window_ms or sev > int(sent[1]):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO repeat_groups (group_key, source_tool, kept_event_id, device_key, behavior_sig, severity_rank, first_seen_ms, last_seen_ms, repeat_count) VALUES (?,?,?,?,?,?,?,?,1)",
+                        (qkey, tool_id, ev_id, dev_key, beh_sig, sev, ts_ms, ts_ms),
+                    )
+                    kept.append(_mark_quieted(ev))
                 raw_payload = ev.get("raw_json") if isinstance(ev.get("raw_json"), str) else json.dumps(ev, sort_keys=True)
                 conn.execute(
                     "INSERT INTO repeat_evidence (group_key, kept_event_id, ts_ms, source_tool, event_code, severity_rank, title, raw_json) VALUES (?,?,?,?,?,?,?,?)",
@@ -304,6 +371,7 @@ def group_events(
                     )
                     conn.commit()
                 kept.append(ev)
+                alerting_cnt += 1
     finally:
         conn.close()
-    return kept, {"kept": len(kept), "grouped": grouped_cnt, "quieted_nominal": quieted_cnt}
+    return kept, {"kept": alerting_cnt, "grouped": grouped_cnt, "quieted_nominal": quieted_cnt}
