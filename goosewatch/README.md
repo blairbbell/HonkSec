@@ -84,7 +84,7 @@ Evaluated in this order for each event:
 1. **User suppression rules** created from the web UI (match on source MAC/IP, kind, destination port, policy name).
 2. **Scanner awareness:** IPS events sourced from `SCANNER_IPS` / `SCANNER_MACS` are tagged `greenbone-scan` (known noise) **only** inside `SCANNER_WINDOW` or while `SCANNER_RUNNING_CMD` reports a scan running. The same scanner host probing outside its window stays un-suppressed.
 3. **IoT isolation blocks:** firewall/flow blocks sourced from a VLAN in `IOT_VLANS` that match an isolation policy name and target a non-lateral port are tagged `iot-isolation-block`.
-4. **Blocked Internet sweeps:** a port sweep from a public address that the gateway blocked is tagged `blocked-wan-sweep`. Honeypot hits, IPS events, and sweeps from LAN devices are never tagged by this rule.
+4. **Blocked Internet sweeps:** an inbound port sweep from a public address that the gateway blocked is tagged `blocked-wan-sweep`. Honeypot hits, IPS events, and sweeps from LAN devices are never tagged by this rule.
 
 WAN-inbound sources are additionally checked against `CROWDSEC_CMD` output (CrowdSec decisions JSON) so the UI shows whether CrowdSec already blocked them.
 

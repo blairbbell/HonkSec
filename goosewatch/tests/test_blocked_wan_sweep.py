@@ -41,7 +41,8 @@ PUBLIC_IP = "198.51.100.7"  # is_private_ip is patched: Python treats documentat
 
 class CollectorSweeps(unittest.TestCase):
     def noise(self, **kw) -> tuple[int, str]:
-        ev = {"event_code": "FLOW_BLOCKED", "kind": "flow", "port_sweep": 1, "src_ip": PUBLIC_IP, "ts_ms": NOW, **kw}
+        ev = {"event_code": "FLOW_BLOCKED", "kind": "flow", "port_sweep": 1, "wan_inbound": 1,
+              "src_ip": PUBLIC_IP, "ts_ms": NOW, **kw}
         with mock.patch.object(collector, "is_private_ip", lambda ip: ip != PUBLIC_IP):
             return collector.evaluate_noise(ev, [], False, NOW)
 
@@ -49,6 +50,8 @@ class CollectorSweeps(unittest.TestCase):
         self.assertEqual(self.noise(), (1, "blocked-wan-sweep"))
         for kw in (
             {"src_ip": DEVICE},
+            {"src_ip": DEVICE, "wan_inbound": 0},
+            {"wan_inbound": 0},
             {"src_ip": ""},
             {"kind": "honeypot", "event_code": "HONEYPOT_FLOW_HIT"},
             {"kind": "ips", "event_code": "IPS_FLOW_BLOCKED"},

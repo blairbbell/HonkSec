@@ -1242,7 +1242,7 @@ def evaluate_noise(
       3. Routine IoT isolation firewall blocks (configured IOT_VLANS -> other
          LANs / gateway blocked by an expected segmentation policy on
          non-lateral ports).
-      4. Port sweeps from the Internet that the gateway blocked (traffic-flows
+      4. Inbound port sweeps from the Internet that the gateway blocked (traffic-flows
          only returns blocked flows). Honeypot and IPS events never match.
     """
     rule_hit = matches_suppression(ev, rules)
@@ -1265,6 +1265,7 @@ def evaluate_noise(
     if (
         ev.get("event_code") == "FLOW_BLOCKED"
         and ev.get("port_sweep")
+        and ev.get("wan_inbound")
         and ev.get("src_ip")
         and not is_private_ip(ev["src_ip"])
     ):
