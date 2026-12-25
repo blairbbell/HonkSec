@@ -247,6 +247,23 @@ IOT_VLAN_ID = _env_int("GOOSEBEACON_IOT_VLAN", "0")
 IOT_SUBNET_PREFIX = os.environ.get("GOOSEBEACON_IOT_PREFIX", "").strip()
 UNIFI_MAX_PAGES = int(os.environ.get("GOOSEBEACON_UNIFI_MAX_PAGES", "15"))
 
+# New-destination egress: flows to one new destination in the window, and the
+# number of separate 5-minute slots they must fall in to count as sustained.
+NEW_EGRESS_MIN_FLOWS = 20
+NEW_EGRESS_MIN_SLOTS = 3
+NEW_EGRESS_SLOT_SEC = 300
+# Sustained traffic that is almost all download (video, music, app updates).
+NEW_EGRESS_STREAM_MIN_RX = 20 * 1024 * 1024
+NEW_EGRESS_STREAM_RATIO = 20
+# How long after the first web rating heavy download still counts as streaming.
+NEW_EGRESS_STREAM_MAX_MS = 6 * 3600000
+# How long a destination first rated as web use is re-checked. Longer than the
+# streaming limit, so a stream that outlasts the limit is still seen.
+NEW_EGRESS_RECHECK_MS = 12 * 3600000
+# An upload this large that exceeds the download is never web use.
+NEW_EGRESS_UPLOAD_MIN_TX = 5 * 1024 * 1024
+WEB_PORTS = {80, 443}
+
 STANDARD_EGRESS_PORTS = {53, 80, 123, 443, 853}
 
 # Routine cloud telemetry, CDN, NTP, OS update, and common homelab SaaS suffixes
@@ -320,6 +337,7 @@ class DestBeaconSignals:
     sample_dst_port: int = 0
     sample_proto: str = ""
     src_vlan: int = 0
+    flow_ports: set[int] = field(default_factory=set)
 
 
 def log(msg: str) -> None:
@@ -673,6 +691,7 @@ def collect_unifi_flow_signals(
             dst_port = int(dst.get("port") or 0)
             if dst_port:
                 sig.sample_dst_port = dst_port
+            sig.flow_ports.add(dst_port)
             proto = str(item.get("protocol") or "").upper()
             if proto:
                 sig.sample_proto = proto
@@ -766,6 +785,24 @@ def push_to_goosewatch(events: list[dict], metadata: dict) -> dict:
     )
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def is_web_use(sig: DestBeaconSignals, allow_streaming: bool = True) -> bool:
+    """
+    True when flows to a new destination look like opening a website or
+    streaming: a named domain, web ports only, and either activity in fewer than
+    NEW_EGRESS_MIN_SLOTS five-minute slots or, while allow_streaming is set, traffic
+    that is almost all download. Mostly-upload traffic is never web use, and missing
+    byte counts never look like streaming.
+    """
+    if is_public_ip(sig.dest) or not sig.flow_ports or not sig.flow_ports <= WEB_PORTS:
+        return False
+    if sig.tx_bytes >= NEW_EGRESS_UPLOAD_MIN_TX and sig.tx_bytes > sig.rx_bytes:
+        return False
+    if allow_streaming and sig.rx_bytes >= max(NEW_EGRESS_STREAM_MIN_RX, sig.tx_bytes * NEW_EGRESS_STREAM_RATIO):
+        return True
+    slots = {int(t // NEW_EGRESS_SLOT_SEC) for t in sig.flow_timestamps}
+    return len(slots) < NEW_EGRESS_MIN_SLOTS
 
 
 def run_scan(dry_run: bool = False) -> int:
@@ -970,36 +1007,58 @@ def run_scan(dry_run: bool = False) -> int:
     # v1.1.0 high-signal: previously unseen (client, external destination)
     # pairs with sustained outbound activity or a large upload. Only evaluated
     # once the baseline is warm, and deduplicated per pair per 6h.
+    # Web use is MEDIUM instead of HIGH, and stays under re-check so it still
+    # becomes HIGH if the traffic turns into sustained egress, streams for longer
+    # than NEW_EGRESS_STREAM_MAX_MS, or uploads a lot.
     egress_seen: dict = state.get("egress_emitted") or {}
+    egress_web: dict = {
+        k: v for k, v in (state.get("egress_web") or {}).items()
+        if now_ms - int(v) < NEW_EGRESS_RECHECK_MS
+    }
     if baseline_warm:
         for (src_ip, dest), sig in sorted(signals.items()):
             if is_known_telemetry_domain(dest):
                 continue
             first_seen = int((seen_map.get(f"{src_ip}|{dest}") or {}).get("first", now_sec))
-            # Pair must be new in this window (first observation within window).
-            if first_seen < since_sec_for_egress:
+            dedupe_key = f"{src_ip}|{dest}"
+            # Pair must be new in this window, or recent web use under re-check.
+            if first_seen < since_sec_for_egress and dedupe_key not in egress_web:
                 continue
             flows = int(sig.flow_count)
             upload_mb = sig.tx_bytes / (1024.0 * 1024.0)
-            sustained = flows >= 20
+            sustained = flows >= NEW_EGRESS_MIN_FLOWS
             large = upload_mb >= 50.0
             if not (sustained or large):
                 continue
-            dedupe_key = f"{src_ip}|{dest}"
             if now_ms - int(egress_seen.get(dedupe_key, 0)) < 6 * 3600000:
                 continue
-            egress_seen[dedupe_key] = now_ms
+            first_web_ms = int(egress_web.get(dedupe_key, now_ms))
+            web_use = not large and is_web_use(
+                sig, allow_streaming=now_ms - first_web_ms < NEW_EGRESS_STREAM_MAX_MS
+            )
+            if web_use:
+                if dedupe_key in egress_web:
+                    continue
+                egress_web[dedupe_key] = now_ms
+            else:
+                egress_seen[dedupe_key] = now_ms
+                egress_web.pop(dedupe_key, None)
             client = clients_by_ip.get(src_ip) or {}
             dev_label = client.get("name") or client.get("hostname") or src_ip
-            code = "GOOSEBEACON_NEW_SUSTAINED_EGRESS" if sustained else "GOOSEBEACON_NEW_EGRESS_VOLUME"
+            if web_use:
+                code, pace = "GOOSEBEACON_NEW_WEB_DEST", "web "
+            elif sustained:
+                code, pace = "GOOSEBEACON_NEW_SUSTAINED_EGRESS", "sustained "
+            else:
+                code, pace = "GOOSEBEACON_NEW_EGRESS_VOLUME", ""
             ingest_events.append({
-                "event_id": f"goosebeacon:hs:{dedupe_key}:{now_ms // 21600000}",
+                "event_id": f"goosebeacon:{'web' if web_use else 'hs'}:{dedupe_key}:{now_ms // 21600000}",
                 "ts_ms": now_ms,
                 "kind": "beacon",
                 "event_code": code,
-                "title": f"GooseBeacon high-signal: new external destination {dest} from {dev_label}",
+                "title": f"GooseBeacon{'' if web_use else ' high-signal'}: new external destination {dest} from {dev_label}",
                 "message": (
-                    f"{dev_label} ({src_ip}) opened {'sustained ' if sustained else ''}outbound traffic "
+                    f"{dev_label} ({src_ip}) opened {pace}outbound traffic "
                     f"to brand-new external destination {dest}: flows={flows}, upload={upload_mb:.1f}MiB "
                     f"in {WINDOW_MINUTES}m."
                 ),
@@ -1008,16 +1067,17 @@ def run_scan(dry_run: bool = False) -> int:
                 "src_name": dev_label,
                 "dst_ip": sig.sample_dst_ip or dest,
                 "dst_port": sig.sample_dst_port,
-                "risk_code": 3,
-                "risk_label": "HIGH",
-                "flags_csv": "high_signal,new-sustained-egress",
-                "actionable": 1,
+                "risk_code": 2 if web_use else 3,
+                "risk_label": "MEDIUM" if web_use else "HIGH",
+                "flags_csv": "new-web-dest" if web_use else "high_signal,new-sustained-egress",
+                "actionable": 0 if web_use else 1,
                 "known_noise": 0,
-                "raw_json": json.dumps({"high_signal": True, "dest": dest, "flows": flows}),
+                "raw_json": json.dumps({"high_signal": not web_use, "dest": dest, "flows": flows}),
             })
     state["egress_emitted"] = {
         k: v for k, v in egress_seen.items() if now_ms - int(v) < 48 * 3600000
     }
+    state["egress_web"] = egress_web
     if not dry_run:
         save_state(state)
 

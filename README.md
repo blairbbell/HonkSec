@@ -93,7 +93,9 @@ high-signal detectors:
   admin-port probes and east-west admin access from IoT/guest segments
   (GooseEye), new WAN forwards, UPnP leases and Funnel/Serve routes
   (GooseEdge), and `GOOSEBEACON_NEW_SUSTAINED_EGRESS` /
-  `GOOSEBEACON_NEW_EGRESS_VOLUME`.
+  `GOOSEBEACON_NEW_EGRESS_VOLUME`. Opening a website or streaming from a new
+  named domain is `GOOSEBEACON_NEW_WEB_DEST` (MEDIUM) and becomes HIGH if it
+  turns into sustained egress or still streams after 6 hours.
 
 Site-specific addresses are configured, never hard-coded:
 `HONKSEC_INFRA_IPS`, `HONKSEC_HONEYPOT_IPS`, `HONKSEC_NON_ADMIN_PREFIXES`,
