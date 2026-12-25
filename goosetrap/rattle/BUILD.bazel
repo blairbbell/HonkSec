@@ -1,0 +1,19 @@
+# =============================================================================
+# File: BUILD.bazel
+# Project: goosetrap-audit (HonkSec / GooseTrap Canary & Credential-Stuffing Tripwire)
+# Purpose:
+#   Top-level Bazel build target for the goosetrap-audit CLI binary.
+#   Compiles src/main.rt with -O3 optimizations linked against the formally
+#   verified //core:goosetrap_audit_core library and the Rattle stdlib.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "goosetrap_audit",
+    o3 = True,
+    deps = [
+        "//core:goosetrap_audit_core",
+        "@rattle//library/std",
+    ],
+)

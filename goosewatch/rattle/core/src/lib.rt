@@ -1,0 +1,158 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: honeypot-audit (Rattle UniFi Honeypot & Security Analyzer)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) risk classification
+//!   core for UniFi honeypot hits, IPS alerts, firewall blocks, and blocked
+//!   traffic flows.
+//! 
+//! Security & Verification Invariants:
+//!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop
+//!     indefinitely on any possible input.
+//!   - Every public function carries AnTT ensures postconditions verified at
+//!     compile time against core/specs/Lib.antt with ZERO axioms.
+//!   - Flags bitmask is proved <= 255 (exact 8-bit sum with no overflow).
+//!   - Risk level is proved <= 4 (always a valid RISK_* level).
+//!   - Honeypot hits from unknown devices can never be downgraded by known_noise.
+//!   - Actionable predicate is proved equivalent to risk >= RISK_HIGH (3).
+//! ============================================================================
+
+#![total]
+
+/// Event kind constants matching the TSV wire protocol and SQLite schema.
+pub const KIND_UNKNOWN: u8 = 0;
+pub const KIND_HONEYPOT: u8 = 1;
+pub const KIND_IPS: u8 = 2;
+pub const KIND_FIREWALL: u8 = 3;
+pub const KIND_FLOW: u8 = 4;
+
+/// Risk level constants (proved bounded in 0..=4).
+pub const RISK_INFO: u8 = 0;
+pub const RISK_LOW: u8 = 1;
+pub const RISK_MEDIUM: u8 = 2;
+pub const RISK_HIGH: u8 = 3;
+pub const RISK_CRITICAL: u8 = 4;
+
+/// 8-bit risk factor bitmask constants.
+pub const FLAG_HONEYPOT_HIT: u8 = 1;
+pub const FLAG_CROSS_VLAN: u8 = 2;
+pub const FLAG_LATERAL_PORT: u8 = 4;
+pub const FLAG_WAN_INBOUND: u8 = 8;
+pub const FLAG_UNKNOWN_DEVICE: u8 = 16;
+pub const FLAG_PORT_SWEEP: u8 = 32;
+pub const FLAG_IPS_HIGH_SEV: u8 = 64;
+pub const FLAG_KNOWN_NOISE: u8 = 128;
+
+/// Returns true iff port is a sensitive lateral-movement, remote-access,
+/// database, or container-admin port (FTP, SSH, Telnet, MSRPC, NetBIOS, SMB,
+/// MSSQL, Docker, MySQL, RDP, PostgreSQL, VNC, Redis, HTTP/HTTPS-Alt).
+pub fn classify_port_sensitivity(port: u16) -> bool
+    ensures { result ≡ specs.is_lateral_port port }
+{
+    port == 21
+        || port == 22
+        || port == 23
+        || port == 135
+        || port == 139
+        || port == 445
+        || port == 1433
+        || port == 2375
+        || port == 3306
+        || port == 3389
+        || port == 5432
+        || port == 5900
+        || port == 6379
+        || port == 8080
+        || port == 8443
+}
+
+/// Returns true iff both source and destination VLANs are known (non-zero)
+/// and differ, indicating a cross-VLAN probe or lateral boundary crossing.
+pub fn is_cross_vlan(src_vlan: u16, dst_vlan: u16) -> bool
+    ensures { result ≡ specs.cross_vlan src_vlan dst_vlan }
+{
+    src_vlan != 0 && dst_vlan != 0 && src_vlan != dst_vlan
+}
+
+/// Encodes all eight risk factors into an exact 8-bit bitmask (0..=255).
+/// Each bit corresponds to one FLAG_* constant; bit 0 is set iff kind == KIND_HONEYPOT.
+pub fn compute_flags(
+    kind: u8,
+    cross_vlan: bool,
+    lateral_port: bool,
+    wan_inbound: bool,
+    unknown_device: bool,
+    port_sweep: bool,
+    ips_high_sev: bool,
+    known_noise: bool,
+) -> u8
+    ensures { result ≡ specs.flags_mask kind cross_vlan lateral_port wan_inbound unknown_device port_sweep ips_high_sev known_noise }
+    ensures { result ≤ 255 }
+{
+    let b0: u8 = if kind == KIND_HONEYPOT { FLAG_HONEYPOT_HIT } else { 0 };
+    let b1: u8 = if cross_vlan { FLAG_CROSS_VLAN } else { 0 };
+    let b2: u8 = if lateral_port { FLAG_LATERAL_PORT } else { 0 };
+    let b3: u8 = if wan_inbound { FLAG_WAN_INBOUND } else { 0 };
+    let b4: u8 = if unknown_device { FLAG_UNKNOWN_DEVICE } else { 0 };
+    let b5: u8 = if port_sweep { FLAG_PORT_SWEEP } else { 0 };
+    let b6: u8 = if ips_high_sev { FLAG_IPS_HIGH_SEV } else { 0 };
+    let b7: u8 = if known_noise { FLAG_KNOWN_NOISE } else { 0 };
+    b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+}
+
+/// Deterministically evaluates a network security event into a risk level in
+/// {RISK_INFO=0, RISK_LOW=1, RISK_MEDIUM=2, RISK_HIGH=3, RISK_CRITICAL=4}.
+pub fn evaluate_risk(
+    kind: u8,
+    cross_vlan: bool,
+    lateral_port: bool,
+    wan_inbound: bool,
+    unknown_device: bool,
+    port_sweep: bool,
+    ips_high_sev: bool,
+    known_noise: bool,
+) -> u8
+    ensures { result ≡ specs.risk_level kind cross_vlan lateral_port wan_inbound unknown_device port_sweep ips_high_sev known_noise }
+    ensures { result ≤ 4 }
+{
+    let _ = wan_inbound;
+    if kind == KIND_HONEYPOT {
+        if known_noise && !unknown_device {
+            RISK_LOW
+        } else if unknown_device || cross_vlan || port_sweep {
+            RISK_CRITICAL
+        } else {
+            RISK_HIGH
+        }
+    } else if known_noise {
+        RISK_INFO
+    } else if kind == KIND_IPS {
+        if ips_high_sev && (cross_vlan || lateral_port || port_sweep) {
+            RISK_CRITICAL
+        } else if ips_high_sev || port_sweep {
+            RISK_HIGH
+        } else {
+            RISK_MEDIUM
+        }
+    } else if kind == KIND_FIREWALL || kind == KIND_FLOW {
+        if (cross_vlan && lateral_port) || port_sweep {
+            RISK_HIGH
+        } else if cross_vlan || lateral_port {
+            RISK_MEDIUM
+        } else {
+            RISK_LOW
+        }
+    } else if port_sweep || (cross_vlan && lateral_port) {
+        RISK_MEDIUM
+    } else {
+        RISK_INFO
+    }
+}
+
+/// Returns true iff risk is actionable (RISK_HIGH=3 or RISK_CRITICAL=4).
+pub fn is_actionable(risk: u8) -> bool
+    ensures { result ≡ specs.actionable risk }
+    ensures { (result ≡ true) ↔ (risk ≥ 3) }
+{
+    risk >= RISK_HIGH
+}

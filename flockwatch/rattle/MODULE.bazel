@@ -1,0 +1,17 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: flockwatch-audit (HonkSec / FlockWatch Performance & Self-Heal Core)
+# Purpose:
+#   Bazel Bzlmod root module definition for flockwatch-audit. Declares the
+#   local Rattle toolchain dependency so both the formally verified #![total]
+#   core (//core:flockwatch_audit_core) and the CLI binary (//:flockwatch-audit)
+#   build fully offline against the local Rattle checkout with zero network calls.
+# =============================================================================
+
+"""flockwatch-audit: formally verified HonkSec performance, hang, and retry-loop classifier in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../../rattle/rattle",
+)

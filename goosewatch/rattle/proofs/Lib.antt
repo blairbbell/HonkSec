@@ -1,0 +1,11 @@
+-- =============================================================================
+-- File: proofs/Lib.antt
+-- Project: honeypot-audit (Rattle UniFi Honeypot & Security Analyzer)
+-- Purpose:
+--   AnTT proof module for the top-level //:honeypot_audit binary target.
+-- =============================================================================
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

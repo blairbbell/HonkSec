@@ -1,0 +1,57 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: gooseverify-audit (HonkSec / GooseVerify Identity & Remote-Access Core)
+-- Purpose:
+--   AnTT formal mathematical specifications for //core:gooseverify_audit_core.
+--   Specifies critical identity/exposure escalation (new admin, Funnel, or
+--   privilege escalation), high-drift detection (new API key/node/user), and
+--   clean baseline suppression with zero axioms.
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb, eqb
+from std.Bool use Bool, true, false, cond
+
+-- Critical exposure predicate:
+-- True iff new_admin_count >= 1 OR new_funnel_exposed >= 1 OR privilege_escalated >= 1.
+abbrev pub critical_exposure : ℕ → ℕ → ℕ → Bool
+critical_exposure new_admins new_funnels priv_esc =
+  cond (leb 1 new_admins)
+    true
+    (cond (leb 1 new_funnels)
+      true
+      (leb 1 priv_esc))
+
+-- High identity/remote-access drift predicate:
+-- True iff new_api_keys >= 1 OR new_tailscale_nodes >= 1 OR new_users >= 1.
+abbrev pub high_drift : ℕ → ℕ → ℕ → Bool
+high_drift new_api_keys new_ts_nodes new_users =
+  cond (leb 1 new_api_keys)
+    true
+    (cond (leb 1 new_ts_nodes)
+      true
+      (leb 1 new_users))
+
+-- Clean baseline predicate:
+-- True iff baseline_match >= 1 AND all drift counters are zero.
+abbrev pub baseline_clean : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+baseline_clean baseline_match new_admins new_users new_api_keys new_ts_nodes new_funnels new_serves priv_esc =
+  cond (leb 1 baseline_match)
+    (cond (eqb new_admins 0)
+      (cond (eqb new_users 0)
+        (cond (eqb new_api_keys 0)
+          (cond (eqb new_ts_nodes 0)
+            (cond (eqb new_funnels 0)
+              (cond (eqb new_serves 0)
+                (eqb priv_esc 0)
+                false)
+              false)
+            false)
+          false)
+        false)
+      false)
+    false
+
+-- Alertable predicate: severity >= 2 (MEDIUM, HIGH, or CRITICAL).
+abbrev pub alertable : ℕ → Bool
+alertable severity = leb 2 severity

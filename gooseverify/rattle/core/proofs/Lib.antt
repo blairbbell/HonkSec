@@ -1,0 +1,12 @@
+-- =============================================================================
+-- File: core/proofs/Lib.antt
+-- Project: gooseverify-audit (HonkSec / GooseVerify Identity & Remote-Access Core)
+-- Purpose:
+--   AnTT proof module for //core:gooseverify_audit_core. Discharges all
+--   postconditions via the Rattle auto tactic with zero axioms and zero sorry.
+-- =============================================================================
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

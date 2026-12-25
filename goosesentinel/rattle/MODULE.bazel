@@ -1,0 +1,18 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: goosesentinel-audit (HonkSec / GooseSentinel Privilege & Persistence Watchdog)
+# Purpose:
+#   Bazel Bzlmod root module definition for goosesentinel-audit. Declares the
+#   local Rattle toolchain dependency so both the formally verified #![total]
+#   core (//core:goosesentinel_audit_core) and the CLI binary
+#   (//:goosesentinel_audit) build fully offline against the local Rattle
+#   checkout with zero network calls.
+# =============================================================================
+
+"""goosesentinel-audit: formally verified privilege & persistence risk classifier in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../../rattle/rattle",
+)

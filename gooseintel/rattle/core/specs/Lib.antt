@@ -1,0 +1,29 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: gooseintel-audit (HonkSec / GooseIntel Passive Threat-Intel Core)
+-- Purpose:
+--   AnTT formal mathematical specifications for //core:gooseintel_audit_core.
+--   Specifies the actionable severity verdict, high-risk dossier threshold,
+--   CrowdSec escalation predicate, and targeted cloud VPS predicate discharged
+--   at compile time with zero axioms.
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb
+from std.Bool use Bool, true, cond
+
+-- Actionable dossier verdict: true iff severity is HIGH (3) or CRITICAL (4).
+abbrev pub actionable : ℕ → Bool
+actionable sev = leb 3 sev
+
+-- High-risk dossier verdict: true iff deterministic risk score >= 70 (out of 100).
+abbrev pub high_risk : ℕ → Bool
+high_risk score = leb 70 score
+
+-- CrowdSec escalation predicate: CRITICAL iff in_kill_chain >= 1 OR max_event_sev >= 3.
+abbrev pub crowdsec_escalated : ℕ → ℕ → Bool
+crowdsec_escalated in_kill_chain max_event_sev = cond (leb 1 in_kill_chain) true (leb 3 max_event_sev)
+
+-- Targeted cloud VPS predicate: HIGH iff in_kill_chain >= 1 OR event_count_24h >= 5.
+abbrev pub cloud_targeted : ℕ → ℕ → Bool
+cloud_targeted in_kill_chain event_count_24h = cond (leb 1 in_kill_chain) true (leb 5 event_count_24h)

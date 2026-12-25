@@ -1,0 +1,16 @@
+# =============================================================================
+# File: core/BUILD.bazel
+# Project: cobrachicken-audit (HonkSec / CobraChicken Real-Time EDR Classifier)
+# Purpose:
+#   Bazel library target for the formally verified #![total] process-tree EDR
+#   scoring engine (//core:cobrachicken_audit_core). Verifies core/src/lib.rt
+#   against core/specs/Lib.antt and core/proofs/Lib.antt at compile time with
+#   zero axioms and zero sorry.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "cobrachicken_audit_core",
+    visibility = ["//visibility:public"],
+)

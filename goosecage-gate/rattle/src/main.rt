@@ -1,0 +1,167 @@
+#![dialect(Rust)]
+
+//! ============================================================================
+//! File: src/main.rt
+//! Project: goosecage-gate (HonkSec / GooseCage Record-Only Blocking Trial Gate)
+//! Purpose:
+//!   CLI wrapper around //core:goosecage_gate_core. Pure read-only evaluator:
+//!   no network sockets, no UniFi calls, no CrowdSec calls, no enforcement.
+//!   Reads 8-column TSV rows:
+//!     0: candidate_id       (string)
+//!     1: is_protected       (u8, 0 or 1)
+//!     2: is_lan             (u8, 0 or 1)
+//!     3: honeypot_hit       (u8, 0 or 1)
+//!     4: indep_alerts       (u32)
+//!     5: baseline_frozen    (u8, 0 or 1)
+//!     6: days_observed      (u32)
+//!     7: data_fresh         (u8, 0 or 1)
+//!   Emits one NDJSON object per line to stdout.
+//! ============================================================================
+
+use std::env;
+use std::io::{self, BufRead, Write};
+use std::process;
+
+const VERSION: &str = "1.0.0";
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn build_reasons(
+    is_protected: u8,
+    is_lan: u8,
+    honeypot_hit: u8,
+    indep_alerts: u32,
+    baseline_frozen: u8,
+    days_observed: u32,
+    data_fresh: u8,
+    would_block: bool,
+    missing_frozen_only: bool,
+) -> String {
+    let mut reasons: Vec<&'static str> = Vec::new();
+    if would_block {
+        reasons.push("qualified_would_block_trial");
+    } else {
+        if is_protected >= 1 {
+            reasons.push("protected_host_never_eligible");
+        }
+        if is_lan == 0 {
+            reasons.push("not_lan_device");
+        }
+        if data_fresh == 0 {
+            reasons.push("stale_or_missing_data_fail_open");
+        }
+        if honeypot_hit == 0 {
+            reasons.push("no_honeypot_hit");
+        }
+        if indep_alerts == 0 {
+            reasons.push("no_independent_strong_alert");
+        }
+        if baseline_frozen == 0 || days_observed < 7 {
+            if missing_frozen_only {
+                reasons.push("missing_frozen_baseline_only");
+            } else {
+                reasons.push("baseline_learning_or_unfrozen");
+            }
+        }
+    }
+    let mut out = String::from("[");
+    for (idx, r) in reasons.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(r);
+        out.push('"');
+    }
+    out.push(']');
+    out
+}
+
+fn main() {
+    for arg in env::args().skip(1) {
+        if arg == "--version" || arg == "-V" {
+            println!("goosecage-gate {}", VERSION);
+            process::exit(0);
+        }
+        if arg == "--help" || arg == "-h" {
+            println!("goosecage-gate {} — formally verified record-only blocking trial gate", VERSION);
+            process::exit(0);
+        }
+    }
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        let cid = cols[0];
+        let is_protected: u8 = cols[1].parse().unwrap_or(1);
+        let is_lan: u8 = cols[2].parse().unwrap_or(0);
+        let honeypot_hit: u8 = cols[3].parse().unwrap_or(0);
+        let indep_alerts: u32 = cols[4].parse().unwrap_or(0);
+        let baseline_frozen: u8 = cols[5].parse().unwrap_or(0);
+        let days_observed: u32 = cols[6].parse().unwrap_or(0);
+        let data_fresh: u8 = cols[7].parse().unwrap_or(0);
+
+        let would_block = goosecage_gate_core::is_would_block_trial(
+            is_protected, is_lan, honeypot_hit, indep_alerts,
+            baseline_frozen, days_observed, data_fresh
+        );
+        let miss_frozen = goosecage_gate_core::is_missing_frozen_only(
+            is_protected, is_lan, honeypot_hit, indep_alerts,
+            baseline_frozen, days_observed, data_fresh
+        );
+        let verdict_code = goosecage_gate_core::evaluate_verdict(
+            is_protected, is_lan, honeypot_hit, indep_alerts,
+            baseline_frozen, days_observed, data_fresh
+        );
+        let verdict_str = match verdict_code {
+            2 => "WOULD_BLOCK_TRIAL",
+            1 => "ONE_CLICK_SUGGEST",
+            _ => "ALERT_ONLY",
+        };
+        let reasons_json = build_reasons(
+            is_protected, is_lan, honeypot_hit, indep_alerts,
+            baseline_frozen, days_observed, data_fresh,
+            would_block, miss_frozen
+        );
+
+        let _ = writeln!(
+            out,
+            "{{\"candidate_id\":\"{}\",\"verdict\":\"{}\",\"verdict_code\":{},\"would_block\":{},\"missing_frozen_only\":{},\"reason_codes\":{}}}",
+            json_escape(cid),
+            verdict_str,
+            verdict_code,
+            if would_block { "true" } else { "false" },
+            if miss_frozen { "true" } else { "false" },
+            reasons_json
+        );
+    }
+    let _ = out.flush();
+}

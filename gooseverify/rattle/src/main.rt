@@ -1,0 +1,232 @@
+#![dialect(Rust)]
+
+//! ============================================================================
+//! File: src/main.rt
+//! Project: gooseverify-audit (HonkSec / GooseVerify Identity & Remote-Access Core)
+//! Purpose:
+//!   CLI wrapper around the formally verified #![total] //core:gooseverify_audit_core
+//!   library. Reads 9-column TSV identity/remote-access rows from stdin (or
+//!   --input), invokes the verified Rattle core, and emits NDJSON to stdout.
+//!
+//! Input TSV Columns (9 tab-separated fields per line):
+//!   0: subject_id          (string, e.g. unifi-admins, tailscale-peers)
+//!   1: baseline_match      (u8, 0 or 1)
+//!   2: new_admin_count     (u32)
+//!   3: new_user_count      (u32)
+//!   4: new_api_key_count   (u32)
+//!   5: new_tailscale_nodes (u32)
+//!   6: new_funnel_exposed  (u32)
+//!   7: new_serve_changed   (u32)
+//!   8: privilege_escalated (u8, 0 or 1)
+//! ============================================================================
+
+use std::env;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
+use std::process;
+
+const VERSION: &str = "1.0.0";
+
+struct Config {
+    input_path: Option<String>,
+    summary: bool,
+}
+
+struct SummaryCounts {
+    total: u64,
+    info: u64,
+    low: u64,
+    medium: u64,
+    high: u64,
+    critical: u64,
+    malformed: u64,
+}
+
+impl SummaryCounts {
+    fn new() -> Self {
+        Self { total: 0, info: 0, low: 0, medium: 0, high: 0, critical: 0, malformed: 0 }
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "gooseverify-audit {} — HonkSec formally verified identity & remote-access classifier\n\
+         Usage: gooseverify-audit [--input <path>] [--summary] [--version] [--help]\n\
+         Reads 9-column TSV rows from stdin (or --input) and writes NDJSON to stdout.",
+        VERSION
+    );
+}
+
+fn parse_args() -> Result<Config, String> {
+    let mut cfg = Config { input_path: None, summary: false };
+    let args: Vec<String> = env::args().collect();
+    let mut i: usize = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--version" | "-V" => {
+                println!("gooseverify-audit {}", VERSION);
+                process::exit(0);
+            }
+            "--help" | "-h" => {
+                print_usage();
+                process::exit(0);
+            }
+            "--summary" => { cfg.summary = true; }
+            "--input" => {
+                i += 1;
+                if i >= args.len() { return Err("--input requires a file path".to_string()); }
+                cfg.input_path = Some(args[i].clone());
+            }
+            other => return Err(format!("unknown argument: '{}'", other)),
+        }
+        i += 1;
+    }
+    Ok(cfg)
+}
+
+fn parse_u32_sat(tok: &str, max_val: u32) -> Result<u32, String> {
+    let v: u64 = tok.trim().parse().map_err(|_| format!("invalid integer: '{}'", tok))?;
+    if v > (max_val as u64) { Ok(max_val) } else { Ok(v as u32) }
+}
+
+fn parse_bool_u8(tok: &str) -> Result<u8, String> {
+    match tok.trim() {
+        "0" | "false" | "FALSE" => Ok(0),
+        "1" | "true" | "TRUE" => Ok(1),
+        other => Err(format!("invalid flag (expected 0/1): '{}'", other)),
+    }
+}
+
+fn severity_label(code: u8) -> &'static str {
+    match code {
+        4 => "CRITICAL",
+        3 => "HIGH",
+        2 => "MEDIUM",
+        1 => "LOW",
+        _ => "INFO",
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn process_stream<R: BufRead, W: Write>(
+    reader: R,
+    out: &mut W,
+    counts: &mut SummaryCounts,
+) -> io::Result<()> {
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 9 { counts.malformed += 1; continue; }
+
+        let subject_id = cols[0].trim();
+        let baseline_match = match parse_bool_u8(cols[1]) { Ok(v) => v, Err(_) => { counts.malformed += 1; continue; } };
+        let new_admin_count = match parse_u32_sat(cols[2], 10000) { Ok(v) => v, Err(_) => { counts.malformed += 1; continue; } };
+        let new_user_count = match parse_u32_sat(cols[3], 10000) { Ok(v) => v, Err(_) => { counts.malformed += 1; continue; } };
+        let new_api_key_count = match parse_u32_sat(cols[4], 10000) { Ok(v) => v, Err(_) => { counts.malformed += 1; continue; } };
+        let new_tailscale_nodes = match parse_u32_sat(cols[5], 10000) { Ok(v) => v, Err(_) => { counts.malformed += 1; continue; } };
+        let new_funnel_exposed = match parse_u32_sat(cols[6], 10000) { Ok(v) => v, Err(_) => { counts.malformed += 1; continue; } };
+        let new_serve_changed = match parse_u32_sat(cols[7], 10000) { Ok(v) => v, Err(_) => { counts.malformed += 1; continue; } };
+        let privilege_escalated = match parse_bool_u8(cols[8]) { Ok(v) => v, Err(_) => { counts.malformed += 1; continue; } };
+
+        let baseline_clean = gooseverify_audit_core::is_baseline_clean(
+            baseline_match, new_admin_count, new_user_count, new_api_key_count, new_tailscale_nodes, new_funnel_exposed, new_serve_changed, privilege_escalated,
+        );
+        let crit_exp = gooseverify_audit_core::is_critical_exposure(new_admin_count, new_funnel_exposed, privilege_escalated);
+        let hi_drift = gooseverify_audit_core::is_high_drift(new_api_key_count, new_tailscale_nodes, new_user_count);
+        let score = gooseverify_audit_core::compute_identity_score(
+            baseline_match, new_admin_count, new_user_count, new_api_key_count, new_tailscale_nodes, new_funnel_exposed, new_serve_changed, privilege_escalated,
+        );
+        let severity = gooseverify_audit_core::evaluate_severity(
+            score, baseline_match, new_admin_count, new_user_count, new_api_key_count, new_tailscale_nodes, new_funnel_exposed, new_serve_changed, privilege_escalated,
+        );
+        let alertable = gooseverify_audit_core::is_alertable(severity);
+
+        counts.total += 1;
+        match severity {
+            4 => counts.critical += 1,
+            3 => counts.high += 1,
+            2 => counts.medium += 1,
+            1 => counts.low += 1,
+            _ => counts.info += 1,
+        }
+
+        let mut reasons: Vec<&'static str> = Vec::new();
+        if baseline_clean { reasons.push("BASELINE_CLEAN"); }
+        if new_admin_count >= 1 { reasons.push("NEW_ADMIN_ACCOUNT"); }
+        if privilege_escalated >= 1 { reasons.push("PRIVILEGE_ESCALATION"); }
+        if new_funnel_exposed >= 1 { reasons.push("NEW_FUNNEL_EXPOSURE"); }
+        if new_api_key_count >= 1 { reasons.push("NEW_API_KEY"); }
+        if new_tailscale_nodes >= 1 { reasons.push("NEW_TAILSCALE_NODE"); }
+        if new_user_count >= 1 { reasons.push("NEW_USER_ACCOUNT"); }
+        if new_serve_changed >= 1 { reasons.push("TAILSCALE_SERVE_CHANGED"); }
+        if reasons.is_empty() { reasons.push("NOMINAL"); }
+
+        let mut reasons_json = String::from("[");
+        for (idx, r) in reasons.iter().enumerate() {
+            if idx > 0 { reasons_json.push(','); }
+            reasons_json.push('"');
+            reasons_json.push_str(r);
+            reasons_json.push('"');
+        }
+        reasons_json.push(']');
+
+        writeln!(
+            out,
+            "{{\"subject_id\":\"{}\",\"risk_score\":{},\"severity\":\"{}\",\"baseline_clean\":{},\"critical_exposure\":{},\"high_drift\":{},\"alertable\":{},\"reason_codes\":{}}}",
+            json_escape(subject_id),
+            score,
+            severity_label(severity),
+            baseline_clean,
+            crit_exp,
+            hi_drift,
+            alertable,
+            reasons_json,
+        )?;
+    }
+    Ok(())
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(e) => { eprintln!("gooseverify-audit error: {}", e); process::exit(2); }
+    };
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut counts = SummaryCounts::new();
+    let res = match cfg.input_path {
+        Some(ref path) => match File::open(path) {
+            Ok(f) => process_stream(BufReader::new(f), &mut out, &mut counts),
+            Err(e) => { eprintln!("gooseverify-audit error: failed to open '{}': {}", path, e); process::exit(1); }
+        },
+        None => {
+            let stdin = io::stdin();
+            process_stream(stdin.lock(), &mut out, &mut counts)
+        }
+    };
+    if let Err(e) = res { eprintln!("gooseverify-audit I/O error: {}", e); process::exit(1); }
+    if let Err(e) = out.flush() { eprintln!("gooseverify-audit flush error: {}", e); process::exit(1); }
+    if cfg.summary {
+        eprintln!(
+            "SUMMARY\ttotal={}\tinfo={}\tlow={}\tmedium={}\thigh={}\tcritical={}\tmalformed={}",
+            counts.total, counts.info, counts.low, counts.medium, counts.high, counts.critical, counts.malformed,
+        );
+    }
+}

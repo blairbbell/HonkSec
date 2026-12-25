@@ -1,0 +1,352 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: flockwatch-audit (HonkSec / FlockWatch Performance & Self-Heal Core)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) telemetry classifier,
+//!   bounded self-heal policy engine, and Flock Health Score calculator.
+//!
+//! Resource Kinds (0..=3):
+//!   - 0 (KIND_SENSOR):  Single-shot HonkSec cron sensor (e.g. gooseeye, unifi)
+//!   - 1 (KIND_SERVICE): Long-running HonkSec web service (goosewatch)
+//!   - 2 (KIND_DB):      SQLite database & WAL health (sqlite_db)
+//!   - 3 (KIND_HOST):    Host vitals (local_host: load, RAM, temperature)
+//!
+//! Classifications (0..=6, evaluated in strict priority order):
+//!   - 6 (CLASS_TOXIC_RETRY_LOOP):  failures_1h >= 6 OR restarts_1h >= 3 (CRITICAL)
+//!   - 5 (CLASS_PROCESS_HUNG):      hung_sec >= 300 (CRITICAL if >=600 or service, else HIGH)
+//!   - 4 (CLASS_FEED_STALE):        active resource heartbeat_age_sec > stale_threshold_sec
+//!   - 2 (CLASS_WAL_BLOAT):         wal_mb >= 32 (MEDIUM -> wal_checkpoint)
+//!   - 3 (CLASS_RESOURCE_PRESSURE): host mem<120MB / temp>=80C / load>=3.0 or proc RSS>150MB
+//!   - 1 (CLASS_SLOW_RUN):          sensor runtime_ms > 30000 (30s)
+//!   - 0 (CLASS_HEALTHY):           all metrics within healthy bounds (INFO)
+//!
+//! Verification Invariants (all discharged with ZERO axioms):
+//!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop.
+//!   - is_toxic_retry_loop: proved exact against specs.toxic_retry.
+//!   - can_restart_service: proved exact against specs.can_restart (restarts_1h < 2).
+//!   - evaluate_classification: proved bounded in 0..=6.
+//!   - evaluate_severity: proved bounded in 0..=4.
+//!   - evaluate_action: proved bounded in 0..=4, enforcing the restart circuit breaker.
+//!   - severity_penalty: proved bounded in 0..=30.
+//!   - add_penalty_clamped: proved bounded in 0..=100 without arithmetic overflow.
+//!   - compute_health_score: proved bounded in 0..=100.
+//!   - compute_health_grade: proved bounded in 0..=5 (F..A+).
+//!   - is_actionable: proved exact against specs.actionable (sev >= 3).
+//! ============================================================================
+
+#![total]
+
+/// Monitored resource kinds (0..=3).
+pub const KIND_SENSOR: u8 = 0;
+pub const KIND_SERVICE: u8 = 1;
+pub const KIND_DB: u8 = 2;
+pub const KIND_HOST: u8 = 3;
+
+/// Severity levels (proved bounded in 0..=4).
+pub const SEV_INFO: u8 = 0;
+pub const SEV_LOW: u8 = 1;
+pub const SEV_MEDIUM: u8 = 2;
+pub const SEV_HIGH: u8 = 3;
+pub const SEV_CRITICAL: u8 = 4;
+
+/// Deterministic classification codes (proved bounded in 0..=6).
+pub const CLASS_HEALTHY: u8 = 0;
+pub const CLASS_SLOW_RUN: u8 = 1;
+pub const CLASS_WAL_BLOAT: u8 = 2;
+pub const CLASS_RESOURCE_PRESSURE: u8 = 3;
+pub const CLASS_FEED_STALE: u8 = 4;
+pub const CLASS_PROCESS_HUNG: u8 = 5;
+pub const CLASS_TOXIC_RETRY_LOOP: u8 = 6;
+
+/// Bounded self-heal recommended action codes (proved bounded in 0..=4).
+pub const ACT_NO_ACTION: u8 = 0;
+pub const ACT_WAL_CHECKPOINT: u8 = 1;
+pub const ACT_KILL_HUNG_SENSOR: u8 = 2;
+pub const ACT_RESTART_WITH_BREAKER: u8 = 3;
+pub const ACT_CIRCUIT_BREAK_ALERT: u8 = 4;
+
+/// Deterministic Flock Health Grade codes (proved bounded in 0..=5).
+pub const GRADE_F: u8 = 0;
+pub const GRADE_D: u8 = 1;
+pub const GRADE_C: u8 = 2;
+pub const GRADE_B: u8 = 3;
+pub const GRADE_A: u8 = 4;
+pub const GRADE_A_PLUS: u8 = 5;
+
+/// Policy thresholds.
+pub const TOXIC_FAILURES_1H: u32 = 6;
+pub const TOXIC_RESTARTS_1H: u32 = 3;
+pub const MAX_SAFE_RESTARTS_1H: u32 = 2;
+pub const HUNG_SEC_THRESHOLD: u32 = 300;
+pub const HUNG_SEC_CRITICAL: u32 = 600;
+pub const WAL_BLOAT_MB: u32 = 32;
+pub const HOST_MEM_LOW_MB: u32 = 120;
+pub const HOST_MEM_CRIT_MB: u32 = 64;
+pub const HOST_TEMP_HIGH_X10: u32 = 800;
+pub const HOST_TEMP_CRIT_X10: u32 = 850;
+pub const HOST_LOAD_HIGH_X100: u32 = 300;
+pub const HOST_LOAD_CRIT_X100: u32 = 400;
+pub const PROC_RSS_HIGH_KB: u32 = 153600;
+pub const PROC_RSS_CRIT_KB: u32 = 307200;
+pub const SENSOR_SLOW_MS: u32 = 30000;
+pub const SENSOR_VERY_SLOW_MS: u32 = 90000;
+
+/// Detects a toxic retry loop: >= 6 failures in 1h OR >= 3 restarts in 1h.
+/// Proved exact against specs.toxic_retry.
+pub fn is_toxic_retry_loop(failures_1h: u32, restarts_1h: u32) -> bool
+    ensures { result ≡ specs.toxic_retry failures_1h restarts_1h }
+{
+    failures_1h >= TOXIC_FAILURES_1H || restarts_1h >= TOXIC_RESTARTS_1H
+}
+
+/// Circuit-breaker guard: permits restarting a monitored service only if fewer
+/// than 2 restarts have already occurred in the last hour.
+/// Proved exact against specs.can_restart.
+pub fn can_restart_service(restarts_1h: u32) -> bool
+    ensures { result ≡ specs.can_restart restarts_1h }
+{
+    restarts_1h < MAX_SAFE_RESTARTS_1H
+}
+
+/// Returns true when an active deployed resource's heartbeat age exceeds its
+/// 3x expected cadence threshold. Undeployed resources pass stale_threshold_sec == 0
+/// so they never trigger false alarms.
+pub fn is_feed_stale(heartbeat_age_sec: u32, stale_threshold_sec: u32) -> bool {
+    stale_threshold_sec > 0 && heartbeat_age_sec > stale_threshold_sec
+}
+
+/// Returns true when host or process resource usage breaches healthy limits.
+pub fn is_resource_pressure(
+    kind: u8,
+    rss_kb: u32,
+    load_x100: u32,
+    mem_avail_mb: u32,
+    temp_c_x10: u32,
+) -> bool {
+    if kind == KIND_HOST {
+        (mem_avail_mb > 0 && mem_avail_mb < HOST_MEM_LOW_MB)
+            || temp_c_x10 >= HOST_TEMP_HIGH_X10
+            || load_x100 >= HOST_LOAD_HIGH_X100
+    } else if kind == KIND_SENSOR || kind == KIND_SERVICE {
+        rss_kb > PROC_RSS_HIGH_KB
+    } else {
+        false
+    }
+}
+
+/// Returns true when resource pressure is severe enough for HIGH severity.
+pub fn is_severe_resource_pressure(
+    kind: u8,
+    rss_kb: u32,
+    load_x100: u32,
+    mem_avail_mb: u32,
+    temp_c_x10: u32,
+) -> bool {
+    if kind == KIND_HOST {
+        (mem_avail_mb > 0 && mem_avail_mb < HOST_MEM_CRIT_MB)
+            || temp_c_x10 >= HOST_TEMP_CRIT_X10
+            || load_x100 >= HOST_LOAD_CRIT_X100
+    } else if kind == KIND_SENSOR || kind == KIND_SERVICE {
+        rss_kb > PROC_RSS_CRIT_KB
+    } else {
+        false
+    }
+}
+
+/// Deterministically classifies a single HonkSec resource telemetry row.
+/// Priority order ensures safety-critical anomalies (toxic retry loops, hung
+/// processes) always supersede softer warnings (slow runs, WAL bloat).
+/// Proved bounded in 0..=6.
+pub fn evaluate_classification(
+    kind: u8,
+    runtime_ms: u32,
+    rss_kb: u32,
+    heartbeat_age_sec: u32,
+    stale_threshold_sec: u32,
+    failures_1h: u32,
+    restarts_1h: u32,
+    hung_sec: u32,
+    wal_mb: u32,
+    load_x100: u32,
+    mem_avail_mb: u32,
+    temp_c_x10: u32,
+) -> u8
+    ensures { result ≤ 6 }
+{
+    if is_toxic_retry_loop(failures_1h, restarts_1h) {
+        CLASS_TOXIC_RETRY_LOOP
+    } else if hung_sec >= HUNG_SEC_THRESHOLD {
+        CLASS_PROCESS_HUNG
+    } else if is_feed_stale(heartbeat_age_sec, stale_threshold_sec) {
+        CLASS_FEED_STALE
+    } else if wal_mb >= WAL_BLOAT_MB {
+        CLASS_WAL_BLOAT
+    } else if is_resource_pressure(kind, rss_kb, load_x100, mem_avail_mb, temp_c_x10) {
+        CLASS_RESOURCE_PRESSURE
+    } else if kind == KIND_SENSOR && runtime_ms > SENSOR_SLOW_MS {
+        CLASS_SLOW_RUN
+    } else {
+        CLASS_HEALTHY
+    }
+}
+
+/// Deterministically computes severity (0..=4) aligned with
+/// evaluate_classification. Proved bounded in 0..=4.
+pub fn evaluate_severity(
+    kind: u8,
+    runtime_ms: u32,
+    rss_kb: u32,
+    heartbeat_age_sec: u32,
+    stale_threshold_sec: u32,
+    failures_1h: u32,
+    restarts_1h: u32,
+    hung_sec: u32,
+    wal_mb: u32,
+    load_x100: u32,
+    mem_avail_mb: u32,
+    temp_c_x10: u32,
+) -> u8
+    ensures { result ≤ 4 }
+{
+    if is_toxic_retry_loop(failures_1h, restarts_1h) {
+        SEV_CRITICAL
+    } else if hung_sec >= HUNG_SEC_THRESHOLD {
+        if hung_sec >= HUNG_SEC_CRITICAL || kind == KIND_SERVICE {
+            SEV_CRITICAL
+        } else {
+            SEV_HIGH
+        }
+    } else if is_feed_stale(heartbeat_age_sec, stale_threshold_sec) {
+        if kind == KIND_SERVICE || (heartbeat_age_sec / 2) >= stale_threshold_sec {
+            SEV_HIGH
+        } else {
+            SEV_MEDIUM
+        }
+    } else if wal_mb >= WAL_BLOAT_MB {
+        SEV_MEDIUM
+    } else if is_resource_pressure(kind, rss_kb, load_x100, mem_avail_mb, temp_c_x10) {
+        if is_severe_resource_pressure(kind, rss_kb, load_x100, mem_avail_mb, temp_c_x10) {
+            SEV_HIGH
+        } else {
+            SEV_MEDIUM
+        }
+    } else if kind == KIND_SENSOR && runtime_ms > SENSOR_SLOW_MS {
+        if runtime_ms > SENSOR_VERY_SLOW_MS {
+            SEV_MEDIUM
+        } else {
+            SEV_LOW
+        }
+    } else {
+        SEV_INFO
+    }
+}
+
+/// Selects a strictly bounded self-healing action for the classified resource.
+/// Enforces the circuit breaker so service restarts are downgraded to
+/// circuit_break_alert once restarts_1h >= 2. Proved bounded in 0..=4.
+pub fn evaluate_action(kind: u8, class_code: u8, restarts_1h: u32) -> u8
+    ensures { result ≤ 4 }
+{
+    if class_code == CLASS_TOXIC_RETRY_LOOP {
+        ACT_CIRCUIT_BREAK_ALERT
+    } else if class_code == CLASS_PROCESS_HUNG {
+        if kind == KIND_SERVICE {
+            if can_restart_service(restarts_1h) {
+                ACT_RESTART_WITH_BREAKER
+            } else {
+                ACT_CIRCUIT_BREAK_ALERT
+            }
+        } else if kind == KIND_SENSOR {
+            ACT_KILL_HUNG_SENSOR
+        } else {
+            ACT_CIRCUIT_BREAK_ALERT
+        }
+    } else if class_code == CLASS_FEED_STALE {
+        if kind == KIND_SERVICE {
+            if can_restart_service(restarts_1h) {
+                ACT_RESTART_WITH_BREAKER
+            } else {
+                ACT_CIRCUIT_BREAK_ALERT
+            }
+        } else {
+            ACT_NO_ACTION
+        }
+    } else if class_code == CLASS_WAL_BLOAT {
+        ACT_WAL_CHECKPOINT
+    } else {
+        ACT_NO_ACTION
+    }
+}
+
+/// Maps a verified severity code (0..=4) to its Flock Health Score deduction.
+/// Proved bounded in 0..=30.
+pub fn severity_penalty(sev: u8) -> u8
+    ensures { result ≤ 30 }
+{
+    if sev >= SEV_CRITICAL {
+        30
+    } else if sev == SEV_HIGH {
+        18
+    } else if sev == SEV_MEDIUM {
+        8
+    } else if sev == SEV_LOW {
+        3
+    } else {
+        0
+    }
+}
+
+/// Accumulates severity penalties with overflow-free clamping at 100.
+/// Proved bounded in 0..=100.
+pub fn add_penalty_clamped(current_penalty: u8, sev: u8) -> u8
+    ensures { result ≤ 100 }
+{
+    let p: u8 = severity_penalty(sev);
+    if current_penalty >= 100 {
+        100
+    } else if p >= 100 - current_penalty {
+        100
+    } else {
+        current_penalty + p
+    }
+}
+
+/// Computes the deterministic Flock Health Score (0..=100) from the clamped
+/// total penalty. Proved bounded in 0..=100.
+pub fn compute_health_score(total_penalty: u8) -> u8
+    ensures { result ≤ 100 }
+{
+    if total_penalty >= 100 {
+        0
+    } else {
+        100 - total_penalty
+    }
+}
+
+/// Maps a Flock Health Score (0..=100) to a deterministic letter grade code
+/// (0=F, 1=D, 2=C, 3=B, 4=A, 5=A+). Proved bounded in 0..=5.
+pub fn compute_health_grade(score: u8) -> u8
+    ensures { result ≤ 5 }
+{
+    if score >= 97 {
+        GRADE_A_PLUS
+    } else if score >= 90 {
+        GRADE_A
+    } else if score >= 80 {
+        GRADE_B
+    } else if score >= 70 {
+        GRADE_C
+    } else if score >= 60 {
+        GRADE_D
+    } else {
+        GRADE_F
+    }
+}
+
+/// Actionable verdict: true iff severity is HIGH (3) or CRITICAL (4).
+/// Proved exact against specs.actionable.
+pub fn is_actionable(sev: u8) -> bool
+    ensures { result ≡ specs.actionable sev }
+{
+    sev >= SEV_HIGH
+}

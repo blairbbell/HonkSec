@@ -1,0 +1,17 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: goosechain-audit (HonkSec / GooseChain MITRE ATT&CK Kill-Chain Correlator)
+# Purpose:
+#   Bazel Bzlmod root module definition for goosechain-audit. Declares the
+#   local Rattle toolchain dependency so both the formally verified #![total]
+#   core (//core:goosechain_audit_core) and the CLI binary (//:goosechain-audit)
+#   build fully offline against the local Rattle checkout with zero network calls.
+# =============================================================================
+
+"""goosechain-audit: formally verified MITRE ATT&CK kill-chain correlator in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../../rattle/rattle",
+)

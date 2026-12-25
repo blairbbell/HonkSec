@@ -1,0 +1,225 @@
+# GooseWatch 🪿🦖
+
+**GooseWatch** is the first tool in the [HonkSec](../README.md) homelab security toolkit: a Rattle-powered UniFi honeypot & security analyzer with a cyberpunk retrowave search UI.
+
+UniFi's built-in security log is hard to search, and its retention is short (system-log security events last weeks; port-level traffic flows last only days). GooseWatch polls the controller read-only, archives everything into a local SQLite database with FTS5 full-text search, and scores each event with a formally verified Rattle classifier so you can quickly tell harmless LAN chatter from a device that is actually probing your network.
+
+## Architecture
+
+```
+                 read-only HTTPS (API key)
+  UniFi Network  ─────────────────────────►  collector/goosewatch-collector.py
+  controller                                  │  • honeypot hits, IPS, firewall blocks, blocked flows
+                                              │  • client + network/VLAN enrichment (MAC-indexed)
+                                              │  • port-sweep detection
+                                              │  • scanner-window & CrowdSec awareness (optional)
+                                              │
+                                              │  TSV batch on stdin
+                                              ▼
+                                     rattle/  honeypot-audit --classify
+                                     (formally verified #![total] core)
+                                              │  verdict TSV on stdout
+                                              ▼
+                                     SQLite + FTS5 archive (DB_PATH)
+                                              │
+                                              ▼
+                                     web/goosewatch-web.py  ──►  browser (cyberpunk retrowave UI)
+```
+
+| Component | Language | Role |
+| --- | --- | --- |
+| `rattle/` | Rattle + AnTT | Formally verified `honeypot-audit` classifier CLI. Reads 10-column event TSV, writes 6-column verdict TSV. |
+| `collector/goosewatch-collector.py` | Python 3.9+ (stdlib only) | Polls UniFi, enriches, detects sweeps, applies noise logic, classifies via Rattle, archives to SQLite + FTS5. |
+| `web/goosewatch-web.py` | Python 3.9+ (stdlib only) | Serves the SPA and JSON API; manages suppression rules and re-scores affected events via Rattle. |
+
+### Event kinds
+
+| Kind | Source |
+| --- | --- |
+| `honeypot` | `HONEYPOT_HIT_DETECTED` system-log events, and blocked flows whose destination is a honeypot IP |
+| `ips` | `THREAT_DETECTED` / `THREAT_BLOCKED` system-log events, and flows blocked by IPS/IDS policies |
+| `firewall` | System-log events in the `SECURITY_FIREWALL` subcategory |
+| `flow` | Other blocked traffic flows |
+
+## Formally verified Rattle core
+
+`rattle/core` (`honeypot_audit_core`) is plain Rattle marked `#![total]` (guaranteed panic-free and terminating). Its public functions carry AnTT `ensures` postconditions checked by the Rattle compiler at build time with **zero axioms**:
+
+| Function | What is proved |
+| --- | --- |
+| `classify_port_sensitivity(port)` | Result is equivalent to the `specs.is_lateral_port` specification. |
+| `is_cross_vlan(src_vlan, dst_vlan)` | Result is equivalent to the `specs.cross_vlan` specification. |
+| `compute_flags(...)` | Result equals the exact 8-bit `specs.flags_mask`, and `result <= 255`. |
+| `evaluate_risk(...)` | Result equals `specs.risk_level`, and `result <= 4` (always a valid risk level). |
+| `is_actionable(risk)` | Result equals `specs.actionable`, and is true **iff** `risk >= 3` (HIGH or CRITICAL). |
+
+Flag bits: `1` honeypot hit, `2` cross-VLAN, `4` lateral-movement port, `8` WAN inbound, `16` unknown device, `32` port sweep, `64` high-severity IPS, `128` known noise.
+
+Risk levels: `0` INFO, `1` LOW, `2` MEDIUM, `3` HIGH, `4` CRITICAL.
+
+Specifications live in `rattle/core/specs/Lib.antt`; proofs in `rattle/core/proofs/Lib.antt` and `rattle/proofs/Lib.antt`. The CLI (`rattle/src/main.rt`, Rust dialect) parses input, skips malformed rows with a warning, and calls the verified core.
+
+### Classifier interface
+
+Input (tab-separated, one event per line):
+
+```
+event_id  kind  src_vlan  dst_vlan  dst_port  wan_inbound  unknown_device  port_sweep  ips_high_sev  known_noise
+```
+
+Output (tab-separated):
+
+```
+event_id  risk_code  risk_label  flags_mask  flags_csv  actionable
+```
+
+```bash
+printf 'e1\thoneypot\t10\t1\t22\t0\t1\t0\t0\t0\n' | honeypot-audit --classify --summary
+```
+
+## Noise logic and integrations
+
+Evaluated in this order for each event:
+
+1. **User suppression rules** created from the web UI (match on source MAC/IP, kind, destination port, policy name).
+2. **Scanner awareness:** IPS events sourced from `SCANNER_IPS` / `SCANNER_MACS` are tagged `greenbone-scan` (known noise) **only** inside `SCANNER_WINDOW` or while `SCANNER_RUNNING_CMD` reports a scan running. The same scanner host probing outside its window stays un-suppressed.
+3. **IoT isolation blocks:** firewall/flow blocks sourced from a VLAN in `IOT_VLANS` that match an isolation policy name and target a non-lateral port are tagged `iot-isolation-block`.
+
+WAN-inbound sources are additionally checked against `CROWDSEC_CMD` output (CrowdSec decisions JSON) so the UI shows whether CrowdSec already blocked them.
+
+Port sweeps: a source (MAC, else IP) touching at least 5 distinct destination ports within the same 10-minute bucket is flagged as a sweep.
+
+## Configuration
+
+Every setting can be given as an environment variable or a CLI flag (flag wins). Nothing site-specific is baked into the code.
+
+### Collector
+
+| Environment | CLI flag | Default | Meaning |
+| --- | --- | --- | --- |
+| `UNIFI_URL` | `--unifi-url` | *(required)* | UniFi Network API base URL, e.g. `https://unifi.example.lan/proxy/network` (UniFi OS) or `https://controller.example.lan:8443` |
+| `UNIFI_API_KEY_FILE` | `--unifi-api-key-file` | *(required)* | File containing a read-only UniFi API key |
+| `UNIFI_SITE` | `--unifi-site` | `default` | UniFi site name |
+| `UNIFI_VERIFY_TLS` | `--unifi-verify-tls` | off | Verify the controller's TLS certificate |
+| `HONEYPOT_IPS` | `--honeypot-ips` | none | Fallback honeypot IPs if the controller does not report them |
+| `SCANNER_IPS` | `--scanner-ips` | none | Known vulnerability-scanner IPs |
+| `SCANNER_MACS` | `--scanner-macs` | none | Known vulnerability-scanner MACs |
+| `HONKSEC_SCAN_WINDOW` (or `SCANNER_WINDOW`) | `--scanner-window` | none | Weekly scan window, e.g. `"Sun 01:00-Sun 05:00"` |
+| `SCANNER_RUNNING_CMD` | `--scanner-running-cmd` | none | Command whose successful non-empty output means a scan is running |
+| `CROWDSEC_CMD` | `--crowdsec-cmd` | none | Command printing CrowdSec decisions JSON |
+| `CLASSIFIER_CMD` | `--classifier-cmd` | `honeypot-audit --classify --summary` | Verified Rattle classifier command |
+| `DB_PATH` | `--db-path` | `./goosewatch.db` | SQLite archive path |
+| `LOCK_PATH` | `--lock-path` | `<DB_PATH>.lock` | Lock file preventing overlapping runs |
+| `GOOSEWATCH_TZ` | `--timezone` | system local | IANA time zone for windows and logs |
+| `IOT_VLANS` | `--iot-vlans` | none | VLANs whose routine isolation blocks are expected noise |
+| `IOT_ISOLATION_POLICIES` | `--iot-isolation-policies` | common isolation policy names | Policy name fragments identifying isolation blocks |
+| | `--backfill` | off | Force a full backfill (35 days of system log, 5 days of flows) |
+
+### Web UI
+
+| Environment | CLI flag | Default | Meaning |
+| --- | --- | --- | --- |
+| `GOOSEWATCH_BIND` | `--bind` | `127.0.0.1` | Listen address. The UI has no authentication, so only bind to a LAN address on a trusted network. |
+| `GOOSEWATCH_PORT` | `--port` | `8095` | Listen port |
+| `GOOSEWATCH_DB` | `--db` | `./goosewatch.db` | SQLite archive written by the collector |
+| `CLASSIFIER_CMD` | `--classifier-cmd` | `honeypot-audit --classify` | Classifier used to re-score events after rule changes |
+| `GOOSEWATCH_TZ` | `--timezone` | system local | IANA time zone for displayed timestamps |
+| `GOOSEWATCH_ADMIN_ALLOWED_IPS` | – | `127.0.0.1,::1` | Comma-separated IPs/CIDRs allowed to change suppression rules and BirdBrain triage state (IPv4, IPv6, IPv4-mapped IPv6) |
+| `GOOSEWATCH_ADMIN_TOKEN` | – | unset | Optional shared secret; when set, admin writes must send it in the `X-Admin-Token` header |
+
+## Admin write-route protection
+
+The dashboard has no login, so the routes that change security state are protected separately:
+
+- `POST /api/suppressions` and `DELETE /api/suppressions/:id`
+- `POST /api/birdbrain/drift/:id/approve` and `POST /api/birdbrain/drift/:id/dismiss`
+- `POST /api/birdbrain/profiles/:ip/freeze` and `POST /api/birdbrain/profiles/:ip/unfreeze`
+
+A write is accepted only when all of these hold:
+
+1. **Source IP allowlist.** The TCP peer address must be in `GOOSEWATCH_ADMIN_ALLOWED_IPS` (default `127.0.0.1,::1`, loopback only). If you administer GooseWatch from other devices, add their IPs or CIDRs, for example your admin workstation. Only the real socket peer is checked; `X-Forwarded-For` is ignored. Invalid entries are ignored, which fails closed.
+2. **Optional admin token.** When `GOOSEWATCH_ADMIN_TOKEN` is set, the request must carry the same value in `X-Admin-Token` (compared in constant time). The browser UI does not send this header, so set the token only for scripted administration.
+3. **Same-origin check.** When a browser sends an `Origin` header, its host and port must match the request `Host` header. Cross-site requests are rejected. This blocks CSRF from other web pages.
+
+Rejected writes receive `HTTP 403` with a JSON error, and the client IP and reason are logged (never the token). Plugin ingest endpoints (`POST /api/ingest` and the other sensor POST routes) keep their separate `INGEST_ALLOWED_IPS` check.
+
+## Quickstart
+
+1. **Build the classifier** (see the root README for the Rattle checkout layout):
+
+   ```bash
+   cd goosewatch/rattle
+   bazel build //:honeypot_audit
+   install -m 0755 bazel-bin/honeypot_audit /usr/local/bin/honeypot-audit
+   ```
+
+2. **Create a read-only UniFi API key** in your UniFi Network / UniFi OS console and store it in a file readable only by the GooseWatch user:
+
+   ```bash
+   mkdir -p ~/.config/goosewatch
+   install -m 0600 /dev/null ~/.config/goosewatch/unifi-key
+   # paste the key into ~/.config/goosewatch/unifi-key
+   ```
+
+3. **Run the initial backfill**, then schedule the collector every 5 minutes:
+
+   ```bash
+   export UNIFI_URL=https://unifi.example.lan/proxy/network
+   export UNIFI_API_KEY_FILE=~/.config/goosewatch/unifi-key
+   export DB_PATH="$PWD/goosewatch.db"
+   python3 collector/goosewatch-collector.py --backfill
+
+   # crontab example
+   */5 * * * * python3 /opt/goosewatch/collector/goosewatch-collector.py >> /var/log/goosewatch.log 2>&1
+   ```
+
+   Optional scanner / CrowdSec awareness:
+
+   ```bash
+   export SCANNER_IPS=192.0.2.33
+   export HONKSEC_SCAN_WINDOW="Sun 01:00-Sun 05:00"
+   export CROWDSEC_CMD="cscli decisions list -o json"
+   ```
+
+4. **Start the web UI:**
+
+   ```bash
+   GOOSEWATCH_DB="$PWD/goosewatch.db" python3 web/goosewatch-web.py
+   # open http://127.0.0.1:8095  (set GOOSEWATCH_BIND to a LAN address to reach it from other devices)
+   ```
+
+## Web UI
+
+A single self-contained page (inline CSS, SVG, and JavaScript; no CDNs, fonts, or external requests) with a neon synthwave palette, retro horizon grid, and custom goose, pelican, and Godzilla artwork. It offers KPI tiles, status pills for the last sync, scanner, and CrowdSec state, instant FTS5 search, filters for event kind, risk, VLAN, port, and time range, Top Scanners and Top Ports panels, expandable raw event JSON, and one-click suppression rules.
+
+### API
+
+| Method & path | Purpose |
+| --- | --- |
+| `GET /api/summary` | KPI counts, sync status, scanner/CrowdSec state, VLAN list |
+| `GET /api/events` | Search and filter (`q`, `kind`, `risk`, `vlan`, `port`, `range`, `hide_noise`, `crowdsec_only`, `limit`, `offset`) |
+| `GET /api/scanners` | Top scanning devices and top probed ports |
+| `GET /api/suppressions` | List suppression rules |
+| `POST /api/suppressions` | Create a suppression rule and re-score via Rattle (admin write protection applies) |
+| `DELETE /api/suppressions/:id` | Delete a suppression rule and re-score via Rattle (admin write protection applies) |
+
+## Security notes
+
+- Use a **read-only** UniFi API key. GooseWatch only reads from UniFi, scanner, and CrowdSec sources.
+- The API key is read from a file and never printed, logged, or stored in the database.
+- The archive contains your network's device names, IPs, and MACs; keep the database private and out of version control (`.gitignore` excludes `*.db`).
+- The web UI has no login. Keep it on loopback or a trusted LAN, and never expose it to the internet.
+
+## License
+
+MIT. See [LICENSE](../LICENSE).
+
+## GooseCage Status and Blocking Trial (Phase 1)
+
+`GET /api/goosecage/status` (admin IPs only) returns the GooseCage audit history and protection counts, plus:
+
+- `protected_mac_count`: number of MACs in `PROTECTED_INFRA_MACS`.
+- `trial_ledger`: up to 25 most recent rows from the record-only `goosecage_trial_ledger` table (empty if the trial has not run).
+- `trial_mode`: always `RECORD_ONLY_NO_BLOCK`; the trial never blocks anything.
+
+The default UniFi TLS certificate pin path used by the collector moved from the former assistant-specific config directory `...` to `~/.config/honksec/...`; `UNIFI_CERT_SHA256_FILE` still overrides it.

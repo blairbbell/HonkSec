@@ -1,0 +1,27 @@
+# Bazel build outputs and convenience symlinks
+bazel-*
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# GooseWatch SQLite archives (contain your own network data; never commit)
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.lock
+
+# Local configuration and secrets
+.env
+.env.*
+*.key
+unifi-key*
+
+# Logs and editor/OS noise
+*.log
+.DS_Store
+*.swp

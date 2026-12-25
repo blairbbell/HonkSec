@@ -1,0 +1,16 @@
+# =============================================================================
+# File: core/BUILD.bazel
+# Project: gooseintel-audit (HonkSec / GooseIntel Passive Threat-Intel Core)
+# Purpose:
+#   Bazel library target for the formally verified #![total] passive threat-
+#   intelligence attribution and risk-scoring core (//core:gooseintel_audit_core).
+#   Verifies core/src/lib.rt against core/specs/Lib.antt and core/proofs/Lib.antt
+#   at compile time with zero axioms.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "gooseintel_audit_core",
+    visibility = ["//visibility:public"],
+)

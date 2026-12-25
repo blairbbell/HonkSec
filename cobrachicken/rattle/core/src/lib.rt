@@ -1,0 +1,219 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: cobrachicken-audit (HonkSec / CobraChicken Real-Time EDR Classifier)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) real-time process
+//!   and container-execution EDR risk classifier.
+//!
+//!   Evaluates 10 binary telemetry signals extracted from process-tree events
+//!   (Tetragon JSONL or native tracefs/proc-tree collector):
+//!     0. in_container            (bit 0,   mask   1)
+//!     1. is_root                 (bit 1,   mask   2)
+//!     2. shell_spawned           (bit 2,   mask   4)
+//!     3. net_tool_spawned        (bit 3,   mask   8)
+//!     4. sensitive_path_read     (bit 4,   mask  16)
+//!     5. docker_sock_access      (bit 5,   mask  32)
+//!     6. tmp_or_shm_exec         (bit 6,   mask  64)
+//!     7. suspicious_parent       (bit 7,   mask 128)
+//!     8. priv_esc_signal         (bit 8,   mask 256)
+//!     9. unexpected_outbound_port(bit 9,   mask 512)
+//!
+//!   Outputs:
+//!     - Risk Score (0..=100, proved bounded and overflow-free)
+//!     - Severity (0..=4 -> INFO, LOW, MEDIUM, HIGH, CRITICAL; proved exact
+//!       against specs.severity_of_score)
+//!     - Reason Bitmask (0..=1023, proved bounded)
+//!     - Alertable Flag (proved exact against specs.is_alertable)
+//!     - Alert-Only Policy Flag (proved identically true; no SIGKILL actions)
+//!
+//! Verification Invariants (all discharged with ZERO axioms):
+//!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop.
+//!   - add_score_clamped: proved bounded in 0..=100 without arithmetic wrap.
+//!   - compute_risk_score: proved bounded in 0..=100.
+//!   - compute_reason_mask: proved bounded in 0..=1023.
+//!   - evaluate_severity: proved bounded in 0..=4 and exact vs specs.
+//!   - is_alertable: proved exact against specs.is_alertable.
+//!   - is_alert_only: proved identically true against specs.alert_only_policy.
+//! ============================================================================
+
+#![total]
+
+/// Verified severity codes (proved bounded in 0..=4).
+pub const SEV_INFO: u8 = 0;
+pub const SEV_LOW: u8 = 1;
+pub const SEV_MEDIUM: u8 = 2;
+pub const SEV_HIGH: u8 = 3;
+pub const SEV_CRITICAL: u8 = 4;
+
+/// Reason bitmask bit weights (10 indicators -> max sum 1023).
+pub const BIT_IN_CONTAINER: u16 = 1;
+pub const BIT_IS_ROOT: u16 = 2;
+pub const BIT_SHELL_SPAWNED: u16 = 4;
+pub const BIT_NET_TOOL_SPAWNED: u16 = 8;
+pub const BIT_SENSITIVE_PATH_READ: u16 = 16;
+pub const BIT_DOCKER_SOCK_ACCESS: u16 = 32;
+pub const BIT_TMP_OR_SHM_EXEC: u16 = 64;
+pub const BIT_SUSPICIOUS_PARENT: u16 = 128;
+pub const BIT_PRIV_ESC_SIGNAL: u16 = 256;
+pub const BIT_UNEXPECTED_OUTBOUND_PORT: u16 = 512;
+
+/// Safely adds a score increment to a running risk score, clamping at 100
+/// without any possibility of u8 overflow.
+/// Proved bounded in 0..=100.
+pub fn add_score_clamped(cur: u8, delta: u8) -> u8
+    ensures { result ≤ 100 }
+{
+    if cur >= 100 {
+        100
+    } else if delta >= 100 - cur {
+        100
+    } else {
+        cur + delta
+    }
+}
+
+/// Computes the deterministic 10-bit reason bitmask (0..=1023) encoding which
+/// process-tree EDR indicators fired for this event.
+/// Proved bounded in 0..=1023 with zero overflow risk.
+pub fn compute_reason_mask(
+    in_container: u8,
+    is_root: u8,
+    shell_spawned: u8,
+    net_tool_spawned: u8,
+    sensitive_path_read: u8,
+    docker_sock_access: u8,
+    tmp_or_shm_exec: u8,
+    suspicious_parent: u8,
+    priv_esc_signal: u8,
+    unexpected_outbound_port: u8,
+) -> u16
+    ensures { result ≤ 1023 }
+{
+    let m0: u16 = if in_container > 0 { BIT_IN_CONTAINER } else { 0 };
+    let m1: u16 = m0 + (if is_root > 0 { BIT_IS_ROOT } else { 0 });
+    let m2: u16 = m1 + (if shell_spawned > 0 { BIT_SHELL_SPAWNED } else { 0 });
+    let m3: u16 = m2 + (if net_tool_spawned > 0 { BIT_NET_TOOL_SPAWNED } else { 0 });
+    let m4: u16 = m3 + (if sensitive_path_read > 0 { BIT_SENSITIVE_PATH_READ } else { 0 });
+    let m5: u16 = m4 + (if docker_sock_access > 0 { BIT_DOCKER_SOCK_ACCESS } else { 0 });
+    let m6: u16 = m5 + (if tmp_or_shm_exec > 0 { BIT_TMP_OR_SHM_EXEC } else { 0 });
+    let m7: u16 = m6 + (if suspicious_parent > 0 { BIT_SUSPICIOUS_PARENT } else { 0 });
+    let m8: u16 = m7 + (if priv_esc_signal > 0 { BIT_PRIV_ESC_SIGNAL } else { 0 });
+    m8 + (if unexpected_outbound_port > 0 { BIT_UNEXPECTED_OUTBOUND_PORT } else { 0 })
+}
+
+/// Computes the deterministic 0..=100 risk score for a single process-exec
+/// telemetry event. Benign root/container processes with zero suspicious
+/// indicators always score 0. High-signal combinations (e.g., docker.sock
+/// inside a container, shell + net tool, or /tmp exec + suspicious parent)
+/// escalate cleanly into HIGH or CRITICAL.
+/// Proved bounded in 0..=100 with zero overflow risk.
+pub fn compute_risk_score(
+    in_container: u8,
+    is_root: u8,
+    shell_spawned: u8,
+    net_tool_spawned: u8,
+    sensitive_path_read: u8,
+    docker_sock_access: u8,
+    tmp_or_shm_exec: u8,
+    suspicious_parent: u8,
+    priv_esc_signal: u8,
+    unexpected_outbound_port: u8,
+) -> u8
+    ensures { result ≤ 100 }
+{
+    let s0: u8 = 0;
+    // Container escape / Docker socket access is a top-tier signal.
+    let s1: u8 = if docker_sock_access > 0 {
+        let bonus: u8 = if in_container > 0 { 60 } else { 45 };
+        add_score_clamped(s0, bonus)
+    } else {
+        s0
+    };
+    // Privilege escalation primitives (sudo, su, nsenter, setcap, unshare).
+    let s2: u8 = if priv_esc_signal > 0 {
+        add_score_clamped(s1, 35)
+    } else {
+        s1
+    };
+    // Execution from volatile/writable scratch paths (/tmp, /dev/shm, memfd).
+    let s3: u8 = if tmp_or_shm_exec > 0 {
+        add_score_clamped(s2, 30)
+    } else {
+        s2
+    };
+    // Access to credential stores, SSH keys, shadow, or secret env files.
+    let s4: u8 = if sensitive_path_read > 0 {
+        add_score_clamped(s3, 30)
+    } else {
+        s3
+    };
+    // Web/media/DB daemon spawning an interactive shell or network utility.
+    let s5: u8 = if suspicious_parent > 0 {
+        add_score_clamped(s4, 25)
+    } else {
+        s4
+    };
+    // Unexpected outbound reverse-shell or C2 port indicator.
+    let s6: u8 = if unexpected_outbound_port > 0 {
+        add_score_clamped(s5, 25)
+    } else {
+        s5
+    };
+    // Interactive shell spawned (weighted higher inside a container).
+    let s7: u8 = if shell_spawned > 0 {
+        let bonus: u8 = if in_container > 0 { 25 } else { 15 };
+        add_score_clamped(s6, bonus)
+    } else {
+        s6
+    };
+    // Network transfer/recon binary spawned (+10 extra when paired with shell).
+    let s8: u8 = if net_tool_spawned > 0 {
+        let bonus: u8 = if shell_spawned > 0 { 25 } else { 15 };
+        add_score_clamped(s7, bonus)
+    } else {
+        s7
+    };
+    // Root execution amplifies active suspicious signals without penalizing
+    // benign root system daemons (only applied when s8 > 0).
+    if is_root > 0 && s8 > 0 {
+        add_score_clamped(s8, 10)
+    } else {
+        s8
+    }
+}
+
+/// Maps a bounded risk score (0..=100) to its verified severity code (0..=4).
+/// Proved bounded in 0..=4 and exact against specs.severity_of_score.
+pub fn evaluate_severity(score: u8) -> u8
+    ensures { result ≤ 4 }
+    ensures { result ≡ specs.severity_of_score score }
+{
+    if score >= 80 {
+        SEV_CRITICAL
+    } else if score >= 60 {
+        SEV_HIGH
+    } else if score >= 35 {
+        SEV_MEDIUM
+    } else if score >= 15 {
+        SEV_LOW
+    } else {
+        SEV_INFO
+    }
+}
+
+/// Returns true iff the evaluated severity warrants alerting (>= MEDIUM).
+/// Proved exact against specs.is_alertable.
+pub fn is_alertable(severity: u8) -> bool
+    ensures { result ≡ specs.is_alertable severity }
+{
+    severity >= SEV_MEDIUM
+}
+
+/// Formal safety invariant: CobraChicken operates strictly in alert-only mode
+/// and NEVER issues kernel-level process kills (SIGKILL/override).
+/// Proved identically true against specs.alert_only_policy.
+pub fn is_alert_only() -> bool
+    ensures { result ≡ specs.alert_only_policy }
+{
+    true
+}

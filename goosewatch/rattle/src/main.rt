@@ -1,0 +1,326 @@
+#![dialect(Rust)]
+
+//! ============================================================================
+//! File: src/main.rt
+//! Project: honeypot-audit (Rattle UniFi Honeypot & Security Analyzer)
+//! Purpose:
+//!   Command-line interface wrapping the formally verified #![total] Rattle
+//!   core (honeypot_audit_core). Reads tab-separated security event records
+//!   from stdin or --input PATH, classifies every record via the proved core
+//!   functions, and emits tab-separated risk verdicts on stdout.
+//!
+//! Input TSV format (10 columns per line; blank lines and # comments skipped):
+//!   event_id\tkind\tsrc_vlan\tdst_vlan\tdst_port\twan_inbound\tunknown_device\tport_sweep\tips_high_sev\tknown_noise
+//!
+//! Output TSV format (6 columns per line):
+//!   event_id\trisk_code\trisk_label\tflags_mask\tflags_csv\tactionable
+//!
+//! Safety & Security Model:
+//!   - Strictly read-only: performs zero network calls, zero file writes, and
+//!     never mutates system state.
+//!   - Panic-free on malformed input lines: invalid rows are counted and
+//!     skipped with a warning on stderr so batch pipelines never abort.
+//! ============================================================================
+
+use std::env;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::process;
+
+const VERSION: &str = "1.0.0";
+
+/// Parsed CLI configuration.
+struct Config {
+    classify: bool,
+    input_path: Option<String>,
+    summary: bool,
+}
+
+/// Aggregate risk counts accumulated across a batch run.
+struct SummaryCounts {
+    total: u64,
+    malformed: u64,
+    info: u64,
+    low: u64,
+    medium: u64,
+    high: u64,
+    critical: u64,
+    actionable: u64,
+}
+
+impl SummaryCounts {
+    fn new() -> Self {
+        Self {
+            total: 0,
+            malformed: 0,
+            info: 0,
+            low: 0,
+            medium: 0,
+            high: 0,
+            critical: 0,
+            actionable: 0,
+        }
+    }
+}
+
+/// Prints CLI usage instructions to stdout.
+fn print_usage() {
+    println!("honeypot-audit {} - formally verified UniFi honeypot & security risk classifier (Rattle)", VERSION);
+    println!();
+    println!("USAGE:");
+    println!("  honeypot-audit --classify [--input PATH] [--summary]");
+    println!("  honeypot-audit --help | --version");
+    println!();
+    println!("OPTIONS:");
+    println!("  --classify        Read 10-column event TSV (stdin or --input) and emit 6-column verdict TSV");
+    println!("  --input PATH      Read event TSV from PATH instead of stdin");
+    println!("  --summary         Print aggregate risk counts to stderr after classification");
+    println!("  -V, --version     Show version");
+    println!("  -h, --help        Show this help");
+}
+
+/// Parses command-line arguments without panicking.
+fn parse_args() -> Result<Config, String> {
+    let mut cfg = Config {
+        classify: false,
+        input_path: None,
+        summary: false,
+    };
+    let args: Vec<String> = env::args().collect();
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("honeypot-audit {}", VERSION);
+                process::exit(0);
+            }
+            "--classify" => {
+                cfg.classify = true;
+            }
+            "--summary" => {
+                cfg.summary = true;
+            }
+            "--input" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--input requires a file path".to_string());
+                }
+                cfg.input_path = Some(args[i].clone());
+            }
+            other => {
+                return Err(format!("unknown argument: {}", other));
+            }
+        }
+        i += 1;
+    }
+    if !cfg.classify {
+        if cfg.input_path.is_some() || cfg.summary {
+            cfg.classify = true;
+        } else {
+            print_usage();
+            process::exit(0);
+        }
+    }
+    Ok(cfg)
+}
+
+/// Parses an event kind field (numeric 0..=4 or lowercase/uppercase label).
+fn parse_kind(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "unknown" => Some(honeypot_audit_core::KIND_UNKNOWN),
+        "1" | "honeypot" => Some(honeypot_audit_core::KIND_HONEYPOT),
+        "2" | "ips" | "threat" => Some(honeypot_audit_core::KIND_IPS),
+        "3" | "firewall" | "fw" => Some(honeypot_audit_core::KIND_FIREWALL),
+        "4" | "flow" | "traffic_flow" => Some(honeypot_audit_core::KIND_FLOW),
+        _ => None,
+    }
+}
+
+/// Parses a boolean field accepting 0/1, false/true, no/yes.
+fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "no" | "f" | "n" => Some(false),
+        "1" | "true" | "yes" | "t" | "y" => Some(true),
+        _ => None,
+    }
+}
+
+/// Maps a verified risk level (0..=4) to its uppercase human-readable label.
+fn risk_label(code: u8) -> &'static str {
+    match code {
+        honeypot_audit_core::RISK_INFO => "INFO",
+        honeypot_audit_core::RISK_LOW => "LOW",
+        honeypot_audit_core::RISK_MEDIUM => "MEDIUM",
+        honeypot_audit_core::RISK_HIGH => "HIGH",
+        honeypot_audit_core::RISK_CRITICAL => "CRITICAL",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Formats an 8-bit risk factor bitmask into a stable comma-separated list.
+fn format_flags_csv(mask: u8) -> String {
+    let mut parts: Vec<&'static str> = Vec::with_capacity(8);
+    if (mask & honeypot_audit_core::FLAG_HONEYPOT_HIT) != 0 {
+        parts.push("honeypot_hit");
+    }
+    if (mask & honeypot_audit_core::FLAG_CROSS_VLAN) != 0 {
+        parts.push("cross_vlan");
+    }
+    if (mask & honeypot_audit_core::FLAG_LATERAL_PORT) != 0 {
+        parts.push("lateral_port");
+    }
+    if (mask & honeypot_audit_core::FLAG_WAN_INBOUND) != 0 {
+        parts.push("wan_inbound");
+    }
+    if (mask & honeypot_audit_core::FLAG_UNKNOWN_DEVICE) != 0 {
+        parts.push("unknown_device");
+    }
+    if (mask & honeypot_audit_core::FLAG_PORT_SWEEP) != 0 {
+        parts.push("port_sweep");
+    }
+    if (mask & honeypot_audit_core::FLAG_IPS_HIGH_SEV) != 0 {
+        parts.push("ips_high_sev");
+    }
+    if (mask & honeypot_audit_core::FLAG_KNOWN_NOISE) != 0 {
+        parts.push("known_noise");
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(",")
+    }
+}
+
+/// Classifies all TSV lines from reader, writing verdict rows to writer.
+fn process_stream<R: BufRead, W: Write>(
+    reader: R,
+    writer: &mut W,
+    counts: &mut SummaryCounts,
+) -> io::Result<()> {
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 10 {
+            counts.malformed += 1;
+            eprintln!("honeypot-audit: warning: line {} malformed (expected 10 cols, got {})", idx + 1, cols.len());
+            continue;
+        }
+        let event_id = cols[0].trim();
+        let kind = match parse_kind(cols[1]) {
+            Some(v) => v,
+            None => { counts.malformed += 1; continue; }
+        };
+        let src_vlan: u16 = match cols[2].trim().parse::<u16>() {
+            Ok(v) => v,
+            Err(_) => { counts.malformed += 1; continue; }
+        };
+        let dst_vlan: u16 = match cols[3].trim().parse::<u16>() {
+            Ok(v) => v,
+            Err(_) => { counts.malformed += 1; continue; }
+        };
+        let dst_port: u16 = match cols[4].trim().parse::<u16>() {
+            Ok(v) => v,
+            Err(_) => { counts.malformed += 1; continue; }
+        };
+        let wan_inbound = match parse_bool(cols[5]) {
+            Some(v) => v,
+            None => { counts.malformed += 1; continue; }
+        };
+        let unknown_device = match parse_bool(cols[6]) {
+            Some(v) => v,
+            None => { counts.malformed += 1; continue; }
+        };
+        let port_sweep = match parse_bool(cols[7]) {
+            Some(v) => v,
+            None => { counts.malformed += 1; continue; }
+        };
+        let ips_high_sev = match parse_bool(cols[8]) {
+            Some(v) => v,
+            None => { counts.malformed += 1; continue; }
+        };
+        let known_noise = match parse_bool(cols[9]) {
+            Some(v) => v,
+            None => { counts.malformed += 1; continue; }
+        };
+
+        // Invoke formally verified #![total] Rattle core functions.
+        let cross_vlan = honeypot_audit_core::is_cross_vlan(src_vlan, dst_vlan);
+        let lateral_port = honeypot_audit_core::classify_port_sensitivity(dst_port);
+        let flags_mask = honeypot_audit_core::compute_flags(
+            kind, cross_vlan, lateral_port, wan_inbound, unknown_device, port_sweep, ips_high_sev, known_noise,
+        );
+        let risk = honeypot_audit_core::evaluate_risk(
+            kind, cross_vlan, lateral_port, wan_inbound, unknown_device, port_sweep, ips_high_sev, known_noise,
+        );
+        let actionable = honeypot_audit_core::is_actionable(risk);
+
+        counts.total += 1;
+        match risk {
+            honeypot_audit_core::RISK_INFO => counts.info += 1,
+            honeypot_audit_core::RISK_LOW => counts.low += 1,
+            honeypot_audit_core::RISK_MEDIUM => counts.medium += 1,
+            honeypot_audit_core::RISK_HIGH => counts.high += 1,
+            honeypot_audit_core::RISK_CRITICAL => counts.critical += 1,
+            _ => {}
+        }
+        if actionable {
+            counts.actionable += 1;
+        }
+
+        writeln!(
+            writer,
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            event_id,
+            risk,
+            risk_label(risk),
+            flags_mask,
+            format_flags_csv(flags_mask),
+            if actionable { 1 } else { 0 }
+        )?;
+    }
+    writer.flush()
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("honeypot-audit: error: {}", e);
+            process::exit(2);
+        }
+    };
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    let mut counts = SummaryCounts::new();
+    let res = match cfg.input_path {
+        Some(ref path) => match File::open(path) {
+            Ok(f) => process_stream(BufReader::new(f), &mut writer, &mut counts),
+            Err(e) => {
+                eprintln!("honeypot-audit: error: failed to open {}: {}", path, e);
+                process::exit(2);
+            }
+        },
+        None => {
+            let stdin = io::stdin();
+            process_stream(stdin.lock(), &mut writer, &mut counts)
+        }
+    };
+    if let Err(e) = res {
+        eprintln!("honeypot-audit: error: I/O failure: {}", e);
+        process::exit(2);
+    }
+    if cfg.summary {
+        eprintln!(
+            "SUMMARY total={} critical={} high={} medium={} low={} info={} actionable={} malformed={}",
+            counts.total, counts.critical, counts.high, counts.medium, counts.low, counts.info, counts.actionable, counts.malformed
+        );
+    }
+}

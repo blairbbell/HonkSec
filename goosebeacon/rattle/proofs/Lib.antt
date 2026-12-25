@@ -1,0 +1,11 @@
+-- =============================================================================
+-- File: proofs/Lib.antt
+-- Project: goosebeacon-audit (HonkSec / GooseBeacon Outbound C2 & Exfil Detector)
+-- Purpose:
+--   AnTT proof module for the top-level //:goosebeacon_audit binary target.
+-- =============================================================================
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

@@ -1,0 +1,7 @@
+"""goosecage-gate: formally verified record-only blocking trial gate in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

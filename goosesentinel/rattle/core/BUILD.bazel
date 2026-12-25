@@ -1,0 +1,17 @@
+# =============================================================================
+# File: core/BUILD.bazel
+# Project: goosesentinel-audit (HonkSec / GooseSentinel Privilege & Persistence Watchdog)
+# Purpose:
+#   Bazel library target for the formally verified #![total] privilege and
+#   persistence scoring core (//core:goosesentinel_audit_core). Verifies
+#   core/src/lib.rt against the AnTT mathematical specifications in
+#   core/specs/Lib.antt and proofs in core/proofs/Lib.antt at compile time
+#   with zero axioms.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "goosesentinel_audit_core",
+    visibility = ["//visibility:public"],
+)

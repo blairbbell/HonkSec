@@ -1,0 +1,41 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: goosesentinel-audit (HonkSec / GooseSentinel Privilege & Persistence Watchdog)
+-- Purpose:
+--   Mathematical specifications in AnTT for //core:goosesentinel_audit_core.
+--   Contracts in core/src/lib.rt reference these definitions via specs.<name>.
+--   Every proof is checked by the AnTT kernel at compile time with zero axioms.
+--
+-- Constants:
+--   Risk levels (0..=4):
+--     0=INFO, 1=LOW, 2=MEDIUM, 3=HIGH, 4=CRITICAL
+--   8-bit privilege & persistence bitmask (sum <= 255):
+--     bit 0 (1):   FLAG_AUTH_FILE_DRIFT      (/etc/passwd, group, sudoers, authorized_keys)
+--     bit 1 (2):   FLAG_PERSISTENCE_DRIFT    (crontabs, systemd units, boot/rc scripts)
+--     bit 2 (4):   FLAG_PRIV_ESCALATION      (UID 0, sudo/wheel/docker group add, root auth)
+--     bit 3 (8):   FLAG_CONTAINER_PRIV_DRIFT (privileged, dangerous caps, docker.sock mount)
+--     bit 4 (16):  FLAG_UNEXPECTED_CONTAINER (new running container not in baseline)
+--     bit 5 (32):  FLAG_UNIFI_ADMIN_AUDIT    (gateway AUDIT login / policy / firewall change)
+--     bit 6 (64):  FLAG_SSH_AUTH_ANOMALY     (unexpected SSH login, new IP, brute+success)
+--     bit 7 (128): FLAG_KNOWN_MAINTENANCE    (expected baseline/maintenance noise flag)
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use leb
+from std.Bool use Bool, cond
+
+-- Exact 8-bit sentinel signal bitmask (guaranteed <= 255).
+abbrev pub sentinel_flags_mask : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+sentinel_flags_mask auth pers priv ctr unexp unifi ssh maint =
+    (cond auth 1 0)
+    + (cond pers 2 0)
+    + (cond priv 4 0)
+    + (cond ctr 8 0)
+    + (cond unexp 16 0)
+    + (cond unifi 32 0)
+    + (cond ssh 64 0)
+    + (cond maint 128 0)
+
+-- Actionable verdict: true iff risk level is HIGH (3) or CRITICAL (4).
+abbrev pub actionable : ℕ → Bool
+actionable risk = leb 3 risk

@@ -1,0 +1,17 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: gooseintel-audit (HonkSec / GooseIntel Passive Threat-Intel Core)
+# Purpose:
+#   Bazel Bzlmod root module definition for gooseintel-audit. Declares the
+#   local Rattle toolchain dependency so both the formally verified #![total]
+#   core (//core:gooseintel_audit_core) and the CLI binary (//:gooseintel-audit)
+#   build fully offline against the local Rattle checkout with zero network calls.
+# =============================================================================
+
+"""gooseintel-audit: formally verified passive threat-intelligence & attacker-dossier classifier in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../../rattle/rattle",
+)

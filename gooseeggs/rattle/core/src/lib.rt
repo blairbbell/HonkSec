@@ -1,0 +1,178 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: gooseeggs-audit (HonkSec / GooseEggs Asset & New-Device Watcher Core)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) LAN asset and
+//!   new-device anomaly classifier.
+//!
+//! Verification Invariants (discharged with ZERO axioms):
+//!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop.
+//!   - add_score_clamped: proved bounded in 0..=100 without arithmetic wrap.
+//!   - compute_asset_score: proved bounded in 0..=100.
+//!   - is_known_clean: proved exact against specs.known_clean (known-asset suppression).
+//!   - is_vlan_jump_critical: proved exact against specs.vlan_jump_critical.
+//!   - evaluate_severity: proved bounded in 0..=4 with monotonic escalation.
+//!   - is_alertable: proved exact against specs.alertable.
+//! ============================================================================
+
+#![total]
+
+/// Verified severity codes (proved bounded in 0..=4).
+pub const SEV_INFO: u8 = 0;
+pub const SEV_LOW: u8 = 1;
+pub const SEV_MEDIUM: u8 = 2;
+pub const SEV_HIGH: u8 = 3;
+pub const SEV_CRITICAL: u8 = 4;
+
+/// Safely adds a score increment to a running risk score, clamping at 100
+/// without any possibility of u8 overflow.
+pub fn add_score_clamped(cur: u8, delta: u8) -> u8
+    ensures { result ≤ 100 }
+{
+    if cur >= 100 {
+        100
+    } else if delta >= 100 - cur {
+        100
+    } else {
+        cur + delta
+    }
+}
+
+/// Known-asset suppression gate: returns true iff the asset is already known
+/// and has zero anomaly flags.
+pub fn is_known_clean(
+    is_known_asset: u8,
+    is_new_mac: u8,
+    vlan_jumped: u8,
+    vendor_mismatch: u8,
+    hostname_changed: u8,
+    rogue_static_or_dhcp: u8,
+) -> bool
+    ensures {
+        result ≡ specs.known_clean
+            is_known_asset
+            is_new_mac
+            vlan_jumped
+            vendor_mismatch
+            hostname_changed
+            rogue_static_or_dhcp
+    }
+{
+    is_known_asset >= 1
+        && is_new_mac == 0
+        && vlan_jumped == 0
+        && vendor_mismatch == 0
+        && hostname_changed == 0
+        && rogue_static_or_dhcp == 0
+}
+
+/// VLAN-jump critical escalation check.
+pub fn is_vlan_jump_critical(
+    vlan_jumped: u8,
+    to_sensitive_vlan: u8,
+    rogue_static_or_dhcp: u8,
+) -> bool
+    ensures {
+        result ≡ specs.vlan_jump_critical
+            vlan_jumped
+            to_sensitive_vlan
+            rogue_static_or_dhcp
+    }
+{
+    vlan_jumped >= 1 && (to_sensitive_vlan >= 1 || rogue_static_or_dhcp >= 1)
+}
+
+/// Deterministic bounded asset anomaly risk score (0..=100).
+pub fn compute_asset_score(
+    is_known_asset: u8,
+    is_new_mac: u8,
+    vlan_jumped: u8,
+    to_sensitive_vlan: u8,
+    vendor_mismatch: u8,
+    hostname_changed: u8,
+    rogue_static_or_dhcp: u8,
+    is_wired: u8,
+) -> u8
+    ensures { result ≤ 100 }
+{
+    if is_known_clean(
+        is_known_asset,
+        is_new_mac,
+        vlan_jumped,
+        vendor_mismatch,
+        hostname_changed,
+        rogue_static_or_dhcp,
+    ) {
+        return 0;
+    }
+
+    let mut score: u8 = 0;
+    if is_new_mac >= 1 {
+        score = add_score_clamped(score, 40);
+        if is_wired >= 1 {
+            score = add_score_clamped(score, 20);
+        }
+    }
+    if vlan_jumped >= 1 {
+        score = add_score_clamped(score, 45);
+        if to_sensitive_vlan >= 1 {
+            score = add_score_clamped(score, 35);
+        }
+    }
+    if rogue_static_or_dhcp >= 1 {
+        score = add_score_clamped(score, 50);
+    }
+    if vendor_mismatch >= 1 {
+        score = add_score_clamped(score, 30);
+    }
+    if hostname_changed >= 1 {
+        score = add_score_clamped(score, 15);
+    }
+    score
+}
+
+/// Monotonic severity classifier (0..=4) with known-asset suppression and
+/// guaranteed VLAN-jump escalation.
+pub fn evaluate_severity(
+    score: u8,
+    is_known_asset: u8,
+    is_new_mac: u8,
+    vlan_jumped: u8,
+    to_sensitive_vlan: u8,
+    vendor_mismatch: u8,
+    hostname_changed: u8,
+    rogue_static_or_dhcp: u8,
+) -> u8
+    ensures { result ≤ 4 }
+{
+    if is_known_clean(
+        is_known_asset,
+        is_new_mac,
+        vlan_jumped,
+        vendor_mismatch,
+        hostname_changed,
+        rogue_static_or_dhcp,
+    ) {
+        return SEV_INFO;
+    }
+    if is_vlan_jump_critical(vlan_jumped, to_sensitive_vlan, rogue_static_or_dhcp) || score >= 80 {
+        return SEV_CRITICAL;
+    }
+    if vlan_jumped >= 1 || rogue_static_or_dhcp >= 1 || score >= 60 {
+        return SEV_HIGH;
+    }
+    if is_new_mac >= 1 || vendor_mismatch >= 1 || score >= 30 {
+        return SEV_MEDIUM;
+    }
+    if hostname_changed >= 1 || score >= 10 {
+        return SEV_LOW;
+    }
+    SEV_INFO
+}
+
+/// Returns true iff severity >= MEDIUM (2).
+pub fn is_alertable(severity: u8) -> bool
+    ensures { result ≡ specs.alertable severity }
+{
+    severity >= SEV_MEDIUM
+}

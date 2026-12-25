@@ -1,0 +1,25 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: pelicanbrief-audit (HonkSec / PelicanBrief Daily Posture Core)
+-- Purpose:
+--   AnTT formal mathematical specifications for //core:pelicanbrief_audit_core.
+--   Specifies the escalation predicate, critical breach predicate, and
+--   FlockWatch health predicate discharged at compile time with zero axioms.
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb
+from std.Bool use Bool, true, false, cond
+
+-- Escalation predicate: true iff posture status >= ORANGE (2) OR threat score >= 50.
+abbrev pub needs_escalation : ℕ → ℕ → Bool
+needs_escalation status score = cond (leb 2 status) true (leb 50 score)
+
+-- Critical breach predicate: true iff any canary tripwire hit OR critical kill chain.
+abbrev pub critical_breach : ℕ → ℕ → Bool
+critical_breach canary_hits kill_chain_crit = cond (leb 1 canary_hits) true (leb 1 kill_chain_crit)
+
+-- FlockWatch health predicate: healthy iff score >= 80, hung == 0, and retry_loops == 0.
+abbrev pub flock_healthy : ℕ → ℕ → ℕ → Bool
+flock_healthy score hung retries =
+  cond (leb 80 score) (cond (leb 1 hung) false (cond (leb 1 retries) false true)) false

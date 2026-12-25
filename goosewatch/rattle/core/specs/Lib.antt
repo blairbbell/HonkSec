@@ -1,0 +1,87 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: honeypot-audit (Rattle UniFi Honeypot & Security Analyzer)
+-- Purpose:
+--   Mathematical specifications in AnTT for //core:honeypot_audit_core.
+--   Contracts in core/src/lib.rt reference these definitions via specs.<name>.
+--   Every proof is checked by the AnTT kernel at compile time with zero axioms.
+--
+-- Constants:
+--   Event kinds: 0=UNKNOWN, 1=HONEYPOT, 2=IPS, 3=FIREWALL, 4=FLOW
+--   Risk levels: 0=INFO, 1=LOW, 2=MEDIUM, 3=HIGH, 4=CRITICAL
+--   Flags mask (8-bit, sum <= 255):
+--     bit 0 (1):   FLAG_HONEYPOT_HIT   (event is a honeypot hit)
+--     bit 1 (2):   FLAG_CROSS_VLAN     (src_vlan != dst_vlan, both non-zero)
+--     bit 2 (4):   FLAG_LATERAL_PORT   (sensitive lateral-movement/admin port)
+--     bit 3 (8):   FLAG_WAN_INBOUND    (inbound traffic from external WAN)
+--     bit 4 (16):  FLAG_UNKNOWN_DEVICE (source device not in known client table)
+--     bit 5 (32):  FLAG_PORT_SWEEP     (burst of >= 5 distinct ports in window)
+--     bit 6 (64):  FLAG_IPS_HIGH_SEV   (high/critical IPS signature severity)
+--     bit 7 (128): FLAG_KNOWN_NOISE    (matched known benign scanner/IoT noise)
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use leb
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
+
+-- Natural number equality expressed solely via primitive leb (<=).
+abbrev pub nat_eq : ℕ → ℕ → Bool
+nat_eq a b = leb a b && leb b a
+
+-- True iff a TCP/UDP destination port is a sensitive lateral-movement, remote
+-- administration, database, or container-daemon port.
+abbrev pub is_lateral_port : ℕ → Bool
+is_lateral_port p =
+    nat_eq p 21
+    || nat_eq p 22
+    || nat_eq p 23
+    || nat_eq p 135
+    || nat_eq p 139
+    || nat_eq p 445
+    || nat_eq p 1433
+    || nat_eq p 2375
+    || nat_eq p 3306
+    || nat_eq p 3389
+    || nat_eq p 5432
+    || nat_eq p 5900
+    || nat_eq p 6379
+    || nat_eq p 8080
+    || nat_eq p 8443
+
+-- True iff both VLAN IDs are non-zero (known) and belong to different VLANs.
+abbrev pub cross_vlan : ℕ → ℕ → Bool
+cross_vlan src_vlan dst_vlan =
+    not (nat_eq src_vlan 0)
+    && not (nat_eq dst_vlan 0)
+    && not (nat_eq src_vlan dst_vlan)
+
+-- Exact 8-bit risk factor bitmask (guaranteed <= 255).
+abbrev pub flags_mask : ℕ → Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+flags_mask kind cv lat wan unk sweep ips_hi noise =
+    (cond (nat_eq kind 1) 1 0)
+    + (cond cv 2 0)
+    + (cond lat 4 0)
+    + (cond wan 8 0)
+    + (cond unk 16 0)
+    + (cond sweep 32 0)
+    + (cond ips_hi 64 0)
+    + (cond noise 128 0)
+
+-- Deterministic security risk level in {0=INFO, 1=LOW, 2=MEDIUM, 3=HIGH, 4=CRITICAL}.
+abbrev pub risk_level : ℕ → Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+risk_level kind cv lat wan unk sweep ips_hi noise =
+    cond (nat_eq kind 1)
+        (cond (noise && not unk) 1
+            (cond (unk || cv || sweep) 4 3))
+        (cond noise 0
+            (cond (nat_eq kind 2)
+                (cond (ips_hi && (cv || lat || sweep)) 4
+                    (cond (ips_hi || sweep) 3 2))
+                (cond (nat_eq kind 3 || nat_eq kind 4)
+                    (cond ((cv && lat) || sweep) 3
+                        (cond (cv || lat) 2 1))
+                    (cond (sweep || (cv && lat)) 2 0))))
+
+-- Actionable verdict: true iff risk level is HIGH (3) or CRITICAL (4).
+abbrev pub actionable : ℕ → Bool
+actionable risk = leb 3 risk

@@ -1,0 +1,44 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: gooseeggs-audit (HonkSec / GooseEggs Asset & New-Device Watcher Core)
+-- Purpose:
+--   AnTT formal mathematical specifications for //core:gooseeggs_audit_core.
+--   Specifies known-asset suppression, VLAN-jump escalation, severity
+--   monotonicity, and alertable threshold discharged with zero axioms.
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb, eqb
+from std.Bool use Bool, true, false, cond
+
+-- Known-asset suppression predicate:
+-- True iff the asset is already known AND has zero drift flags
+-- (not new, no VLAN jump, no vendor mismatch, no hostname change, not rogue).
+abbrev pub known_clean : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+known_clean is_known is_new vlan_jumped vendor_mismatch hostname_changed rogue =
+  cond (leb 1 is_known)
+    (cond (eqb is_new 0)
+      (cond (eqb vlan_jumped 0)
+        (cond (eqb vendor_mismatch 0)
+          (cond (eqb hostname_changed 0)
+            (eqb rogue 0)
+            false)
+          false)
+        false)
+      false)
+    false
+
+-- VLAN-jump escalation predicate:
+-- True iff a device jumped VLANs onto a sensitive/trusted VLAN, or jumped VLANs
+-- while also showing rogue/vendor mismatch behavior.
+abbrev pub vlan_jump_critical : ℕ → ℕ → ℕ → Bool
+vlan_jump_critical vlan_jumped to_sensitive_vlan rogue =
+  cond (leb 1 vlan_jumped)
+    (cond (leb 1 to_sensitive_vlan)
+      true
+      (leb 1 rogue))
+    false
+
+-- Alertable predicate: severity >= 2 (MEDIUM, HIGH, or CRITICAL).
+abbrev pub alertable : ℕ → Bool
+alertable severity = leb 2 severity

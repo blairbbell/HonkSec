@@ -1,0 +1,11 @@
+-- =============================================================================
+-- File: proofs/Lib.antt
+-- Project: gooseeye-audit (HonkSec / GooseEye Network Recon Risk Classifier)
+-- Purpose:
+--   AnTT proof module for the top-level //:gooseeye_audit binary target.
+-- =============================================================================
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

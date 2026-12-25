@@ -1,0 +1,22 @@
+# =============================================================================
+# File: BUILD.bazel
+# Project: gooseverify-audit (HonkSec / GooseVerify Identity & Remote-Access Core)
+# Purpose:
+#   Top-level Bazel build target for the gooseverify-audit CLI binary.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "gooseverify_audit",
+    o3 = True,
+    deps = [
+        "//core:gooseverify_audit_core",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "gooseverify-audit",
+    actual = ":gooseverify_audit",
+)

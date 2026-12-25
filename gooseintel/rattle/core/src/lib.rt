@@ -1,0 +1,274 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: gooseintel-audit (HonkSec / GooseIntel Passive Threat-Intel Core)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) passive threat-
+//!   intelligence dossier classifier and deterministic risk-score engine.
+//!
+//!   Strictly passive by design: operates solely on pre-collected passive
+//!   third-party signals (RDAP/ASN, PTR, Shodan InternetDB, Tor bulk exit
+//!   list, local CrowdSec LAPI cache, and local GooseWatch event history).
+//!
+//! Attribution Categories (0..=5, evaluated in strict priority order):
+//!   - 5 (CLASS_CROWDSEC_KNOWN_BAD):     crowdsec_banned >= 1
+//!       CRITICAL if in_kill_chain >= 1 or max_event_sev >= 3, else HIGH
+//!   - 4 (CLASS_TOR_OR_VPN_EXIT):        is_tor >= 1 or is_bulletproof_or_proxy >= 1
+//!       HIGH if in_kill_chain >= 1 or max_event_sev >= 3, else MEDIUM
+//!   - 3 (CLASS_KNOWN_MASS_SCANNER):     is_scanner_tag >= 1
+//!       HIGH if in_kill_chain >= 1, else MEDIUM
+//!   - 2 (CLASS_TARGETED_CLOUD_VPS):     is_cloud_vps >= 1
+//!       HIGH if in_kill_chain >= 1 or event_count_24h >= 5, else MEDIUM
+//!   - 1 (CLASS_SHODAN_VULNERABLE_HOST): shodan_vuln_count >= 1
+//!       HIGH if shodan_vuln_count >= 3 (likely compromised bot/IoT), else MEDIUM
+//!   - 0 (CLASS_EXTERNAL_UNKNOWN):       fallback when no passive threat tag matches
+//!       LOW if elevated local activity/ports, else INFO
+//!
+//! Verification Invariants (all discharged with ZERO axioms):
+//!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop.
+//!   - is_crowdsec_escalated: proved exact against specs.crowdsec_escalated.
+//!   - is_cloud_targeted: proved exact against specs.cloud_targeted.
+//!   - evaluate_category: proved bounded in 0..=5.
+//!   - evaluate_severity: proved bounded in 0..=4.
+//!   - add_score_clamped: proved bounded in 0..=100 without overflow.
+//!   - compute_risk_score: proved bounded in 0..=100.
+//!   - is_actionable: proved exact against specs.actionable (sev >= 3).
+//!   - is_high_risk: proved exact against specs.high_risk (score >= 70).
+//! ============================================================================
+
+#![total]
+
+/// Verified severity levels (proved bounded in 0..=4).
+pub const SEV_INFO: u8 = 0;
+pub const SEV_LOW: u8 = 1;
+pub const SEV_MEDIUM: u8 = 2;
+pub const SEV_HIGH: u8 = 3;
+pub const SEV_CRITICAL: u8 = 4;
+
+/// Verified threat-actor attribution categories (proved bounded in 0..=5).
+pub const CLASS_EXTERNAL_UNKNOWN: u8 = 0;
+pub const CLASS_SHODAN_VULNERABLE_HOST: u8 = 1;
+pub const CLASS_TARGETED_CLOUD_VPS: u8 = 2;
+pub const CLASS_KNOWN_MASS_SCANNER: u8 = 3;
+pub const CLASS_TOR_OR_VPN_EXIT: u8 = 4;
+pub const CLASS_CROWDSEC_KNOWN_BAD: u8 = 5;
+
+/// Policy thresholds.
+pub const TARGETED_EVENT_THRESHOLD: u32 = 5;
+pub const HIGH_EVENT_THRESHOLD: u32 = 10;
+pub const BOT_VULN_THRESHOLD: u32 = 3;
+pub const HIGH_PORT_THRESHOLD: u32 = 10;
+pub const LOW_ACTIVITY_EVENTS: u32 = 3;
+pub const LOW_ACTIVITY_PORTS: u32 = 5;
+pub const HIGH_RISK_SCORE: u8 = 70;
+
+/// Returns true iff a CrowdSec-banned or Tor/proxy IP should escalate due to
+/// active kill-chain involvement or HIGH/CRITICAL local events.
+/// Proved exact against specs.crowdsec_escalated.
+pub fn is_crowdsec_escalated(in_kill_chain: u8, max_event_sev: u8) -> bool
+    ensures { result ≡ specs.crowdsec_escalated in_kill_chain max_event_sev }
+{
+    in_kill_chain >= 1 || max_event_sev >= SEV_HIGH
+}
+
+/// Returns true iff a cloud/VPS IP exhibits targeted behavior (either part of
+/// a correlated kill chain or >= 5 events within 24 hours).
+/// Proved exact against specs.cloud_targeted.
+pub fn is_cloud_targeted(in_kill_chain: u8, event_count_24h: u32) -> bool
+    ensures { result ≡ specs.cloud_targeted in_kill_chain event_count_24h }
+{
+    in_kill_chain >= 1 || event_count_24h >= TARGETED_EVENT_THRESHOLD
+}
+
+/// Deterministically classifies an external IP dossier into one of six
+/// attribution categories in strict priority order.
+/// Proved bounded in 0..=5.
+pub fn evaluate_category(
+    is_tor: u8,
+    crowdsec_banned: u8,
+    shodan_vuln_count: u32,
+    is_scanner_tag: u8,
+    is_cloud_vps: u8,
+    is_bulletproof_or_proxy: u8,
+) -> u8
+    ensures { result ≤ 5 }
+{
+    if crowdsec_banned >= 1 {
+        CLASS_CROWDSEC_KNOWN_BAD
+    } else if is_tor >= 1 || is_bulletproof_or_proxy >= 1 {
+        CLASS_TOR_OR_VPN_EXIT
+    } else if is_scanner_tag >= 1 {
+        CLASS_KNOWN_MASS_SCANNER
+    } else if is_cloud_vps >= 1 {
+        CLASS_TARGETED_CLOUD_VPS
+    } else if shodan_vuln_count >= 1 {
+        CLASS_SHODAN_VULNERABLE_HOST
+    } else {
+        CLASS_EXTERNAL_UNKNOWN
+    }
+}
+
+/// Deterministically computes severity (0..=4) aligned with evaluate_category
+/// and local event/kill-chain context.
+/// Proved bounded in 0..=4.
+pub fn evaluate_severity(
+    is_tor: u8,
+    crowdsec_banned: u8,
+    shodan_vuln_count: u32,
+    shodan_open_ports: u32,
+    is_scanner_tag: u8,
+    is_cloud_vps: u8,
+    is_bulletproof_or_proxy: u8,
+    event_count_24h: u32,
+    max_event_sev: u8,
+    in_kill_chain: u8,
+) -> u8
+    ensures { result ≤ 4 }
+{
+    if crowdsec_banned >= 1 {
+        if is_crowdsec_escalated(in_kill_chain, max_event_sev) {
+            SEV_CRITICAL
+        } else {
+            SEV_HIGH
+        }
+    } else if is_tor >= 1 || is_bulletproof_or_proxy >= 1 {
+        if is_crowdsec_escalated(in_kill_chain, max_event_sev) {
+            SEV_HIGH
+        } else {
+            SEV_MEDIUM
+        }
+    } else if is_scanner_tag >= 1 {
+        if in_kill_chain >= 1 {
+            SEV_HIGH
+        } else {
+            SEV_MEDIUM
+        }
+    } else if is_cloud_vps >= 1 {
+        if is_cloud_targeted(in_kill_chain, event_count_24h) {
+            SEV_HIGH
+        } else {
+            SEV_MEDIUM
+        }
+    } else if shodan_vuln_count >= 1 {
+        if shodan_vuln_count >= BOT_VULN_THRESHOLD {
+            SEV_HIGH
+        } else {
+            SEV_MEDIUM
+        }
+    } else {
+        if in_kill_chain >= 1
+            || max_event_sev >= SEV_HIGH
+            || event_count_24h >= LOW_ACTIVITY_EVENTS
+            || shodan_open_ports >= LOW_ACTIVITY_PORTS
+        {
+            SEV_LOW
+        } else {
+            SEV_INFO
+        }
+    }
+}
+
+/// Overflow-free saturating addition clamped to 0..=100 for risk scoring.
+/// Proved bounded in 0..=100.
+pub fn add_score_clamped(current: u8, delta: u8) -> u8
+    ensures { result ≤ 100 }
+{
+    if current >= 100 {
+        100
+    } else if delta >= 100 - current {
+        100
+    } else {
+        current + delta
+    }
+}
+
+/// Base risk score for each verified attribution category.
+/// Proved bounded in 0..=100.
+pub fn category_base_score(category: u8) -> u8
+    ensures { result ≤ 100 }
+{
+    if category == CLASS_CROWDSEC_KNOWN_BAD {
+        65
+    } else if category == CLASS_TOR_OR_VPN_EXIT {
+        45
+    } else if category == CLASS_KNOWN_MASS_SCANNER {
+        35
+    } else if category == CLASS_TARGETED_CLOUD_VPS {
+        35
+    } else if category == CLASS_SHODAN_VULNERABLE_HOST {
+        30
+    } else {
+        10
+    }
+}
+
+/// Computes the deterministic dossier risk score (0..=100) from all passive
+/// threat-intelligence signals and local event context.
+/// Proved bounded in 0..=100 without arithmetic overflow.
+pub fn compute_risk_score(
+    category: u8,
+    is_tor: u8,
+    crowdsec_banned: u8,
+    shodan_vuln_count: u32,
+    shodan_open_ports: u32,
+    event_count_24h: u32,
+    max_event_sev: u8,
+    in_kill_chain: u8,
+) -> u8
+    ensures { result ≤ 100 }
+{
+    let s0: u8 = category_base_score(category);
+    let s1: u8 = if in_kill_chain >= 1 {
+        add_score_clamped(s0, 20)
+    } else {
+        s0
+    };
+    let s2: u8 = if max_event_sev >= SEV_CRITICAL {
+        add_score_clamped(s1, 15)
+    } else if max_event_sev == SEV_HIGH {
+        add_score_clamped(s1, 10)
+    } else if max_event_sev == SEV_MEDIUM {
+        add_score_clamped(s1, 5)
+    } else {
+        s1
+    };
+    let s3: u8 = if shodan_vuln_count >= BOT_VULN_THRESHOLD {
+        add_score_clamped(s2, 15)
+    } else if shodan_vuln_count >= 1 {
+        add_score_clamped(s2, 5)
+    } else {
+        s2
+    };
+    let s4: u8 = if event_count_24h >= HIGH_EVENT_THRESHOLD {
+        add_score_clamped(s3, 10)
+    } else if event_count_24h >= TARGETED_EVENT_THRESHOLD {
+        add_score_clamped(s3, 5)
+    } else {
+        s3
+    };
+    let s5: u8 = if is_tor >= 1 && crowdsec_banned >= 1 {
+        add_score_clamped(s4, 5)
+    } else {
+        s4
+    };
+    if shodan_open_ports >= HIGH_PORT_THRESHOLD {
+        add_score_clamped(s5, 5)
+    } else {
+        s5
+    }
+}
+
+/// Actionable verdict: true iff severity is HIGH (3) or CRITICAL (4).
+/// Proved exact against specs.actionable.
+pub fn is_actionable(sev: u8) -> bool
+    ensures { result ≡ specs.actionable sev }
+{
+    sev >= SEV_HIGH
+}
+
+/// High-risk dossier verdict: true iff risk score >= 70.
+/// Proved exact against specs.high_risk.
+pub fn is_high_risk(score: u8) -> bool
+    ensures { result ≡ specs.high_risk score }
+{
+    score >= HIGH_RISK_SCORE
+}

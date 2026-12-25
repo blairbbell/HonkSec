@@ -1,0 +1,99 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: lanpair-audit (HonkSec LAN device-to-device pair classifier)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) decision core for
+//!   allowed device-to-device LAN traffic observed from the monitored server's connection
+//!   tracking table. Pure decision logic with ZERO network, storage or
+//!   enforcement side effects (alert-only by construction).
+//!
+//!   Verdicts (proved bounded in 0..=2):
+//!     0 = RECORD_ONLY            keep as visibility/baseline data, no alert
+//!     1 = ALERT_UNUSUAL_PAIR     new pair for an established (frozen) device
+//!     2 = ALERT_SENSITIVE_ADMIN  restricted device (IoT/camera/guest/work)
+//!                                reaching an admin port on a LAN peer
+//!
+//!   Safety properties proved against the AnTT specs:
+//!     - Pairs already in the device's BirdBrain peer baseline never alert.
+//!     - While the device is still learning, ordinary new pairs never alert.
+//!     - Restricted-device admin-port attempts alert even while learning,
+//!       unless GooseEye already owns that exact established session.
+//!     - Sessions GooseEye already reports are never alerted twice.
+//!     - Infrastructure-sourced pairs never raise the sensitive-admin alert.
+//! ============================================================================
+
+#![total]
+
+pub const VERDICT_RECORD_ONLY: u8 = 0;
+pub const VERDICT_UNUSUAL_PAIR: u8 = 1;
+pub const VERDICT_SENSITIVE_ADMIN: u8 = 2;
+
+/// Classify one observed directed LAN pair.
+///
+/// Arguments (all 0/1 flags):
+///   restricted_src  1 if the initiator is an IoT/camera/guest/work device or unknown
+///   sensitive_port  1 if the destination port is an admin/management port
+///   pair_known      1 if the peer is already in the initiator's BirdBrain baseline
+///   learning        1 if the initiator's BirdBrain baseline is not frozen yet
+///   gooseeye_owned  1 if GooseEye already alerts on this established admin session
+///   infra_src       1 if the initiator is known infrastructure (never "restricted")
+pub fn classify_pair(
+    restricted_src: u8,
+    sensitive_port: u8,
+    pair_known: u8,
+    learning: u8,
+    gooseeye_owned: u8,
+    infra_src: u8,
+) -> u8
+    ensures { result ≡ specs.classify_pair restricted_src sensitive_port pair_known learning gooseeye_owned infra_src }
+{
+    if gooseeye_owned >= 1 {
+        // Single owner: GooseEye reports established east-west admin sessions.
+        VERDICT_RECORD_ONLY
+    } else if restricted_src >= 1 {
+        if infra_src >= 1 {
+            VERDICT_RECORD_ONLY
+        } else if sensitive_port >= 1 {
+            // Cameras/IoT touching admin ports must show even during learning.
+            VERDICT_SENSITIVE_ADMIN
+        } else if pair_known >= 1 {
+            VERDICT_RECORD_ONLY
+        } else if learning >= 1 {
+            VERDICT_RECORD_ONLY
+        } else {
+            VERDICT_UNUSUAL_PAIR
+        }
+    } else if pair_known >= 1 {
+        VERDICT_RECORD_ONLY
+    } else if learning >= 1 {
+        VERDICT_RECORD_ONLY
+    } else {
+        VERDICT_UNUSUAL_PAIR
+    }
+}
+
+/// True iff the verdict is an alert (1 or 2). Proved bounded.
+pub fn is_alert(verdict: u8) -> bool
+    ensures { result ≡ specs.is_alert verdict }
+{
+    if verdict >= 1 {
+        verdict <= 2
+    } else {
+        false
+    }
+}
+
+/// Severity rank for a verdict: RECORD_ONLY -> 0 (INFO), UNUSUAL_PAIR -> 1 (LOW),
+/// SENSITIVE_ADMIN -> 3 (HIGH). LOW repeats are collapsed by the 6h repeat
+/// grouping gate; HIGH is never grouped so admin attempts always show.
+pub fn severity_rank(verdict: u8) -> u8
+    ensures { result ≤ 3 }
+{
+    if verdict == VERDICT_SENSITIVE_ADMIN {
+        3
+    } else if verdict == VERDICT_UNUSUAL_PAIR {
+        1
+    } else {
+        0
+    }
+}

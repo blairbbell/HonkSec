@@ -1,0 +1,33 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: lanpair-audit (HonkSec LAN device-to-device pair classifier)
+-- Purpose:
+--   Formal AnTT specification for //core:lanpair_audit_core.
+--   Verdicts: 0 record-only, 1 unusual pair, 2 sensitive admin attempt.
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb
+from std.Bool use Bool, true, false, cond
+
+abbrev pub classify_pair : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+classify_pair restricted_src sensitive_port pair_known learning gooseeye_owned infra_src =
+  cond (leb 1 gooseeye_owned)
+    0
+    (cond (leb 1 restricted_src)
+      (cond (leb 1 infra_src)
+        0
+        (cond (leb 1 sensitive_port)
+          2
+          (cond (leb 1 pair_known)
+            0
+            (cond (leb 1 learning) 0 1))))
+      (cond (leb 1 pair_known)
+        0
+        (cond (leb 1 learning) 0 1)))
+
+abbrev pub is_alert : ℕ → Bool
+is_alert verdict =
+  cond (leb 1 verdict)
+    (cond (leb verdict 2) true false)
+    false

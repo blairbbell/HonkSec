@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+//! ============================================================================
+//! File: src/main.rt
+//! Project: honksec-dedup v2 (HonkSec Repeat-Grouping & Phase 2 Nominal-Quiet Core)
+//! Purpose:
+//!   CLI wrapper around //core:honksec_dedup_core.
+//!   Reads 7-column (Phase 1) or 11-column (Phase 2) TSV rows:
+//!     0: key                  (string)
+//!     1: severity_rank        (u8, 0..=4)
+//!     2: prev_severity_rank   (u8, 0..=4)
+//!     3: within_window        (u8, 0 or 1)
+//!     4: same_behavior        (u8, 0 or 1)
+//!     5: is_first             (u8, 0 or 1)
+//!     6: current_repeat_count (u32)
+//!     7 (opt): bb_verdict     (u8: 0=unknown, 1=learning, 2=nominal, 3=drift)
+//!     8 (opt): bb_frozen      (u8: 0 or 1)
+//!     9 (opt): bb_stale       (u8: 0 or 1)
+//!    10 (opt): is_protected   (u8: 0 or 1 — honeypot/persistence/intel)
+//!   Emits one NDJSON object per line to stdout.
+//! ============================================================================
+
+use std::env;
+use std::io::{self, BufRead, Write};
+use std::process;
+
+const VERSION: &str = "2.0.0";
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn reason_label(
+    sev: u8,
+    prev_sev: u8,
+    within_win: u8,
+    same_beh: u8,
+    is_first: u8,
+    quieted: bool,
+) -> &'static str {
+    if quieted {
+        "birdbrain_frozen_nominal"
+    } else if is_first >= 1 {
+        "first_occurrence"
+    } else if sev >= 3 {
+        "high_or_critical_never_grouped"
+    } else if sev > prev_sev {
+        "severity_increased"
+    } else if within_win == 0 {
+        "window_expired"
+    } else if same_beh == 0 {
+        "behavior_changed"
+    } else {
+        "grouped_within_6h"
+    }
+}
+
+fn main() {
+    for arg in env::args().skip(1) {
+        if arg == "--version" || arg == "-V" {
+            println!("honksec-dedup {}", VERSION);
+            process::exit(0);
+        }
+        if arg == "--help" || arg == "-h" {
+            println!("honksec-dedup {} — formally verified 6h repeat-grouping & Phase 2 nominal-quiet gate", VERSION);
+            process::exit(0);
+        }
+    }
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('	').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let key = cols[0];
+        let sev: u8 = cols[1].parse().unwrap_or(4);
+        let prev_sev: u8 = cols[2].parse().unwrap_or(0);
+        let within_win: u8 = cols[3].parse().unwrap_or(0);
+        let same_beh: u8 = cols[4].parse().unwrap_or(0);
+        let is_first: u8 = cols[5].parse().unwrap_or(1);
+        let cur_cnt: u32 = cols[6].parse().unwrap_or(1);
+
+        let (bb_verdict, bb_frozen, bb_stale, is_protected) = if cols.len() >= 11 {
+            (
+                cols[7].parse().unwrap_or(0),
+                cols[8].parse().unwrap_or(0),
+                cols[9].parse().unwrap_or(1),
+                cols[10].parse().unwrap_or(0),
+            )
+        } else {
+            (0u8, 0u8, 1u8, 0u8)
+        };
+
+        let action_code = honksec_dedup_core::evaluate_action_v2(
+            sev, prev_sev, within_win, same_beh, is_first,
+            bb_verdict, bb_frozen, bb_stale, is_protected,
+        );
+        let quieted = action_code == honksec_dedup_core::ACTION_QUIET_NOMINAL;
+        let grouped = action_code == honksec_dedup_core::ACTION_GROUP_REPEAT;
+        let next_cnt = honksec_dedup_core::next_repeat_count(cur_cnt, grouped);
+        let action_str = if quieted {
+            "QUIET_NOMINAL"
+        } else if grouped {
+            "GROUP_REPEAT"
+        } else {
+            "KEEP_NEW"
+        };
+        let reason = reason_label(sev, prev_sev, within_win, same_beh, is_first, quieted);
+
+        let _ = writeln!(
+            out,
+            "{{\"key\":\"{}\",\"action\":\"{}\",\"action_code\":{},\"group_repeat\":{},\"quiet_nominal\":{},\"new_repeat_count\":{},\"reason\":\"{}\"}}",
+            json_escape(key),
+            action_str,
+            action_code,
+            if grouped { "true" } else { "false" },
+            if quieted { "true" } else { "false" },
+            next_cnt,
+            reason
+        );
+    }
+    let _ = out.flush();
+}

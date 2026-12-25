@@ -1,0 +1,24 @@
+# =============================================================================
+# File: BUILD.bazel
+# Project: gooseintel-audit (HonkSec / GooseIntel Passive Threat-Intel Core)
+# Purpose:
+#   Top-level Bazel build target for the gooseintel-audit CLI binary.
+#   Compiles src/main.rt with -O3 optimizations linked against the formally
+#   verified //core:gooseintel_audit_core library and the Rattle stdlib.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "gooseintel_audit",
+    o3 = True,
+    deps = [
+        "//core:gooseintel_audit_core",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "gooseintel-audit",
+    actual = ":gooseintel_audit",
+)

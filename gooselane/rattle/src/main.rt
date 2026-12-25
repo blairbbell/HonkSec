@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+
+//! ============================================================================
+//! File: src/main.rt
+//! Project: lanpair-audit (HonkSec LAN device-to-device pair classifier)
+//! Purpose:
+//!   CLI wrapper around //core:lanpair_audit_core. Reads 7-column TSV rows:
+//!     0: key             (string, echoed back; e.g. "<src_key>|<dst>|<port>")
+//!     1: restricted_src  (u8, 0 or 1)
+//!     2: sensitive_port  (u8, 0 or 1)
+//!     3: pair_known      (u8, 0 or 1)
+//!     4: learning        (u8, 0 or 1)
+//!     5: gooseeye_owned  (u8, 0 or 1)
+//!     6: infra_src       (u8, 0 or 1)
+//!   Emits one NDJSON object per input row on stdout:
+//!     {"key":..., "verdict":0..2, "verdict_name":..., "alert":bool,
+//!      "severity_rank":0..3}
+//!   Malformed rows are skipped (never panic). Read-only: no files, no network.
+//! ============================================================================
+
+use std::env;
+use std::io::{self, BufRead, Write};
+use std::process;
+
+const VERSION: &str = "1.0.0";
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn verdict_name(v: u8) -> &'static str {
+    if v == 2 {
+        "ALERT_SENSITIVE_ADMIN"
+    } else if v == 1 {
+        "ALERT_UNUSUAL_PAIR"
+    } else {
+        "RECORD_ONLY"
+    }
+}
+
+/// Parse a 0/1 flag; anything unparsable is treated as the fail-safe default.
+fn flag(s: &str, default: u8) -> u8 {
+    match s.trim().parse::<u8>() {
+        Ok(v) => {
+            if v >= 1 {
+                1
+            } else {
+                0
+            }
+        }
+        Err(_) => default,
+    }
+}
+
+fn main() {
+    for arg in env::args().skip(1) {
+        if arg == "--version" || arg == "-V" {
+            println!("lanpair-audit {}", VERSION);
+            process::exit(0);
+        }
+        if arg == "--help" || arg == "-h" {
+            println!("lanpair-audit {} — formally verified LAN pair classifier (TSV on stdin)", VERSION);
+            process::exit(0);
+        }
+    }
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let key = cols[0];
+        // Fail-safe defaults: unknown flags never manufacture a sensitive alert;
+        // an unknown learning flag counts as learning (record only).
+        let restricted = flag(cols[1], 0);
+        let sensitive = flag(cols[2], 0);
+        let known = flag(cols[3], 0);
+        let learning = flag(cols[4], 1);
+        let owned = flag(cols[5], 0);
+        let infra = flag(cols[6], 0);
+
+        let v = lanpair_audit_core::classify_pair(restricted, sensitive, known, learning, owned, infra);
+        let alert = lanpair_audit_core::is_alert(v);
+        let sev = lanpair_audit_core::severity_rank(v);
+
+        let _ = writeln!(
+            out,
+            "{{\"key\":\"{}\",\"verdict\":{},\"verdict_name\":\"{}\",\"alert\":{},\"severity_rank\":{}}}",
+            json_escape(key),
+            v,
+            verdict_name(v),
+            if alert { "true" } else { "false" },
+            sev
+        );
+    }
+    let _ = out.flush();
+}

@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "goosecage_gate",
+    o3 = True,
+    deps = [
+        "//core:goosecage_gate_core",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "goosecage-gate",
+    actual = ":goosecage_gate",
+)

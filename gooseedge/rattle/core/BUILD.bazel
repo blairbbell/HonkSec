@@ -1,0 +1,17 @@
+# =============================================================================
+# File: core/BUILD.bazel
+# Project: gooseedge-audit (HonkSec / GooseEdge Perimeter & Attack-Surface Auditor)
+# Purpose:
+#   Bazel library target for the formally verified #![total] perimeter and
+#   attack-surface risk classification core (//core:gooseedge_audit_core).
+#   Verifies core/src/lib.rt against the AnTT mathematical specifications in
+#   core/specs/Lib.antt and proofs in core/proofs/Lib.antt at compile time
+#   with zero axioms.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "gooseedge_audit_core",
+    visibility = ["//visibility:public"],
+)

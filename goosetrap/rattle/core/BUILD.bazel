@@ -1,0 +1,17 @@
+# =============================================================================
+# File: core/BUILD.bazel
+# Project: goosetrap-audit (HonkSec / GooseTrap Canary & Credential-Stuffing Tripwire)
+# Purpose:
+#   Bazel library target for the formally verified #![total] canary honey-file
+#   and credential-stuffing risk scoring core (//core:goosetrap_audit_core).
+#   Verifies core/src/lib.rt against the AnTT mathematical specifications in
+#   core/specs/Lib.antt and proofs in core/proofs/Lib.antt at compile time
+#   with zero axioms.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "goosetrap_audit_core",
+    visibility = ["//visibility:public"],
+)

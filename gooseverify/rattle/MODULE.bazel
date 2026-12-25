@@ -1,0 +1,15 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: gooseverify-audit (HonkSec / GooseVerify Identity & Remote-Access Core)
+# Purpose:
+#   Bazel Bzlmod root module definition for gooseverify-audit. Builds offline
+#   against the local Rattle toolchain with zero network calls.
+# =============================================================================
+
+"""gooseverify-audit: formally verified identity & remote-access drift classifier in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

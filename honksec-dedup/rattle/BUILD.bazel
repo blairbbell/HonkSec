@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "honksec_dedup",
+    o3 = True,
+    deps = [
+        "//core:honksec_dedup_core",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "honksec-dedup",
+    actual = ":honksec_dedup",
+)

@@ -1,0 +1,17 @@
+# =============================================================================
+# File: core/BUILD.bazel
+# Project: birdbrain-audit (HonkSec / BirdBrain Behavioral Fingerprinter Core)
+# Purpose:
+#   Bazel library target for the formally verified #![total] per-host
+#   behavioral drift scoring and anti-poisoning suppression gate
+#   (//core:birdbrain_audit_core). Verifies core/src/lib.rt against
+#   core/specs/Lib.antt and core/proofs/Lib.antt at compile time with zero
+#   axioms and zero sorry.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "birdbrain_audit_core",
+    visibility = ["//visibility:public"],
+)

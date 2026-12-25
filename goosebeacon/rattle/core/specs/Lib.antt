@@ -1,0 +1,41 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: goosebeacon-audit (HonkSec / GooseBeacon Outbound C2 & Exfil Detector)
+-- Purpose:
+--   Mathematical specifications in AnTT for //core:goosebeacon_audit_core.
+--   Contracts in core/src/lib.rt reference these definitions via specs.<name>.
+--   Every proof is checked by the AnTT kernel at compile time with zero axioms.
+--
+-- Constants:
+--   Risk levels (0..=4):
+--     0=INFO, 1=LOW, 2=MEDIUM, 3=HIGH, 4=CRITICAL
+--   8-bit outbound C2 / DNS-tunnel / exfiltration bitmask (sum <= 255):
+--     bit 0 (1):   FLAG_PERIODIC_BEACON    (low-jitter periodic outbound/DNS intervals)
+--     bit 1 (2):   FLAG_DNS_TUNNEL_LABEL   (long/high-count/encoded-looking DNS labels)
+--     bit 2 (4):   FLAG_DGA_SUSPECT        (high-entropy/algorithmic domain or NXDOMAIN burst)
+--     bit 3 (8):   FLAG_HIGH_TXT_NULL_DNS  (unusual TXT/NULL/CNAME DNS query burst)
+--     bit 4 (16):  FLAG_EXFIL_UPLOAD_SPIKE (outbound upload volume spike or high UL/DL ratio)
+--     bit 5 (32):  FLAG_IOT_RAW_IP_EGRESS  (IoT VLAN device talking to raw IP or odd port)
+--     bit 6 (64):  FLAG_RARE_EXTERNAL_DEST (brand-new or rare external destination)
+--     bit 7 (128): FLAG_KNOWN_TELEMETRY    (known routine cloud telemetry/NTP/OS noise flag)
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use leb
+from std.Bool use Bool, cond
+
+-- Exact 8-bit beacon/exfil signal bitmask (guaranteed <= 255).
+abbrev pub beacon_flags_mask : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+beacon_flags_mask periodic tunnel dga txt_null exfil iot_raw rare telem =
+    (cond periodic 1 0)
+    + (cond tunnel 2 0)
+    + (cond dga 4 0)
+    + (cond txt_null 8 0)
+    + (cond exfil 16 0)
+    + (cond iot_raw 32 0)
+    + (cond rare 64 0)
+    + (cond telem 128 0)
+
+-- Actionable verdict: true iff risk level is HIGH (3) or CRITICAL (4).
+abbrev pub actionable : ℕ → Bool
+actionable risk = leb 3 risk

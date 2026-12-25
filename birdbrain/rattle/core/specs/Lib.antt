@@ -1,0 +1,61 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: birdbrain-audit (HonkSec / BirdBrain Behavioral Fingerprinter Core)
+-- Purpose:
+--   AnTT formal mathematical specifications for //core:birdbrain_audit_core.
+--   Specifies the anti-poisoning suppression gate (suppress_eligible),
+--   learning-mode predicate, and alertable-anomaly predicate discharged at
+--   compile time with zero axioms.
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb, eqb
+from std.Bool use Bool, true, false, cond
+
+-- Anti-poisoning suppression gate:
+-- A host is eligible to down-weight/suppress downstream sensor alerts ONLY when:
+--   1. days_observed >= 7 (minimum maturity window completed), AND
+--   2. baseline_frozen >= 1 (baseline is explicitly locked against poisoning), AND
+--   3. classification == 1 (CLASS_NOMINAL).
+abbrev pub suppress_eligible : ℕ → ℕ → ℕ → Bool
+suppress_eligible days_observed baseline_frozen classification =
+  cond (leb 7 days_observed)
+    (cond (leb 1 baseline_frozen)
+      (eqb classification 1)
+      false)
+    false
+
+-- Learning-mode predicate:
+-- True iff days_observed < 7 AND baseline_frozen == 0 AND sensitive_port_probes == 0.
+-- Sensitive admin port probes ALWAYS bypass learning mode so real lateral
+-- movement is never silently hidden on a new host.
+abbrev pub in_learning_mode : ℕ → ℕ → ℕ → Bool
+in_learning_mode days_observed baseline_frozen sensitive_probes =
+  cond (leb 7 days_observed)
+    false
+    (cond (leb 1 baseline_frozen)
+      false
+      (cond (leb 1 sensitive_probes) false true))
+
+-- Alertable anomaly predicate:
+-- True iff classification >= 3 (BEHAVIORAL_ANOMALY or SEVERE_DEVIATION).
+abbrev pub alertable : ℕ → Bool
+alertable classification = leb 3 classification
+
+-- Familiar-device admin-port probe gate:
+-- True iff the device profile is frozen (baseline_frozen >= 1), the device is
+-- familiar (not restricted / unknown, familiar >= 1), its learned admin-port
+-- history is complete (history_ready >= 1), GooseLane/GooseEye did not already
+-- alert on the same ports (already_alerted == 0), AND it touched at least 3
+-- distinct admin ports it never used while learning.
+abbrev pub admin_probe_alert : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+admin_probe_alert baseline_frozen familiar history_ready already_alerted new_admin_ports =
+  cond (leb 1 baseline_frozen)
+    (cond (leb 1 familiar)
+      (cond (leb 1 history_ready)
+        (cond (leb 1 already_alerted)
+          false
+          (leb 3 new_admin_ports))
+        false)
+      false)
+    false

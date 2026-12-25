@@ -1,0 +1,493 @@
+#![dialect(Rust)]
+
+//! ============================================================================
+//! File: src/main.rt
+//! Project: goosechain-audit v4 (HonkSec / GooseChain MITRE ATT&CK Correlator)
+//! Purpose:
+//!   Command-line interface wrapping the formally verified #![total] Rattle
+//!   core (goosechain_audit_core). Reads 13-column (legacy), 17-column (v3),
+//!   or 23-column (v4 Phase 2) tab-separated per-entity aggregated 24h signal
+//!   records from stdin or --input PATH, correlates each entity through the
+//!   proved MITRE ATT&CK + Phase 2 BirdBrain state machine, and emits 8-column
+//!   (13/17-col input) or 9-column (23-col input) tab-separated verdicts.
+//!
+//! Input TSV format (13, 17, or 23 columns per line; blank lines & # skipped):
+//!   0..12: entity, recon, initial_access, execution_supply, persistence_priv_esc,
+//!          credential_access, discovery_lateral, c2_beacon, exfiltration,
+//!          crowdsec_banned, greenbone_high_cves, distinct_tools, max_event_sev
+//!   13 (opt): event_count         (u16, defaults to distinct_tools)
+//!   14 (opt): asset_criticality   (u8: 0=low/unknown, 1=medium, 2=high/infra)
+//!   15 (opt): backup_degraded     (bool 0/1 from HenHouse)
+//!   16 (opt): outbound_intel_risk (u8 0..=100 from passive GooseIntel)
+//!   17 (v4):  bb_verdict          (u8: 0=unknown, 1=learning, 2=nominal, 3=drift)
+//!   18 (v4):  bb_frozen           (bool 0/1: true only for FROZEN BirdBrain baseline)
+//!   19 (v4):  bb_confidence       (u8 0..=100)
+//!   20 (v4):  honeypot_hit        (bool 0/1)
+//!   21 (v4):  persistence_signal  (bool 0/1)
+//!   22 (v4):  bb_stale            (bool 0/1: true if BirdBrain verdict is stale/failed)
+//!
+//! Output TSV format (8 columns for 13/17-col input; 9 columns for 23-col input):
+//!   entity	phase_mask	phase_count	mitre_tactics	severity	classification	confidence_score	recommended_action[	phase2_disposition]
+//! ============================================================================
+
+use std::env;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::process;
+
+const VERSION: &str = "4.1.0";
+
+struct Config {
+    correlate: bool,
+    input_path: Option<String>,
+    summary: bool,
+}
+
+struct SummaryCounts {
+    total: u64,
+    malformed: u64,
+    suppressed: u64,
+    low: u64,
+    medium: u64,
+    high: u64,
+    critical: u64,
+    actionable: u64,
+    quieted: u64,
+    boosted: u64,
+}
+
+impl SummaryCounts {
+    fn new() -> Self {
+        Self {
+            total: 0,
+            malformed: 0,
+            suppressed: 0,
+            low: 0,
+            medium: 0,
+            high: 0,
+            critical: 0,
+            actionable: 0,
+            quieted: 0,
+            boosted: 0,
+        }
+    }
+}
+
+fn print_usage() {
+    println!(
+        "goosechain-audit v{} — Formally verified HonkSec MITRE ATT&CK kill-chain correlator (Rattle #![total] + AnTT)",
+        VERSION
+    );
+    println!();
+    println!("USAGE:");
+    println!("  goosechain-audit --correlate [--input PATH] [--summary]");
+    println!("  goosechain-audit --classify  [--input PATH] [--summary]");
+    println!("  goosechain-audit --version");
+    println!("  goosechain-audit --help");
+    println!();
+    println!("INPUT TSV (13, 17, or 23 columns):");
+    println!("  entity\trecon\tinitial_access\texecution_supply\tpersistence_priv_esc\tcredential_access\tdiscovery_lateral\tc2_beacon\texfiltration\tcrowdsec_banned\tgreenbone_high_cves\tdistinct_tools\tmax_event_sev[\tevent_count\tasset_criticality\tbackup_degraded\toutbound_intel_risk[\tbb_verdict\tbb_frozen\tbb_confidence\thoneypot_hit\tpersistence_signal\tbb_stale]]");
+    println!();
+    println!("OUTPUT TSV (8 columns, or 9 columns with phase2_disposition for 23-col input):");
+    println!("  entity\tphase_mask\tphase_count\tmitre_tactics\tseverity\tclassification\tconfidence_score\trecommended_action[\tphase2_disposition]");
+}
+
+fn parse_args() -> Result<Config, String> {
+    let args: Vec<String> = env::args().collect();
+    let mut cfg = Config {
+        correlate: false,
+        input_path: None,
+        summary: false,
+    };
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                print_usage();
+                process::exit(0);
+            }
+            "--version" | "-V" => {
+                println!("goosechain-audit {}", VERSION);
+                process::exit(0);
+            }
+            "--correlate" | "--classify" => {
+                cfg.correlate = true;
+            }
+            "--summary" => {
+                cfg.summary = true;
+            }
+            "--input" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--input requires a file path argument".to_string());
+                }
+                cfg.input_path = Some(args[i].clone());
+            }
+            other => {
+                return Err(format!("unknown argument: '{}' (use --help)", other));
+            }
+        }
+        i += 1;
+    }
+
+    if !cfg.correlate {
+        return Err("missing required flag --correlate (or --classify; use --help)".to_string());
+    }
+    Ok(cfg)
+}
+
+fn parse_bool(tok: &str) -> Result<bool, String> {
+    match tok.trim() {
+        "1" | "true" | "TRUE" | "yes" | "YES" => Ok(true),
+        "0" | "false" | "FALSE" | "no" | "NO" => Ok(false),
+        other => Err(format!("invalid boolean: '{}'", other)),
+    }
+}
+
+fn parse_u16_sat(tok: &str) -> Result<u16, String> {
+    let v: u64 = tok.trim().parse().map_err(|_| format!("invalid u16: '{}'", tok))?;
+    if v > 65535 { Ok(65535) } else { Ok(v as u16) }
+}
+
+fn parse_u8_sat(tok: &str) -> Result<u8, String> {
+    let v: u64 = tok.trim().parse().map_err(|_| format!("invalid u8: '{}'", tok))?;
+    if v > 255 { Ok(255) } else { Ok(v as u8) }
+}
+
+fn severity_label(code: u8) -> &'static str {
+    match code {
+        4 => "CRITICAL",
+        3 => "HIGH",
+        2 => "MEDIUM",
+        1 => "LOW",
+        _ => "SUPPRESSED",
+    }
+}
+
+fn classification_label(code: u8) -> &'static str {
+    match code {
+        4 => "kill_chain_active",
+        3 => "multi_stage_suspect",
+        2 => "high_risk_vuln_target",
+        1 => "correlated_warning",
+        _ => "isolated_noise",
+    }
+}
+
+fn disposition_label(code: u8) -> &'static str {
+    match code {
+        1 => "quieted_nominal",
+        2 => "boosted_drift",
+        3 => "boosted_drift_intel",
+        4 => "boosted_drift_vuln",
+        5 => "boosted_drift_honeypot",
+        _ => "normal",
+    }
+}
+
+fn format_mitre_tactics(mask: u8) -> String {
+    let mut parts: Vec<&'static str> = Vec::new();
+    if (mask & goosechain_audit_core::PHASE_RECON) != 0 {
+        parts.push("TA0043:Recon");
+    }
+    if (mask & goosechain_audit_core::PHASE_INITIAL_ACCESS) != 0 {
+        parts.push("TA0001:InitialAccess");
+    }
+    if (mask & goosechain_audit_core::PHASE_EXECUTION_SUPPLY) != 0 {
+        parts.push("TA0002:ExecutionSupply");
+    }
+    if (mask & goosechain_audit_core::PHASE_PERSISTENCE_PRIV_ESC) != 0 {
+        parts.push("TA0003/TA0004:PersistencePrivEsc");
+    }
+    if (mask & goosechain_audit_core::PHASE_CREDENTIAL_ACCESS) != 0 {
+        parts.push("TA0006:CredentialAccess");
+    }
+    if (mask & goosechain_audit_core::PHASE_DISCOVERY_LATERAL) != 0 {
+        parts.push("TA0007/TA0008:DiscoveryLateral");
+    }
+    if (mask & goosechain_audit_core::PHASE_C2_BEACON) != 0 {
+        parts.push("TA0011:C2Beacon");
+    }
+    if (mask & goosechain_audit_core::PHASE_EXFILTRATION) != 0 {
+        parts.push("TA0010:Exfiltration");
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(",")
+    }
+}
+
+fn recommended_action(sev: u8, class_code: u8, phase_mask: u8, backup_degraded: bool, disp: u8) -> &'static str {
+    let has_cred = (phase_mask & goosechain_audit_core::PHASE_CREDENTIAL_ACCESS) != 0;
+    let has_exfil = (phase_mask & goosechain_audit_core::PHASE_EXFILTRATION) != 0;
+    let has_c2 = (phase_mask & goosechain_audit_core::PHASE_C2_BEACON) != 0;
+
+    if disp == goosechain_audit_core::DISP_QUIETED_NOMINAL && sev <= goosechain_audit_core::SEV_LOW {
+        return "quieted_by_frozen_nominal_baseline";
+    }
+    if sev == goosechain_audit_core::SEV_CRITICAL {
+        if backup_degraded {
+            "verify_backups_isolate_host_and_capture_forensics"
+        } else if has_cred {
+            "isolate_host_rotate_credentials_and_audit_canary"
+        } else if has_exfil || has_c2 {
+            "isolate_host_block_egress_and_capture_forensics"
+        } else {
+            "isolate_host_and_investigate_active_kill_chain"
+        }
+    } else if sev == goosechain_audit_core::SEV_HIGH {
+        if disp == goosechain_audit_core::DISP_BOOSTED_DRIFT_VULN || class_code == goosechain_audit_core::CLASS_HIGH_RISK_VULN_TARGET {
+            "patch_vulnerable_target_and_investigate_drift"
+        } else if disp == goosechain_audit_core::DISP_BOOSTED_DRIFT_INTEL {
+            "investigate_drifting_host_with_threat_intel"
+        } else if disp == goosechain_audit_core::DISP_BOOSTED_DRIFT_HONEYPOT {
+            "investigate_drifting_host_honeypot_hit"
+        } else {
+            "investigate_multi_stage_activity_and_verify_bans"
+        }
+    } else if sev == goosechain_audit_core::SEV_MEDIUM {
+        "review_correlated_sensor_signals"
+    } else {
+        "suppress_isolated_noise"
+    }
+}
+
+fn process_stream<R: BufRead, W: Write>(
+    reader: R,
+    writer: &mut W,
+    counts: &mut SummaryCounts,
+) -> io::Result<()> {
+    let mut line_num: u64 = 0;
+    for line_res in reader.lines() {
+        line_num += 1;
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        let cols: Vec<&str> = line.split('	').collect();
+        let is_v4 = cols.len() == 23;
+        if cols.len() != 13 && cols.len() != 17 && !is_v4 {
+            counts.malformed += 1;
+            eprintln!(
+                "goosechain-audit: skipping malformed line {} (expected 13, 17, or 23 columns, got {})",
+                line_num,
+                cols.len()
+            );
+            continue;
+        }
+
+        let entity = cols[0].trim();
+        if entity.is_empty() {
+            counts.malformed += 1;
+            eprintln!("goosechain-audit: skipping line {} (empty entity)", line_num);
+            continue;
+        }
+
+        let parsed = (|| -> Result<(bool, bool, bool, bool, bool, bool, bool, bool, bool, u16, u8, u8, u16, u8, bool, u8, u8, bool, u8, bool, bool, bool), String> {
+            let recon = parse_bool(cols[1])?;
+            let init_acc = parse_bool(cols[2])?;
+            let exec_sup = parse_bool(cols[3])?;
+            let persist = parse_bool(cols[4])?;
+            let cred = parse_bool(cols[5])?;
+            let lateral = parse_bool(cols[6])?;
+            let c2 = parse_bool(cols[7])?;
+            let exfil = parse_bool(cols[8])?;
+            let cs_banned = parse_bool(cols[9])?;
+            let gb_cves = parse_u16_sat(cols[10])?;
+            let tools = parse_u8_sat(cols[11])?;
+            let max_sev = parse_u8_sat(cols[12])?;
+            let (ev_cnt, asset_crit, bkp_deg, out_intel) = if cols.len() >= 17 {
+                (
+                    parse_u16_sat(cols[13])?,
+                    parse_u8_sat(cols[14])?,
+                    parse_bool(cols[15])?,
+                    parse_u8_sat(cols[16])?,
+                )
+            } else {
+                (tools as u16, 0u8, false, 0u8)
+            };
+            let (bb_verdict, bb_frozen, bb_conf, hp_hit, pers_sig, bb_stale) = if is_v4 {
+                (
+                    parse_u8_sat(cols[17])?,
+                    parse_bool(cols[18])?,
+                    parse_u8_sat(cols[19])?,
+                    parse_bool(cols[20])?,
+                    parse_bool(cols[21])?,
+                    parse_bool(cols[22])?,
+                )
+            } else {
+                (0u8, false, 0u8, false, false, true)
+            };
+            Ok((recon, init_acc, exec_sup, persist, cred, lateral, c2, exfil, cs_banned, gb_cves, tools, max_sev, ev_cnt, asset_crit, bkp_deg, out_intel, bb_verdict, bb_frozen, bb_conf, hp_hit, pers_sig, bb_stale))
+        })();
+
+        let (recon, init_acc, exec_sup, persist, cred, lateral, c2, exfil, cs_banned, gb_cves, tools, max_sev, ev_cnt, asset_crit, bkp_deg, out_intel, bb_verdict, bb_frozen, bb_conf, hp_hit, pers_sig, bb_stale) =
+            match parsed {
+                Ok(v) => v,
+                Err(msg) => {
+                    counts.malformed += 1;
+                    eprintln!("goosechain-audit: skipping malformed line {} ({})", line_num, msg);
+                    continue;
+                }
+            };
+
+        let clamped_sev: u8 = if max_sev > 4 { 4 } else { max_sev };
+        let clamped_crit: u8 = if asset_crit > 2 { 2 } else { asset_crit };
+        let clamped_intel: u8 = if out_intel > 100 { 100 } else { out_intel };
+        let clamped_bb_conf: u8 = if bb_conf > 100 { 100 } else { bb_conf };
+
+        let phase_mask = goosechain_audit_core::compute_phase_mask(
+            recon, init_acc, exec_sup, persist, cred, lateral, c2, exfil,
+        );
+        let phase_count = goosechain_audit_core::count_phases(phase_mask);
+        let base_sev = goosechain_audit_core::evaluate_severity(
+            phase_mask, cs_banned, gb_cves, tools, clamped_sev,
+            ev_cnt, clamped_crit, bkp_deg, clamped_intel,
+        );
+        let base_class = goosechain_audit_core::evaluate_classification(
+            phase_mask, cs_banned, gb_cves, tools, clamped_sev,
+            ev_cnt, clamped_crit, bkp_deg, clamped_intel,
+        );
+        let base_conf = goosechain_audit_core::compute_confidence(
+            phase_mask, cs_banned, gb_cves, tools, clamped_sev,
+            clamped_crit, bkp_deg, clamped_intel,
+        );
+
+        let sev = if is_v4 {
+            goosechain_audit_core::apply_phase2_severity(
+                base_sev, phase_mask, tools, ev_cnt, cs_banned, gb_cves, clamped_intel,
+                bb_verdict, bb_frozen, bb_stale, clamped_bb_conf, hp_hit, pers_sig,
+            )
+        } else {
+            base_sev
+        };
+        let disp = if is_v4 {
+            goosechain_audit_core::evaluate_phase2_disposition(
+                base_sev, phase_mask, tools, cs_banned, gb_cves, clamped_intel,
+                bb_verdict, bb_frozen, bb_stale, clamped_bb_conf, hp_hit, pers_sig,
+            )
+        } else {
+            goosechain_audit_core::DISP_NORMAL
+        };
+        let confidence = if is_v4 {
+            goosechain_audit_core::apply_phase2_confidence(base_conf, disp)
+        } else {
+            base_conf
+        };
+        let class_code = if sev == goosechain_audit_core::SEV_CRITICAL && base_class < goosechain_audit_core::CLASS_KILL_CHAIN_ACTIVE {
+            goosechain_audit_core::CLASS_KILL_CHAIN_ACTIVE
+        } else if sev == goosechain_audit_core::SEV_HIGH && disp == goosechain_audit_core::DISP_BOOSTED_DRIFT_VULN && base_class < goosechain_audit_core::CLASS_HIGH_RISK_VULN_TARGET {
+            goosechain_audit_core::CLASS_HIGH_RISK_VULN_TARGET
+        } else if sev == goosechain_audit_core::SEV_HIGH && base_class < goosechain_audit_core::CLASS_MULTI_STAGE_SUSPECT {
+            goosechain_audit_core::CLASS_MULTI_STAGE_SUSPECT
+        } else {
+            base_class
+        };
+        let actionable = goosechain_audit_core::is_actionable(sev);
+
+        counts.total += 1;
+        match sev {
+            4 => counts.critical += 1,
+            3 => counts.high += 1,
+            2 => counts.medium += 1,
+            1 => counts.low += 1,
+            _ => counts.suppressed += 1,
+        }
+        if actionable {
+            counts.actionable += 1;
+        }
+        if disp == goosechain_audit_core::DISP_QUIETED_NOMINAL {
+            counts.quieted += 1;
+        } else if disp >= goosechain_audit_core::DISP_BOOSTED_DRIFT {
+            counts.boosted += 1;
+        }
+
+        let tactics = format_mitre_tactics(phase_mask);
+        let action = recommended_action(sev, class_code, phase_mask, bkp_deg, disp);
+        if is_v4 {
+            writeln!(
+                writer,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                entity,
+                phase_mask,
+                phase_count,
+                tactics,
+                severity_label(sev),
+                classification_label(class_code),
+                confidence,
+                action,
+                disposition_label(disp)
+            )?;
+        } else {
+            writeln!(
+                writer,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                entity,
+                phase_mask,
+                phase_count,
+                tactics,
+                severity_label(sev),
+                classification_label(class_code),
+                confidence,
+                action
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("goosechain-audit error: {}", msg);
+            process::exit(2);
+        }
+    };
+
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    let mut counts = SummaryCounts::new();
+
+    let res = match cfg.input_path {
+        Some(ref path) => match File::open(path) {
+            Ok(f) => process_stream(BufReader::new(f), &mut writer, &mut counts),
+            Err(err) => {
+                eprintln!("goosechain-audit error: cannot open '{}': {}", path, err);
+                process::exit(1);
+            }
+        },
+        None => {
+            let stdin = io::stdin();
+            process_stream(stdin.lock(), &mut writer, &mut counts)
+        }
+    };
+
+    if let Err(err) = res {
+        eprintln!("goosechain-audit I/O error: {}", err);
+        process::exit(1);
+    }
+    if let Err(err) = writer.flush() {
+        eprintln!("goosechain-audit flush error: {}", err);
+        process::exit(1);
+    }
+    if cfg.summary {
+        eprintln!(
+            "SUMMARY\ttotal={}\tsuppressed={}\tlow={}\tmedium={}\thigh={}\tcritical={}\tactionable={}\tquieted={}\tboosted={}\tmalformed={}",
+            counts.total,
+            counts.suppressed,
+            counts.low,
+            counts.medium,
+            counts.high,
+            counts.critical,
+            counts.actionable,
+            counts.quieted,
+            counts.boosted,
+            counts.malformed
+        );
+    }
+}

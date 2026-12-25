@@ -1,0 +1,383 @@
+#![dialect(Rust)]
+
+//! ============================================================================
+//! File: src/main.rt
+//! Project: goosetrap-audit (HonkSec / GooseTrap Canary & Credential-Stuffing Tripwire)
+//! Purpose:
+//!   Command-line interface wrapping the formally verified #![total] Rattle
+//!   core (goosetrap_audit_core). Reads 11-column tab-separated canary and
+//!   credential-stuffing records from stdin or --input PATH, classifies every
+//!   record via the proved core functions, and emits 7-column tab-separated
+//!   verdicts on stdout.
+//!
+//! Input TSV format (11 columns per line; blank lines and # comments skipped):
+//!   event_id	canary_accessed	canary_modified	canary_deleted	cred_stuffing_burst	multi_account_spray	ssh_invalid_user_burst	post_fail_success	known_scanner_noise	failed_attempts	distinct_users
+//!
+//! Output TSV format (7 columns per line):
+//!   event_id	risk_code	risk_label	flags_mask	flags_csv	signals	actionable
+//!
+//! Safety & Security Model:
+//!   - Strictly read-only: performs zero network calls, zero file writes, and
+//!     never mutates system or decoy state.
+//!   - Panic-free on malformed input lines: invalid rows are counted and
+//!     skipped with a warning on stderr so batch pipelines never abort.
+//! ============================================================================
+
+use std::env;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::process;
+
+const VERSION: &str = "1.0.0";
+
+/// Parsed CLI configuration.
+struct Config {
+    classify: bool,
+    input_path: Option<String>,
+    summary: bool,
+}
+
+/// Aggregate risk counts accumulated across a batch run.
+struct SummaryCounts {
+    total: u64,
+    malformed: u64,
+    info: u64,
+    low: u64,
+    medium: u64,
+    high: u64,
+    critical: u64,
+    actionable: u64,
+}
+
+impl SummaryCounts {
+    fn new() -> Self {
+        Self {
+            total: 0,
+            malformed: 0,
+            info: 0,
+            low: 0,
+            medium: 0,
+            high: 0,
+            critical: 0,
+            actionable: 0,
+        }
+    }
+}
+
+/// Prints CLI usage instructions to stdout.
+fn print_usage() {
+    println!("goosetrap-audit {} - formally verified canary honey-file & credential-stuffing classifier (HonkSec / Rattle)", VERSION);
+    println!();
+    println!("USAGE:");
+    println!("  goosetrap-audit --classify [--input PATH] [--summary]");
+    println!("  goosetrap-audit --help | --version");
+    println!();
+    println!("OPTIONS:");
+    println!("  --classify        Read 11-column trap TSV (stdin or --input) and emit 7-column verdict TSV");
+    println!("  --input PATH      Read trap TSV from PATH instead of stdin");
+    println!("  --summary         Print aggregate risk counts to stderr after classification");
+    println!("  -V, --version     Show version");
+    println!("  -h, --help        Show this help");
+}
+
+/// Parses command-line arguments without panicking.
+fn parse_args() -> Result<Config, String> {
+    let mut cfg = Config {
+        classify: false,
+        input_path: None,
+        summary: false,
+    };
+    let args: Vec<String> = env::args().collect();
+    let mut i: usize = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("goosetrap-audit {}", VERSION);
+                process::exit(0);
+            }
+            "--classify" => {
+                cfg.classify = true;
+            }
+            "--summary" => {
+                cfg.summary = true;
+            }
+            "--input" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--input requires a file path".to_string());
+                }
+                cfg.input_path = Some(args[i].clone());
+            }
+            other => {
+                return Err(format!("unknown argument: {}", other));
+            }
+        }
+        i += 1;
+    }
+    if !cfg.classify {
+        return Err("missing required flag --classify (use --help for usage)".to_string());
+    }
+    Ok(cfg)
+}
+
+/// Parses a boolean token ("0"/"1"/"true"/"false"/"yes"/"no") safely.
+fn parse_bool(tok: &str) -> Result<bool, String> {
+    match tok.trim() {
+        "1" | "true" | "TRUE" | "yes" | "YES" => Ok(true),
+        "0" | "false" | "FALSE" | "no" | "NO" => Ok(false),
+        other => Err(format!("invalid boolean: '{}'", other)),
+    }
+}
+
+/// Parses an unsigned 16-bit integer safely, saturating values > 65535.
+fn parse_u16_sat(tok: &str) -> Result<u16, String> {
+    let v: u64 = tok.trim().parse().map_err(|_| format!("invalid integer: '{}'", tok))?;
+    if v > 65535 {
+        Ok(65535)
+    } else {
+        Ok(v as u16)
+    }
+}
+
+/// Maps a verified risk code (0..=4) to its uppercase label.
+fn risk_label(code: u8) -> &'static str {
+    match code {
+        4 => "CRITICAL",
+        3 => "HIGH",
+        2 => "MEDIUM",
+        1 => "LOW",
+        _ => "INFO",
+    }
+}
+
+/// Formats an 8-bit trap flags bitmask as a deterministic comma-separated list
+/// of human-readable flag names (or "none" when 0).
+fn format_flags_csv(flags: u8) -> String {
+    let mut parts: Vec<&'static str> = Vec::new();
+    if (flags & goosetrap_audit_core::FLAG_CANARY_ACCESSED) != 0 {
+        parts.push("canary_accessed");
+    }
+    if (flags & goosetrap_audit_core::FLAG_CANARY_MODIFIED) != 0 {
+        parts.push("canary_modified");
+    }
+    if (flags & goosetrap_audit_core::FLAG_CANARY_DELETED) != 0 {
+        parts.push("canary_deleted");
+    }
+    if (flags & goosetrap_audit_core::FLAG_CRED_STUFFING_BURST) != 0 {
+        parts.push("cred_stuffing_burst");
+    }
+    if (flags & goosetrap_audit_core::FLAG_MULTI_ACCOUNT_SPRAY) != 0 {
+        parts.push("multi_account_spray");
+    }
+    if (flags & goosetrap_audit_core::FLAG_SSH_INVALID_USER_BURST) != 0 {
+        parts.push("ssh_invalid_user_burst");
+    }
+    if (flags & goosetrap_audit_core::FLAG_POST_FAIL_SUCCESS) != 0 {
+        parts.push("post_fail_success");
+    }
+    if (flags & goosetrap_audit_core::FLAG_KNOWN_SCANNER_NOISE) != 0 {
+        parts.push("known_scanner_noise");
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(",")
+    }
+}
+
+/// Processes a stream of 11-column TSV rows, calling the formally verified
+/// goosetrap_audit_core functions on each valid row and emitting 7-column TSV.
+fn process_stream<R: BufRead, W: Write>(
+    reader: R,
+    writer: &mut W,
+    counts: &mut SummaryCounts,
+) -> io::Result<()> {
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('	').collect();
+        if cols.len() != 11 {
+            counts.malformed += 1;
+            eprintln!(
+                "goosetrap-audit: warn: line {} expected 11 columns, got {}",
+                idx + 1,
+                cols.len()
+            );
+            continue;
+        }
+
+        let event_id = cols[0].trim();
+        if event_id.is_empty() {
+            counts.malformed += 1;
+            eprintln!("goosetrap-audit: warn: line {} empty event_id", idx + 1);
+            continue;
+        }
+
+        let canary_accessed = match parse_bool(cols[1]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("goosetrap-audit: warn: line {} col 2: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let canary_modified = match parse_bool(cols[2]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("goosetrap-audit: warn: line {} col 3: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let canary_deleted = match parse_bool(cols[3]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("goosetrap-audit: warn: line {} col 4: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let cred_stuffing_burst = match parse_bool(cols[4]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("goosetrap-audit: warn: line {} col 5: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let multi_account_spray = match parse_bool(cols[5]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("goosetrap-audit: warn: line {} col 6: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let ssh_invalid_user_burst = match parse_bool(cols[6]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("goosetrap-audit: warn: line {} col 7: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let post_fail_success = match parse_bool(cols[7]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("goosetrap-audit: warn: line {} col 8: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let known_scanner_noise = match parse_bool(cols[8]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("goosetrap-audit: warn: line {} col 9: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let failed_attempts = match parse_u16_sat(cols[9]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("goosetrap-audit: warn: line {} col 10: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let distinct_users = match parse_u16_sat(cols[10]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("goosetrap-audit: warn: line {} col 11: {}", idx + 1, e);
+                continue;
+            }
+        };
+
+        let flags_mask = goosetrap_audit_core::compute_trap_flags(
+            canary_accessed,
+            canary_modified,
+            canary_deleted,
+            cred_stuffing_burst,
+            multi_account_spray,
+            ssh_invalid_user_burst,
+            post_fail_success,
+            known_scanner_noise,
+        );
+        let signals = goosetrap_audit_core::count_trap_signals(flags_mask);
+        let risk = goosetrap_audit_core::evaluate_trap_risk(
+            flags_mask,
+            failed_attempts,
+            distinct_users,
+        );
+        let actionable = goosetrap_audit_core::is_actionable(risk);
+
+        counts.total += 1;
+        match risk {
+            4 => counts.critical += 1,
+            3 => counts.high += 1,
+            2 => counts.medium += 1,
+            1 => counts.low += 1,
+            _ => counts.info += 1,
+        }
+        if actionable {
+            counts.actionable += 1;
+        }
+
+        writeln!(
+            writer,
+            "{}	{}	{}	{}	{}	{}	{}",
+            event_id,
+            risk,
+            risk_label(risk),
+            flags_mask,
+            format_flags_csv(flags_mask),
+            signals,
+            if actionable { 1 } else { 0 }
+        )?;
+    }
+    writer.flush()
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("goosetrap-audit: error: {}", e);
+            process::exit(2);
+        }
+    };
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    let mut counts = SummaryCounts::new();
+    let res = match cfg.input_path {
+        Some(ref path) => match File::open(path) {
+            Ok(f) => process_stream(BufReader::new(f), &mut writer, &mut counts),
+            Err(e) => {
+                eprintln!("goosetrap-audit: error: failed to open {}: {}", path, e);
+                process::exit(2);
+            }
+        },
+        None => {
+            let stdin = io::stdin();
+            process_stream(stdin.lock(), &mut writer, &mut counts)
+        }
+    };
+    if let Err(e) = res {
+        eprintln!("goosetrap-audit: error: I/O failure: {}", e);
+        process::exit(2);
+    }
+    if cfg.summary {
+        eprintln!(
+            "SUMMARY total={} critical={} high={} medium={} low={} info={} actionable={} malformed={}",
+            counts.total, counts.critical, counts.high, counts.medium, counts.low, counts.info, counts.actionable, counts.malformed
+        );
+    }
+}

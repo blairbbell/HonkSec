@@ -1,0 +1,41 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: gooseeye-audit (HonkSec / GooseEye Network Recon Risk Classifier)
+-- Purpose:
+--   Mathematical specifications in AnTT for //core:gooseeye_audit_core.
+--   Contracts in core/src/lib.rt reference these definitions via specs.<name>.
+--   Every proof is checked by the AnTT kernel at compile time with zero axioms.
+--
+-- Constants:
+--   Risk levels (0..=4):
+--     0=INFO, 1=LOW, 2=MEDIUM, 3=HIGH, 4=CRITICAL
+--   8-bit recon behavior bitmask (sum <= 255):
+--     bit 0 (1):   FLAG_RDNS_SWEEP         (reverse-DNS in-addr/ip6.arpa sweep)
+--     bit 1 (2):   FLAG_NXDOMAIN_BURST     (rapid NXDOMAIN / hostname enum)
+--     bit 2 (4):   FLAG_ARP_SWEEP          (abnormal ARP / neighbor table churn)
+--     bit 3 (8):   FLAG_DISCOVERY_FLOOD    (mDNS/SSDP/NetBIOS/SNMP flood)
+--     bit 4 (16):  FLAG_PEER_FANOUT        (contacting unusual # of LAN peers)
+--     bit 5 (32):  FLAG_CROSS_VLAN_RECON   (probing across VLAN boundaries)
+--     bit 6 (64):  FLAG_NEW_OR_UNKNOWN_DEV (unrecognized / newly-seen device)
+--     bit 7 (128): FLAG_KNOWN_NOISE        (expected scanner / DNS forwarder)
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use leb
+from std.Bool use Bool, cond
+
+-- Exact 8-bit recon behavior bitmask (guaranteed <= 255).
+abbrev pub recon_flags_mask : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+recon_flags_mask rdns nx arp disc fan cv unk noise =
+    (cond rdns 1 0)
+    + (cond nx 2 0)
+    + (cond arp 4 0)
+    + (cond disc 8 0)
+    + (cond fan 16 0)
+    + (cond cv 32 0)
+    + (cond unk 64 0)
+    + (cond noise 128 0)
+
+-- Actionable verdict: true iff risk level is HIGH (3) or CRITICAL (4).
+abbrev pub actionable : ℕ → Bool
+actionable risk = leb 3 risk

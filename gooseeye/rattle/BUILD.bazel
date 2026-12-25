@@ -1,0 +1,19 @@
+# =============================================================================
+# File: BUILD.bazel
+# Project: gooseeye-audit (HonkSec / GooseEye Network Recon Risk Classifier)
+# Purpose:
+#   Top-level Bazel build target for the gooseeye-audit CLI binary. Compiles
+#   src/main.rt with -O3 optimizations linked against the formally verified
+#   //core:gooseeye_audit_core library and the Rattle standard library.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "gooseeye_audit",
+    o3 = True,
+    deps = [
+        "//core:gooseeye_audit_core",
+        "@rattle//library/std",
+    ],
+)

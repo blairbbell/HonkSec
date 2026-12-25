@@ -1,0 +1,52 @@
+# Claude Setup Prompt — HonkSec Homelab Security Stack
+# Copy and paste everything below this line into Claude (or Claude Code)
+# to install and configure HonkSec and its recommended prerequisites.
+# ==============================================================================
+
+I want to deploy the full HonkSec homelab security stack (https://github.com/blairbbell/HonkSec) along with its recommended prerequisites on my homelab. I have a Docker host and a UniFi network.
+
+Please clone https://github.com/blairbbell/HonkSec, read the top-level README.md and each module's README, and walk me through setting everything up end-to-end in two phases: Prerequisites first, then HonkSec.
+
+### Phase 0 — Discovery (ask me before making any changes)
+Ask me for:
+1. My Docker host OS/access (local or SSH) and available RAM/disk.
+2. My UniFi controller/gateway model, URL, and VLANs (and confirm whether I already have UniFi honeypots enabled).
+3. Where I want to run GooseWatch (the lightweight Python/SQLite web UI & plugin hub, default port 8095 — ideally on a small separate Linux box/monitoring host for out-of-band monitoring, or on the Docker host).
+4. Which optional services I already run (Pi-hole, Caddy/reverse proxy, Tailscale) and which prerequisites below I want to install now vs. skip.
+
+Never hardcode API keys, tokens, or passwords in scripts or git—store credentials in 0600 files or environment variables, and never restart or modify my existing unrelated Docker containers without asking.
+
+### Phase 1 — Security Prerequisites (Docker Host & UniFi)
+Help me set up and verify any of these I don't already have:
+1. UniFi Honeypot & Read-Only API Key:
+   - Enable a UniFi Internal Honeypot on my main LAN (and IoT VLAN if applicable) in UniFi Network settings.
+   - Create a local read-only UniFi API key for HonkSec to pull alerts, traffic flows, port forwards, and UPnP state.
+2. CrowdSec + UniFi Firewall Bouncer:
+   - Deploy CrowdSec (crowdsecurity/crowdsec) on my Docker host with relevant collections (Linux, reverse proxy/Caddy/Nginx, etc.) and expose LAPI only on localhost/LAN.
+   - Safety first: Configure a whitelist parser for all my RFC 1918 private subnets, Tailscale/VPN ranges, and management IPs BEFORE enabling any bouncer so I can never lock myself out.
+   - Deploy the UniFi CrowdSec bouncer (e.g., cs-unifi-bouncer-pro or official UniFi bouncer) connected to CrowdSec LAPI and a dedicated UniFi bouncer account/API key, verify decisions sync cleanly, and confirm LAN/management IPs cannot be banned.
+3. Greenbone / OpenVAS (Optional, Scheduled):
+   - Deploy the Greenbone Community Containers stack on my Docker host if I have enough RAM (~4–8 GB during scans).
+   - Set it up to stay stopped by default and run only on a scheduled weekly scan window (e.g., overnight once a week) so it doesn't burn RAM 24/7, exporting a read-only vulnerability summary snapshot that GooseChain can consume passively without ever starting Greenbone itself.
+
+### Phase 2 — HonkSec Deployment (https://github.com/blairbbell/HonkSec)
+1. Architecture & Build:
+   - HonkSec pairs formally verified #![total] Rattle classifier binaries with zero-dependency Python 3 adapters.
+   - Build the Rattle binaries one at a time on an x86-64 Linux host (using an ephemeral Bazel build container if needed, removing the build container afterward and pruning Bazel cache so disk space doesn't fill up).
+   - Keep every HonkSec sensor strictly read-only and passive: never restart Docker containers, and keep GooseIntel 100% passive (zero active packets sent to external IPs—only public RDAP, PTR, Shodan InternetDB, cached Tor exit list, and local CrowdSec decisions).
+2. Rollout Order:
+   - Stand up GooseWatch Commander (web UI + SQLite/FTS5 + /api/ingest + /api/feeds) as a lightweight systemd service and verify it's reachable on my LAN.
+   - Wire up the UniFi collector and sensors matching my stack:
+     - GooseSupply (Docker image digest/config/env-key drift — never logs secret values)
+     - GooseSentinel (SSH/cron/sudo/privileged-container persistence & privilege watchdog)
+     - GooseEdge (UniFi WAN port forwards, UPnP leases, host listeners, TLS cert expiry, Tailscale Serve/Funnel drift)
+     - GooseTrap (synthetic canary honey-files with stat-only polling + auth-burst detection)
+     - GooseEye & GooseBeacon (if I run Pi-hole / UniFi traffic flows — read-only ?mode=ro SQLite)
+     - GooseChain (MITRE ATT&CK kill-chain correlator fusing all HonkSec sensors + CrowdSec LAPI decisions + read-only Greenbone snapshots)
+     - FlockWatch (lightweight performance, hang, and retry-loop watchdog + bounded self-healer + GooseWatch telemetry tab)
+     - GooseIntel (strictly passive external IP dossiers + 24h FlockWatch performance summary)
+     - PelicanBrief (daily 24h security posture & FlockWatch performance report archived by date in GooseWatch, plus optional 30-day low-severity flow/firewall SQLite retention job via honksec-db-prune.py)
+3. Verification:
+   - Run each sensor once to establish a clean baseline, then immediately run a second time to verify 0 false alarms / 0 duplicate events.
+   - Install flock-guarded cron jobs so sensor runs never overlap.
+   - Confirm all enabled feeds report ONLINE at /api/feeds and give me a concise summary of URLs, configs, cron schedules, and how to test or pause any component.

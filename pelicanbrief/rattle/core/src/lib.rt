@@ -1,0 +1,264 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: pelicanbrief-audit (HonkSec / PelicanBrief Daily Posture Core)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) 24-hour homelab
+//!   security posture grader and deterministic threat-score engine.
+//!
+//!   Consumes 14 aggregated 24-hour security and telemetry metrics across all
+//!   HonkSec sensors (UniFi, GooseEye, GooseSentinel, GooseBeacon,
+//!   GooseSupply, GooseTrap, GooseEdge, GooseChain, FlockWatch, GooseIntel)
+//!   and deterministically outputs:
+//!     - Threat Score (0..=100, proved bounded & overflow-free)
+//!     - Posture Grade (0..=5 -> A+, A, B, C, D, F)
+//!     - Posture Status (0..=3 -> GREEN, AMBER, ORANGE, RED)
+//!     - Escalation Flag (true iff status >= ORANGE or score >= 50)
+//!     - Primary Risk Driver (0..=8 in strict priority order)
+//!
+//! Verification Invariants (all discharged with ZERO axioms):
+//!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop.
+//!   - add_score_clamped: proved bounded in 0..=100 without arithmetic wrap.
+//!   - compute_threat_score: proved bounded in 0..=100.
+//!   - evaluate_posture_grade: proved bounded in 0..=5.
+//!   - evaluate_posture_status: proved bounded in 0..=3.
+//!   - evaluate_primary_driver: proved bounded in 0..=8.
+//!   - is_critical_breach: proved exact against specs.critical_breach.
+//!   - needs_escalation: proved exact against specs.needs_escalation.
+//!   - is_flock_healthy: proved exact against specs.flock_healthy.
+//! ============================================================================
+
+#![total]
+
+/// Verified posture grade codes (proved bounded in 0..=5).
+pub const GRADE_A_PLUS: u8 = 0;
+pub const GRADE_A: u8 = 1;
+pub const GRADE_B: u8 = 2;
+pub const GRADE_C: u8 = 3;
+pub const GRADE_D: u8 = 4;
+pub const GRADE_F: u8 = 5;
+
+/// Verified posture status codes (proved bounded in 0..=3).
+pub const STATUS_GREEN: u8 = 0;
+pub const STATUS_AMBER: u8 = 1;
+pub const STATUS_ORANGE: u8 = 2;
+pub const STATUS_RED: u8 = 3;
+
+/// Verified primary risk driver codes (proved bounded in 0..=8).
+pub const DRIVER_NOMINAL: u8 = 0;
+pub const DRIVER_ELEVATED_HIGH: u8 = 1;
+pub const DRIVER_FLOCKWATCH_DEGRADED: u8 = 2;
+pub const DRIVER_HIGH_RISK_IPS: u8 = 3;
+pub const DRIVER_CRITICAL_EVENTS: u8 = 4;
+pub const DRIVER_HIGH_KILL_CHAIN: u8 = 5;
+pub const DRIVER_PRIV_ESC: u8 = 6;
+pub const DRIVER_CRITICAL_KILL_CHAIN: u8 = 7;
+pub const DRIVER_CANARY_HIT: u8 = 8;
+
+/// Policy thresholds.
+pub const ESCALATION_SCORE_THRESHOLD: u8 = 50;
+pub const FLOCK_HEALTHY_MIN_SCORE: u32 = 80;
+
+/// Safely adds a score increment to a running threat score, clamping at 100
+/// without any possibility of u8 overflow.
+/// Proved bounded in 0..=100.
+pub fn add_score_clamped(cur: u8, delta: u8) -> u8
+    ensures { result ≤ 100 }
+{
+    if cur >= 100 {
+        100
+    } else if delta >= 100 - cur {
+        100
+    } else {
+        cur + delta
+    }
+}
+
+/// Returns true iff either a canary tripwire hit or a critical kill-chain
+/// incident occurred during the 24-hour window.
+/// Proved exact against specs.critical_breach.
+pub fn is_critical_breach(canary_hits: u32, kill_chain_crit: u32) -> bool
+    ensures { result ≡ specs.critical_breach canary_hits kill_chain_crit }
+{
+    canary_hits >= 1 || kill_chain_crit >= 1
+}
+
+/// Returns true iff the daily brief requires operator escalation (posture
+/// status is ORANGE/RED or threat score >= 50).
+/// Proved exact against specs.needs_escalation.
+pub fn needs_escalation(status: u8, score: u8) -> bool
+    ensures { result ≡ specs.needs_escalation status score }
+{
+    status >= STATUS_ORANGE || score >= ESCALATION_SCORE_THRESHOLD
+}
+
+/// Returns true iff FlockWatch telemetry reports a healthy monitoring stack
+/// (score >= 80, zero hung processes, zero toxic retry loops).
+/// Proved exact against specs.flock_healthy.
+pub fn is_flock_healthy(
+    flockwatch_score: u32,
+    flockwatch_hung: u32,
+    flockwatch_retry_loops: u32,
+) -> bool
+    ensures { result ≡ specs.flock_healthy flockwatch_score flockwatch_hung flockwatch_retry_loops }
+{
+    flockwatch_score >= FLOCK_HEALTHY_MIN_SCORE
+        && flockwatch_hung == 0
+        && flockwatch_retry_loops == 0
+}
+
+/// Deterministically computes the 24-hour homelab threat score (0..=100)
+/// across all HonkSec sensors and FlockWatch health metrics.
+/// Proved bounded in 0..=100.
+pub fn compute_threat_score(
+    crit_events: u32,
+    high_events: u32,
+    med_events: u32,
+    distinct_alerting_tools: u32,
+    kill_chain_crit: u32,
+    kill_chain_high: u32,
+    canary_hits: u32,
+    priv_esc_hits: u32,
+    high_risk_external_ips: u32,
+    flockwatch_score: u32,
+    flockwatch_hung: u32,
+    flockwatch_retry_loops: u32,
+) -> u8
+    ensures { result ≤ 100 }
+{
+    let mut score: u8 = 0;
+
+    if canary_hits >= 1 {
+        score = add_score_clamped(score, 45);
+    }
+    if kill_chain_crit >= 1 {
+        score = add_score_clamped(score, 35);
+    }
+    if priv_esc_hits >= 1 {
+        score = add_score_clamped(score, 30);
+    }
+    if kill_chain_high >= 3 {
+        score = add_score_clamped(score, 30);
+    } else if kill_chain_high >= 1 {
+        score = add_score_clamped(score, 20);
+    }
+    if crit_events >= 5 {
+        score = add_score_clamped(score, 30);
+    } else if crit_events >= 1 {
+        score = add_score_clamped(score, 20);
+    }
+    if high_events >= 10 {
+        score = add_score_clamped(score, 12);
+    } else if high_events >= 3 {
+        score = add_score_clamped(score, 8);
+    } else if high_events >= 1 {
+        score = add_score_clamped(score, 4);
+    }
+    if high_risk_external_ips >= 3 {
+        score = add_score_clamped(score, 10);
+    } else if high_risk_external_ips >= 1 {
+        score = add_score_clamped(score, 5);
+    }
+    if distinct_alerting_tools >= 4 {
+        score = add_score_clamped(score, 10);
+    } else if distinct_alerting_tools >= 2 {
+        score = add_score_clamped(score, 5);
+    }
+    if med_events >= 50 {
+        score = add_score_clamped(score, 4);
+    } else if med_events >= 10 {
+        score = add_score_clamped(score, 2);
+    }
+    if flockwatch_hung >= 1 {
+        score = add_score_clamped(score, 8);
+    }
+    if flockwatch_retry_loops >= 1 {
+        score = add_score_clamped(score, 8);
+    }
+    if flockwatch_score < 60 {
+        score = add_score_clamped(score, 8);
+    } else if flockwatch_score < FLOCK_HEALTHY_MIN_SCORE {
+        score = add_score_clamped(score, 4);
+    }
+
+    score
+}
+
+/// Maps a deterministic threat score (0..=100) to a posture letter grade
+/// (0=A+, 1=A, 2=B, 3=C, 4=D, 5=F).
+/// Proved bounded in 0..=5.
+pub fn evaluate_posture_grade(score: u8) -> u8
+    ensures { result ≤ 5 }
+{
+    if score <= 5 {
+        GRADE_A_PLUS
+    } else if score <= 15 {
+        GRADE_A
+    } else if score <= 30 {
+        GRADE_B
+    } else if score <= 50 {
+        GRADE_C
+    } else if score <= 75 {
+        GRADE_D
+    } else {
+        GRADE_F
+    }
+}
+
+/// Maps threat score and breach signals to a 4-tier operational posture status
+/// (0=GREEN, 1=AMBER, 2=ORANGE, 3=RED).
+/// Proved bounded in 0..=3.
+pub fn evaluate_posture_status(
+    score: u8,
+    canary_hits: u32,
+    kill_chain_crit: u32,
+    priv_esc_hits: u32,
+) -> u8
+    ensures { result ≤ 3 }
+{
+    if is_critical_breach(canary_hits, kill_chain_crit) || score >= 75 {
+        STATUS_RED
+    } else if priv_esc_hits >= 1 || score >= 45 {
+        STATUS_ORANGE
+    } else if score >= 16 {
+        STATUS_AMBER
+    } else {
+        STATUS_GREEN
+    }
+}
+
+/// Identifies the highest-priority primary risk driver for the 24-hour brief.
+/// Proved bounded in 0..=8.
+pub fn evaluate_primary_driver(
+    crit_events: u32,
+    high_events: u32,
+    kill_chain_crit: u32,
+    kill_chain_high: u32,
+    canary_hits: u32,
+    priv_esc_hits: u32,
+    high_risk_external_ips: u32,
+    flockwatch_score: u32,
+    flockwatch_hung: u32,
+    flockwatch_retry_loops: u32,
+) -> u8
+    ensures { result ≤ 8 }
+{
+    if canary_hits >= 1 {
+        DRIVER_CANARY_HIT
+    } else if kill_chain_crit >= 1 {
+        DRIVER_CRITICAL_KILL_CHAIN
+    } else if priv_esc_hits >= 1 {
+        DRIVER_PRIV_ESC
+    } else if kill_chain_high >= 1 {
+        DRIVER_HIGH_KILL_CHAIN
+    } else if crit_events >= 1 {
+        DRIVER_CRITICAL_EVENTS
+    } else if high_risk_external_ips >= 1 {
+        DRIVER_HIGH_RISK_IPS
+    } else if !is_flock_healthy(flockwatch_score, flockwatch_hung, flockwatch_retry_loops) {
+        DRIVER_FLOCKWATCH_DEGRADED
+    } else if high_events >= 1 {
+        DRIVER_ELEVATED_HIGH
+    } else {
+        DRIVER_NOMINAL
+    }
+}

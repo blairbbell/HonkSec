@@ -1,0 +1,154 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: honksec-dedup v2 (HonkSec Repeat-Grouping & Phase 2 Nominal-Quiet Core)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) decision core for
+//!   HonkSec Phase 1 6-hour repeat grouping AND Phase 2 BirdBrain frozen-nominal
+//!   quieting.
+//!
+//! Phase 1 Guarantees (proved with ZERO axioms):
+//!   1. First occurrence is ALWAYS kept (never grouped).
+//!   2. HIGH (3) and CRITICAL (4) alerts are NEVER grouped.
+//!   3. Severity increase (sev > prev_sev) ALWAYS starts a new alert.
+//!   4. Expired window or changed behavior ALWAYS starts a new alert.
+//!
+//! Phase 2 Guarantees (proved with ZERO axioms):
+//!   5. HIGH (3) and CRITICAL (4) alerts are NEVER quieted.
+//!   6. Protected signals (honeypot hits, persistence, threat intel) are NEVER quieted.
+//!   7. ONLY a FROZEN, fresh (non-stale) BirdBrain NOMINAL verdict may quiet.
+//!   8. Unknown, learning, drift, unfrozen, or stale verdicts NEVER quiet.
+//! ============================================================================
+
+#![total]
+
+pub const SEV_INFO: u8 = 0;
+pub const SEV_LOW: u8 = 1;
+pub const SEV_MEDIUM: u8 = 2;
+pub const SEV_HIGH: u8 = 3;
+pub const SEV_CRITICAL: u8 = 4;
+
+pub const ACTION_KEEP_NEW: u8 = 0;
+pub const ACTION_GROUP_REPEAT: u8 = 1;
+pub const ACTION_QUIET_NOMINAL: u8 = 2;
+
+pub const VERDICT_UNKNOWN: u8 = 0;
+pub const VERDICT_LEARNING: u8 = 1;
+pub const VERDICT_NOMINAL: u8 = 2;
+pub const VERDICT_DRIFT: u8 = 3;
+
+pub const MAX_REPEAT_COUNT: u32 = 1000000;
+
+/// Decides whether an incoming alert should be grouped into an existing 6h
+/// repeat group. Proved exact against specs.should_group with zero axioms.
+pub fn decide_group_repeat(
+    sev: u8,
+    prev_sev: u8,
+    within_window: u8,
+    same_behavior: u8,
+    is_first: u8,
+) -> bool
+    ensures { result ≡ specs.should_group sev prev_sev within_window same_behavior is_first }
+{
+    if is_first >= 1 {
+        false
+    } else if sev >= SEV_HIGH {
+        false
+    } else if sev <= prev_sev {
+        if within_window >= 1 {
+            same_behavior >= 1
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+/// Phase 1 action evaluation: ACTION_GROUP_REPEAT (1) or ACTION_KEEP_NEW (0).
+pub fn evaluate_action(
+    sev: u8,
+    prev_sev: u8,
+    within_window: u8,
+    same_behavior: u8,
+    is_first: u8,
+) -> u8
+    ensures { result ≤ 1 }
+    ensures { (sev ≥ 3) → (result ≡ 0) }
+{
+    if decide_group_repeat(sev, prev_sev, within_window, same_behavior, is_first) {
+        ACTION_GROUP_REPEAT
+    } else {
+        ACTION_KEEP_NEW
+    }
+}
+
+/// Phase 2 nominal-quiet gate.
+/// Proved with zero axioms: returns true ONLY for non-protected LOW/MEDIUM
+/// alerts when BirdBrain reports a FROZEN, fresh NOMINAL verdict.
+pub fn decide_quiet_nominal(
+    sev: u8,
+    bb_verdict: u8,
+    bb_frozen: u8,
+    bb_stale: u8,
+    is_protected: u8,
+) -> bool
+    ensures { (sev ≥ 3) → (result ≡ false) }
+    ensures { (is_protected ≥ 1) → (result ≡ false) }
+    ensures { (bb_frozen ≡ 0) → (result ≡ false) }
+    ensures { (bb_stale ≥ 1) → (result ≡ false) }
+    ensures { (bb_verdict ≡ 0) → (result ≡ false) }
+    ensures { (bb_verdict ≡ 1) → (result ≡ false) }
+    ensures { (bb_verdict ≡ 3) → (result ≡ false) }
+{
+    if sev >= SEV_HIGH {
+        false
+    } else if is_protected >= 1 {
+        false
+    } else if bb_frozen == 0 || bb_stale >= 1 {
+        false
+    } else {
+        bb_verdict == VERDICT_NOMINAL
+    }
+}
+
+/// Phase 2 combined action evaluation:
+///   - ACTION_QUIET_NOMINAL (2) when decide_quiet_nominal is true
+///   - ACTION_GROUP_REPEAT (1) when Phase 1 repeat grouping triggers
+///   - ACTION_KEEP_NEW (0) otherwise
+/// Proved: HIGH/CRITICAL ALWAYS returns ACTION_KEEP_NEW (0).
+pub fn evaluate_action_v2(
+    sev: u8,
+    prev_sev: u8,
+    within_window: u8,
+    same_behavior: u8,
+    is_first: u8,
+    bb_verdict: u8,
+    bb_frozen: u8,
+    bb_stale: u8,
+    is_protected: u8,
+) -> u8
+    ensures { result ≤ 2 }
+    ensures { (sev ≥ 3) → (result ≡ 0) }
+    ensures { (is_protected ≥ 1) → (result ≤ 1) }
+    ensures { (bb_frozen ≡ 0) → (result ≤ 1) }
+    ensures { (bb_stale ≥ 1) → (result ≤ 1) }
+{
+    if decide_quiet_nominal(sev, bb_verdict, bb_frozen, bb_stale, is_protected) {
+        ACTION_QUIET_NOMINAL
+    } else {
+        evaluate_action(sev, prev_sev, within_window, same_behavior, is_first)
+    }
+}
+
+/// Safely increments repeat_count, saturating at MAX_REPEAT_COUNT with no overflow.
+pub fn next_repeat_count(current_count: u32, grouped: bool) -> u32
+    ensures { result ≤ 1000000 }
+{
+    if !grouped {
+        1
+    } else if current_count >= MAX_REPEAT_COUNT {
+        MAX_REPEAT_COUNT
+    } else {
+        current_count + 1
+    }
+}

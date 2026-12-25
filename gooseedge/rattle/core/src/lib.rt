@@ -1,0 +1,180 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: gooseedge-audit (HonkSec / GooseEdge Perimeter & Attack-Surface Auditor)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) risk classification
+//!   core for perimeter and attack-surface auditing (GooseEdge).
+//!
+//! Coverage:
+//!   - Gateway WAN port forwards & UPnP port-mapping leases
+//!   - Reverse-proxy (Caddy) routes, upstreams, and TLS certificate expiry
+//!   - Host wildcard listening sockets (0.0.0.0 / ::)
+//!   - Tailscale Serve & public Tailscale Funnel endpoint drift
+//!   - Clean baseline mode (unchanged / baseline_new / drift) for zero false alarms
+//!
+//! Security & Verification Invariants:
+//!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop
+//!     indefinitely on any possible input.
+//!   - Every public function carries AnTT ensures postconditions verified at
+//!     compile time against core/specs/Lib.antt with ZERO axioms.
+//!   - Edge flags bitmask is proved exact bit-by-bit and <= 255.
+//!   - Active signal count is proved <= 8.
+//!   - Risk level is proved <= 4 (always a valid RISK_* level).
+//!   - Actionable predicate is proved equivalent to risk >= RISK_HIGH (3).
+//! ============================================================================
+
+#![total]
+
+/// Risk level constants (proved bounded in 0..=4).
+pub const RISK_INFO: u8 = 0;
+pub const RISK_LOW: u8 = 1;
+pub const RISK_MEDIUM: u8 = 2;
+pub const RISK_HIGH: u8 = 3;
+pub const RISK_CRITICAL: u8 = 4;
+
+/// Baseline mode constants for clean steady-state vs runtime drift classification.
+pub const MODE_UNCHANGED: u8 = 0;     // Steady-state record matching baseline (0 false alarms)
+pub const MODE_BASELINE_NEW: u8 = 1;  // Initial baseline capture (inventory only, 0 false alarms)
+pub const MODE_DRIFT: u8 = 2;         // Runtime drift or newly observed exposure
+
+/// Exposure scope constants indicating network reachability.
+pub const SCOPE_LOCAL: u8 = 0;        // Loopback / host-local only
+pub const SCOPE_LAN: u8 = 1;          // LAN / tailnet / wildcard host listener
+pub const SCOPE_WAN: u8 = 2;          // Internet / WAN-reachable perimeter surface
+
+/// 8-bit perimeter & attack-surface signal bitmask constants.
+pub const FLAG_WAN_PORT_FORWARD: u8 = 1;      // bit 0: new/unexpected WAN port forward
+pub const FLAG_SENSITIVE_PORT: u8 = 2;        // bit 1: sensitive port (SSH/RDP/SMB/Docker/DB/admin)
+pub const FLAG_UPNP_LEASE: u8 = 4;            // bit 2: unexpected UPnP port-mapping lease
+pub const FLAG_CADDY_ROUTE_DRIFT: u8 = 8;     // bit 3: new/changed reverse-proxy route or upstream
+pub const FLAG_TLS_CERT_EXPIRING: u8 = 16;    // bit 4: TLS certificate expired or approaching expiry
+pub const FLAG_HOST_LISTENER_NEW: u8 = 32;    // bit 5: new 0.0.0.0 or :: wildcard host listener
+pub const FLAG_TAILSCALE_SERVE_DRIFT: u8 = 64;// bit 6: new/changed Tailscale Serve endpoint
+pub const FLAG_TAILSCALE_FUNNEL_NEW: u8 = 128;// bit 7: public Tailscale Funnel newly enabled
+
+/// Encodes all eight perimeter & attack-surface booleans into an exact 8-bit
+/// bitmask (0..=255). Proved equal to specs.edge_flags_mask and bounded <= 255.
+pub fn compute_edge_flags(
+    wan_port_forward: bool,
+    sensitive_port: bool,
+    upnp_lease: bool,
+    caddy_route_drift: bool,
+    tls_cert_expiring: bool,
+    host_listener_new: bool,
+    tailscale_serve_drift: bool,
+    tailscale_funnel_new: bool,
+) -> u8
+    ensures { result ≡ specs.edge_flags_mask wan_port_forward sensitive_port upnp_lease caddy_route_drift tls_cert_expiring host_listener_new tailscale_serve_drift tailscale_funnel_new }
+    ensures { result ≤ 255 }
+{
+    let b0: u8 = if wan_port_forward { FLAG_WAN_PORT_FORWARD } else { 0 };
+    let b1: u8 = if sensitive_port { FLAG_SENSITIVE_PORT } else { 0 };
+    let b2: u8 = if upnp_lease { FLAG_UPNP_LEASE } else { 0 };
+    let b3: u8 = if caddy_route_drift { FLAG_CADDY_ROUTE_DRIFT } else { 0 };
+    let b4: u8 = if tls_cert_expiring { FLAG_TLS_CERT_EXPIRING } else { 0 };
+    let b5: u8 = if host_listener_new { FLAG_HOST_LISTENER_NEW } else { 0 };
+    let b6: u8 = if tailscale_serve_drift { FLAG_TAILSCALE_SERVE_DRIFT } else { 0 };
+    let b7: u8 = if tailscale_funnel_new { FLAG_TAILSCALE_FUNNEL_NEW } else { 0 };
+    b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+}
+
+/// Counts how many of the 8 perimeter signal bits (bits 0..=7) are set in the
+/// edge flags bitmask. Proved bounded in 0..=8.
+pub fn count_edge_signals(flags: u8) -> u8
+    ensures { result ≤ 8 }
+{
+    let c0: u8 = if (flags & FLAG_WAN_PORT_FORWARD) != 0 { 1 } else { 0 };
+    let c1: u8 = if (flags & FLAG_SENSITIVE_PORT) != 0 { 1 } else { 0 };
+    let c2: u8 = if (flags & FLAG_UPNP_LEASE) != 0 { 1 } else { 0 };
+    let c3: u8 = if (flags & FLAG_CADDY_ROUTE_DRIFT) != 0 { 1 } else { 0 };
+    let c4: u8 = if (flags & FLAG_TLS_CERT_EXPIRING) != 0 { 1 } else { 0 };
+    let c5: u8 = if (flags & FLAG_HOST_LISTENER_NEW) != 0 { 1 } else { 0 };
+    let c6: u8 = if (flags & FLAG_TAILSCALE_SERVE_DRIFT) != 0 { 1 } else { 0 };
+    let c7: u8 = if (flags & FLAG_TAILSCALE_FUNNEL_NEW) != 0 { 1 } else { 0 };
+    c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7
+}
+
+/// Deterministically evaluates a perimeter signal bitmask, baseline mode,
+/// TLS certificate days remaining, and exposure scope into a verified risk
+/// level in 0..=4.
+///
+/// Key Classification Rules:
+///   1. Expiring TLS certificates are ALWAYS evaluated (even in steady state,
+///      since certificates age without config changes):
+///      <= 7 days (or expired = 0) -> RISK_CRITICAL (4)
+///      <= 14 days                 -> RISK_HIGH (3)
+///      <= 30 days                 -> RISK_MEDIUM (2)
+///   2. Non-cert records in MODE_UNCHANGED (0) or MODE_BASELINE_NEW (1)
+///      always return RISK_INFO (0) so initial baseline & steady state emit
+///      zero false alarms.
+///   3. In MODE_DRIFT (2):
+///      - Newly enabled public Tailscale Funnel -> RISK_CRITICAL (4)
+///      - New WAN port forward or UPnP lease on sensitive port -> RISK_CRITICAL (4)
+///      - New unbaselined WAN port forward -> RISK_HIGH (3)
+///      - Tailscale Serve drift -> RISK_HIGH (3)
+///      - New/changed external (WAN) Caddy route -> RISK_HIGH (3)
+///      - New wildcard host listener on sensitive port -> RISK_HIGH (3)
+///      - Unexpected WAN UPnP lease -> RISK_HIGH (3)
+///      - Unexpected non-WAN UPnP lease, internal Caddy route drift, or
+///        non-sensitive wildcard host listener -> RISK_MEDIUM (2)
+pub fn evaluate_edge_risk(
+    flags: u8,
+    baseline_mode: u8,
+    cert_days_left: u16,
+    exposure_scope: u8,
+) -> u8
+    ensures { result ≤ 4 }
+{
+    let signals: u8 = count_edge_signals(flags);
+    let has_wan_pf: bool = (flags & FLAG_WAN_PORT_FORWARD) != 0;
+    let has_sensitive: bool = (flags & FLAG_SENSITIVE_PORT) != 0;
+    let has_upnp: bool = (flags & FLAG_UPNP_LEASE) != 0;
+    let has_caddy_drift: bool = (flags & FLAG_CADDY_ROUTE_DRIFT) != 0;
+    let has_tls_expiring: bool = (flags & FLAG_TLS_CERT_EXPIRING) != 0;
+    let has_listener: bool = (flags & FLAG_HOST_LISTENER_NEW) != 0;
+    let has_ts_serve: bool = (flags & FLAG_TAILSCALE_SERVE_DRIFT) != 0;
+    let has_ts_funnel: bool = (flags & FLAG_TAILSCALE_FUNNEL_NEW) != 0;
+
+    // TLS certificate expiry is time-driven rather than config-drift-driven,
+    // so an expired or critically expiring certificate always escalates.
+    if has_tls_expiring && cert_days_left <= 7 {
+        RISK_CRITICAL
+    } else if has_tls_expiring && cert_days_left <= 14 {
+        RISK_HIGH
+    } else if has_tls_expiring && cert_days_left <= 30 {
+        RISK_MEDIUM
+    } else if baseline_mode == MODE_UNCHANGED || baseline_mode == MODE_BASELINE_NEW {
+        // Steady-state or initial baseline capture: zero false alarms.
+        RISK_INFO
+    } else if has_ts_funnel
+        || (has_wan_pf && has_sensitive)
+        || (has_upnp && has_sensitive)
+        || (has_caddy_drift && has_sensitive && exposure_scope >= SCOPE_WAN)
+        || signals >= 3
+    {
+        RISK_CRITICAL
+    } else if has_wan_pf
+        || has_ts_serve
+        || (has_caddy_drift && exposure_scope >= SCOPE_WAN)
+        || (has_listener && has_sensitive)
+        || (has_upnp && exposure_scope >= SCOPE_WAN)
+        || signals >= 2
+    {
+        RISK_HIGH
+    } else if has_upnp || has_caddy_drift || has_listener {
+        RISK_MEDIUM
+    } else if has_sensitive {
+        RISK_LOW
+    } else {
+        RISK_INFO
+    }
+}
+
+/// Returns true iff risk is actionable (RISK_HIGH=3 or RISK_CRITICAL=4).
+/// Proved equivalent to risk >= 3 and specs.actionable.
+pub fn is_actionable(risk: u8) -> bool
+    ensures { result ≡ specs.actionable risk }
+    ensures { (result ≡ true) ↔ (risk ≥ 3) }
+{
+    risk >= RISK_HIGH
+}

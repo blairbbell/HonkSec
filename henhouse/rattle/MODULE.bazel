@@ -1,0 +1,15 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: henhouse-audit (HonkSec / HenHouse Backup & Ransomware Watcher Core)
+# Purpose:
+#   Bazel Bzlmod root module definition for henhouse-audit. Builds offline
+#   against the local Rattle toolchain with zero network calls.
+# =============================================================================
+
+"""henhouse-audit: formally verified backup freshness & ransomware-integrity classifier in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

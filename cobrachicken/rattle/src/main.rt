@@ -1,0 +1,351 @@
+#![dialect(Rust)]
+
+//! ============================================================================
+//! File: src/main.rt
+//! Project: cobrachicken-audit (HonkSec / CobraChicken Real-Time EDR Classifier)
+//! Purpose:
+//!   CLI wrapper around the formally verified #![total]
+//!   //core:cobrachicken_audit_core library. Reads 11-column TSV process-tree
+//!   telemetry rows from stdin (or --input <path>), invokes the verified Rattle
+//!   core, and emits one deterministic JSON object per line (NDJSON) to stdout.
+//!
+//! Input TSV Columns (11 tab-separated fields per line):
+//!   0: event_id                 (string, e.g. container/pid/event identifier)
+//!   1: in_container             (u8, 0 or 1)
+//!   2: is_root                  (u8, 0 or 1)
+//!   3: shell_spawned            (u8, 0 or 1)
+//!   4: net_tool_spawned         (u8, 0 or 1)
+//!   5: sensitive_path_read      (u8, 0 or 1)
+//!   6: docker_sock_access       (u8, 0 or 1)
+//!   7: tmp_or_shm_exec          (u8, 0 or 1)
+//!   8: suspicious_parent        (u8, 0 or 1)
+//!   9: priv_esc_signal          (u8, 0 or 1)
+//!  10: unexpected_outbound_port (u8, 0 or 1)
+//!
+//! Output NDJSON Fields:
+//!   event_id, risk_score, severity, severity_code, reason_mask,
+//!   reason_codes, alertable, alert_only
+//! ============================================================================
+
+use std::env;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
+use std::process;
+
+const VERSION: &str = "1.0.0";
+
+struct Config {
+    input_path: Option<String>,
+    summary: bool,
+}
+
+struct SummaryCounts {
+    total: u64,
+    info: u64,
+    low: u64,
+    medium: u64,
+    high: u64,
+    critical: u64,
+    alertable: u64,
+    malformed: u64,
+}
+
+impl SummaryCounts {
+    fn new() -> Self {
+        Self {
+            total: 0,
+            info: 0,
+            low: 0,
+            medium: 0,
+            high: 0,
+            critical: 0,
+            alertable: 0,
+            malformed: 0,
+        }
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "cobrachicken-audit {} — HonkSec formally verified alert-only EDR classifier\n\
+         Usage: cobrachicken-audit [--input <path>] [--summary] [--version] [--help]\n\
+         Reads 11-column TSV rows from stdin (or --input) and writes NDJSON to stdout.",
+        VERSION
+    );
+}
+
+fn parse_args() -> Result<Config, String> {
+    let mut cfg = Config {
+        input_path: None,
+        summary: false,
+    };
+    let args: Vec<String> = env::args().collect();
+    let mut i: usize = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--version" | "-V" => {
+                println!("cobrachicken-audit {}", VERSION);
+                process::exit(0);
+            }
+            "--help" | "-h" => {
+                print_usage();
+                process::exit(0);
+            }
+            "--summary" => {
+                cfg.summary = true;
+            }
+            "--input" | "-i" => {
+                if i + 1 >= args.len() {
+                    return Err(String::from("--input requires a file path"));
+                }
+                i += 1;
+                cfg.input_path = Some(args[i].clone());
+            }
+            other => {
+                return Err(format!("unknown argument: {}", other));
+            }
+        }
+        i += 1;
+    }
+    Ok(cfg)
+}
+
+fn parse_flag(field: &str) -> Result<u8, ()> {
+    match field.trim().parse::<u8>() {
+        Ok(0) => Ok(0),
+        Ok(1) => Ok(1),
+        _ => Err(()),
+    }
+}
+
+fn severity_label(sev: u8) -> &'static str {
+    match sev {
+        0 => "INFO",
+        1 => "LOW",
+        2 => "MEDIUM",
+        3 => "HIGH",
+        4 => "CRITICAL",
+        _ => "INFO",
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn build_reason_codes(mask: u16) -> Vec<&'static str> {
+    let mut codes: Vec<&'static str> = Vec::new();
+    if (mask & cobrachicken_audit_core::BIT_IN_CONTAINER) != 0 {
+        codes.push("in_container");
+    }
+    if (mask & cobrachicken_audit_core::BIT_IS_ROOT) != 0 {
+        codes.push("is_root");
+    }
+    if (mask & cobrachicken_audit_core::BIT_SHELL_SPAWNED) != 0 {
+        codes.push("shell_spawned");
+    }
+    if (mask & cobrachicken_audit_core::BIT_NET_TOOL_SPAWNED) != 0 {
+        codes.push("net_tool_spawned");
+    }
+    if (mask & cobrachicken_audit_core::BIT_SENSITIVE_PATH_READ) != 0 {
+        codes.push("sensitive_path_read");
+    }
+    if (mask & cobrachicken_audit_core::BIT_DOCKER_SOCK_ACCESS) != 0 {
+        codes.push("docker_sock_access");
+    }
+    if (mask & cobrachicken_audit_core::BIT_TMP_OR_SHM_EXEC) != 0 {
+        codes.push("tmp_or_shm_exec");
+    }
+    if (mask & cobrachicken_audit_core::BIT_SUSPICIOUS_PARENT) != 0 {
+        codes.push("suspicious_parent");
+    }
+    if (mask & cobrachicken_audit_core::BIT_PRIV_ESC_SIGNAL) != 0 {
+        codes.push("priv_esc_signal");
+    }
+    if (mask & cobrachicken_audit_core::BIT_UNEXPECTED_OUTBOUND_PORT) != 0 {
+        codes.push("unexpected_outbound_port");
+    }
+    codes
+}
+
+fn process_stream<R: BufRead, W: Write>(
+    reader: R,
+    out: &mut W,
+    counts: &mut SummaryCounts,
+) -> io::Result<()> {
+    let alert_only = cobrachicken_audit_core::is_alert_only();
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() != 11 {
+            counts.malformed += 1;
+            continue;
+        }
+
+        let event_id = cols[0].trim();
+        let f1 = parse_flag(cols[1]);
+        let f2 = parse_flag(cols[2]);
+        let f3 = parse_flag(cols[3]);
+        let f4 = parse_flag(cols[4]);
+        let f5 = parse_flag(cols[5]);
+        let f6 = parse_flag(cols[6]);
+        let f7 = parse_flag(cols[7]);
+        let f8 = parse_flag(cols[8]);
+        let f9 = parse_flag(cols[9]);
+        let f10 = parse_flag(cols[10]);
+
+        let (
+            in_container,
+            is_root,
+            shell_spawned,
+            net_tool_spawned,
+            sensitive_path_read,
+            docker_sock_access,
+            tmp_or_shm_exec,
+            suspicious_parent,
+            priv_esc_signal,
+            unexpected_outbound_port,
+        ) = match (f1, f2, f3, f4, f5, f6, f7, f8, f9, f10) {
+            (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(g), Ok(h), Ok(i), Ok(j)) => {
+                (a, b, c, d, e, f, g, h, i, j)
+            }
+            _ => {
+                counts.malformed += 1;
+                continue;
+            }
+        };
+
+        let risk_score = cobrachicken_audit_core::compute_risk_score(
+            in_container,
+            is_root,
+            shell_spawned,
+            net_tool_spawned,
+            sensitive_path_read,
+            docker_sock_access,
+            tmp_or_shm_exec,
+            suspicious_parent,
+            priv_esc_signal,
+            unexpected_outbound_port,
+        );
+        let reason_mask = cobrachicken_audit_core::compute_reason_mask(
+            in_container,
+            is_root,
+            shell_spawned,
+            net_tool_spawned,
+            sensitive_path_read,
+            docker_sock_access,
+            tmp_or_shm_exec,
+            suspicious_parent,
+            priv_esc_signal,
+            unexpected_outbound_port,
+        );
+        let severity = cobrachicken_audit_core::evaluate_severity(risk_score);
+        let alertable = cobrachicken_audit_core::is_alertable(severity);
+
+        counts.total += 1;
+        match severity {
+            0 => counts.info += 1,
+            1 => counts.low += 1,
+            2 => counts.medium += 1,
+            3 => counts.high += 1,
+            4 => counts.critical += 1,
+            _ => {}
+        }
+        if alertable {
+            counts.alertable += 1;
+        }
+
+        let reasons = build_reason_codes(reason_mask);
+        let mut reasons_json = String::from("[");
+        for (idx, code) in reasons.iter().enumerate() {
+            if idx > 0 {
+                reasons_json.push(',');
+            }
+            reasons_json.push('"');
+            reasons_json.push_str(code);
+            reasons_json.push('"');
+        }
+        reasons_json.push(']');
+
+        writeln!(
+            out,
+            "{{\"event_id\":\"{}\",\"risk_score\":{},\"severity\":\"{}\",\"severity_code\":{},\"reason_mask\":{},\"reason_codes\":{},\"alertable\":{},\"alert_only\":{}}}",
+            json_escape(event_id),
+            risk_score,
+            severity_label(severity),
+            severity,
+            reason_mask,
+            reasons_json,
+            alertable,
+            alert_only,
+        )?;
+    }
+    Ok(())
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cobrachicken-audit error: {}", e);
+            process::exit(2);
+        }
+    };
+
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut counts = SummaryCounts::new();
+
+    let res = match cfg.input_path {
+        Some(ref path) => match File::open(path) {
+            Ok(f) => process_stream(BufReader::new(f), &mut out, &mut counts),
+            Err(e) => {
+                eprintln!("cobrachicken-audit error: failed to open '{}': {}", path, e);
+                process::exit(1);
+            }
+        },
+        None => {
+            let stdin = io::stdin();
+            process_stream(stdin.lock(), &mut out, &mut counts)
+        }
+    };
+
+    if let Err(e) = res {
+        eprintln!("cobrachicken-audit I/O error: {}", e);
+        process::exit(1);
+    }
+    if let Err(e) = out.flush() {
+        eprintln!("cobrachicken-audit flush error: {}", e);
+        process::exit(1);
+    }
+
+    if cfg.summary {
+        eprintln!(
+            "SUMMARY\ttotal={}\tinfo={}\tlow={}\tmedium={}\thigh={}\tcritical={}\talertable={}\tmalformed={}",
+            counts.total,
+            counts.info,
+            counts.low,
+            counts.medium,
+            counts.high,
+            counts.critical,
+            counts.alertable,
+            counts.malformed,
+        );
+    }
+}

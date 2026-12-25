@@ -1,0 +1,17 @@
+# =============================================================================
+# File: core/BUILD.bazel
+# Project: goosesupply-audit (HonkSec / GooseSupply Container Supply-Chain Auditor)
+# Purpose:
+#   Bazel library target for the formally verified #![total] container
+#   supply-chain and image integrity drift scoring core
+#   (//core:goosesupply_audit_core). Verifies core/src/lib.rt against the
+#   AnTT mathematical specifications in core/specs/Lib.antt and proofs in
+#   core/proofs/Lib.antt at compile time with zero axioms.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "goosesupply_audit_core",
+    visibility = ["//visibility:public"],
+)

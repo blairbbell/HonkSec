@@ -1,0 +1,8 @@
+# .gitattributes - HonkSec repository attribute rules
+#
+# GitHub's Linguist does not know the Rattle language, so *.rt sources and *.antt
+# proof files are ignored when it computes the repository language bar.
+# Marking *.rt as Rust gives Rattle source files Rust-style syntax highlighting
+# when viewed on GitHub (Rattle's syntax is close to Rust), which makes the
+# formally verified classifier sources easier to read.
+*.rt linguist-language=Rust

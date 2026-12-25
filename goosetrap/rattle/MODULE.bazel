@@ -1,0 +1,17 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: goosetrap-audit (HonkSec / GooseTrap Canary & Credential-Stuffing Tripwire)
+# Purpose:
+#   Bazel Bzlmod root module definition for goosetrap-audit. Declares the
+#   local Rattle toolchain dependency so both the formally verified #![total]
+#   core (//core:goosetrap_audit_core) and the CLI binary (//:goosetrap_audit)
+#   build fully offline against the sibling Rattle checkout.
+# =============================================================================
+
+"""goosetrap-audit: formally verified canary honey-file and credential-stuffing classifier in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../../rattle/rattle",
+)

@@ -1,0 +1,18 @@
+# FlightSchool .dockerignore - keep the build context minimal and free of local data.
+# The image only needs the Dockerfile itself; everything else is mounted read-only at run time.
+*
+!Dockerfile
+.git
+.gitignore
+**/__pycache__
+**/*.pyc
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/*.bak*
+**/backups
+**/*.log

@@ -1,0 +1,40 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: henhouse-audit (HonkSec / HenHouse Backup & Ransomware Watcher Core)
+-- Purpose:
+--   AnTT formal mathematical specifications for //core:henhouse_audit_core.
+--   Specifies backup-staleness thresholds, fail-closed missing-backup
+--   detection, and ransomware mass-churn escalation with zero axioms.
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb
+from std.Bool use Bool, true, false, cond
+
+-- Fail-closed missing or failed backup predicate:
+-- True iff backup metadata is missing/unreadable OR last backup reported failed.
+abbrev pub fail_closed_missing : ℕ → ℕ → Bool
+fail_closed_missing backup_missing backup_failed =
+  cond (leb 1 backup_missing) true (leb 1 backup_failed)
+
+-- Backup staleness threshold predicate:
+-- True iff max_age_hours >= 1 AND backup_age_hours > max_age_hours.
+abbrev pub backup_stale : ℕ → ℕ → Bool
+backup_stale age_hours max_age_hours =
+  cond (leb 1 max_age_hours)
+    (cond (leb age_hours max_age_hours) false true)
+    false
+
+-- Ransomware mass-churn / canary escalation predicate:
+-- True iff canary_tripped >= 1 OR ransom_ext_hits >= 1 OR churn_files_delta >= 500.
+abbrev pub ransomware_burst : ℕ → ℕ → ℕ → Bool
+ransomware_burst ransom_ext_hits canary_tripped churn_files_delta =
+  cond (leb 1 canary_tripped)
+    true
+    (cond (leb 1 ransom_ext_hits)
+      true
+      (leb 500 churn_files_delta))
+
+-- Alertable predicate: severity >= 2 (MEDIUM, HIGH, or CRITICAL).
+abbrev pub alertable : ℕ → Bool
+alertable severity = leb 2 severity

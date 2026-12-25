@@ -1,0 +1,15 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: gooseeggs-audit (HonkSec / GooseEggs Asset & New-Device Watcher Core)
+# Purpose:
+#   Bazel Bzlmod root module definition for gooseeggs-audit. Builds offline
+#   against the local Rattle toolchain with zero network calls.
+# =============================================================================
+
+"""gooseeggs-audit: formally verified LAN asset & new-device classifier in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

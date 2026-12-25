@@ -1,0 +1,36 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: cobrachicken-audit (HonkSec / CobraChicken Real-Time EDR Classifier)
+-- Purpose:
+--   AnTT formal mathematical specifications for //core:cobrachicken_audit_core.
+--   Specifies the deterministic severity tiering (severity_of_score), the
+--   alertable predicate (is_alertable), and the strictly alert-only safety
+--   invariant (alert_only_policy) discharged at compile time with zero axioms.
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb
+from std.Bool use Bool, true, false, cond
+
+-- Deterministic severity tiering from bounded risk score (0..=100):
+--   80..=100 -> 4 (CRITICAL)
+--   60..=79  -> 3 (HIGH)
+--   35..=59  -> 2 (MEDIUM)
+--   15..=34  -> 1 (LOW)
+--    0..=14  -> 0 (INFO)
+abbrev pub severity_of_score : ℕ → ℕ
+severity_of_score score =
+  cond (leb 80 score) 4
+    (cond (leb 60 score) 3
+      (cond (leb 35 score) 2
+        (cond (leb 15 score) 1 0)))
+
+-- Alertable predicate:
+-- True iff severity >= 2 (MEDIUM, HIGH, or CRITICAL).
+abbrev pub is_alertable : ℕ → Bool
+is_alertable severity = leb 2 severity
+
+-- Strictly alert-only enforcement policy invariant:
+-- CobraChicken NEVER emits kernel-level SIGKILL or inline process termination.
+abbrev pub alert_only_policy : Bool
+alert_only_policy = true

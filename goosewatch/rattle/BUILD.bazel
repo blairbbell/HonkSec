@@ -1,0 +1,19 @@
+# =============================================================================
+# File: BUILD.bazel
+# Project: honeypot-audit (Rattle UniFi Honeypot & Security Analyzer)
+# Purpose:
+#   Top-level Bazel build target for the honeypot-audit CLI binary. Compiles
+#   src/main.rt with -O3 optimizations linked against the formally verified
+#   //core:honeypot_audit_core library and the Rattle standard library.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "honeypot_audit",
+    o3 = True,
+    deps = [
+        "//core:honeypot_audit_core",
+        "@rattle//library/std",
+    ],
+)

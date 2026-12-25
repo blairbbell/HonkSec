@@ -1,0 +1,39 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: goosechain-audit (HonkSec / GooseChain MITRE ATT&CK Kill-Chain Correlator)
+-- Purpose:
+--   Mathematical AnTT specifications for //core:goosechain_audit_core.
+--   Defines the exact 8-bit MITRE ATT&CK kill-chain phase bitmask and the
+--   actionable incident threshold predicate verified at compile time with
+--   zero axioms.
+--
+--   Bit layout of phase_mask (guaranteed <= 255):
+--     bit 0 (1):   PHASE_RECON                (TA0043 Reconnaissance)
+--     bit 1 (2):   PHASE_INITIAL_ACCESS       (TA0001 Initial Access)
+--     bit 2 (4):   PHASE_EXECUTION_SUPPLY     (TA0002 Execution / Supply Chain)
+--     bit 3 (8):   PHASE_PERSISTENCE_PRIV_ESC (TA0003/TA0004 Persistence & PrivEsc)
+--     bit 4 (16):  PHASE_CREDENTIAL_ACCESS    (TA0006 Credential Access)
+--     bit 5 (32):  PHASE_DISCOVERY_LATERAL    (TA0007/TA0008 Discovery & Lateral)
+--     bit 6 (64):  PHASE_C2_BEACON            (TA0011 Command and Control)
+--     bit 7 (128): PHASE_EXFILTRATION         (TA0010 Exfiltration)
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use leb
+from std.Bool use Bool, cond
+
+-- Exact 8-bit MITRE ATT&CK kill-chain phase bitmask (guaranteed <= 255).
+abbrev pub chain_phase_mask : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+chain_phase_mask recon init_acc exec_sup persist cred lateral c2 exfil =
+    (cond recon 1 0)
+    + (cond init_acc 2 0)
+    + (cond exec_sup 4 0)
+    + (cond persist 8 0)
+    + (cond cred 16 0)
+    + (cond lateral 32 0)
+    + (cond c2 64 0)
+    + (cond exfil 128 0)
+
+-- Actionable incident verdict: true iff severity is HIGH (3) or CRITICAL (4).
+abbrev pub actionable : ℕ → Bool
+actionable sev = leb 3 sev

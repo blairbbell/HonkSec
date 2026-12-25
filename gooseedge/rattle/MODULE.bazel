@@ -1,0 +1,17 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: gooseedge-audit (HonkSec / GooseEdge Perimeter & Attack-Surface Auditor)
+# Purpose:
+#   Bazel Bzlmod root module definition for gooseedge-audit. Declares the
+#   local Rattle toolchain dependency so both the formally verified #![total]
+#   core (//core:gooseedge_audit_core) and the CLI binary (//:gooseedge_audit)
+#   build fully offline against the sibling Rattle checkout with zero network calls.
+# =============================================================================
+
+"""gooseedge-audit: formally verified perimeter and attack-surface classifier in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../../rattle/rattle",
+)

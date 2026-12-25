@@ -1,0 +1,17 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: honeypot-audit (Rattle UniFi Honeypot & Security Analyzer)
+# Purpose:
+#   Bazel Bzlmod root module definition for honeypot-audit. Declares the local
+#   Rattle toolchain dependency so both the formally verified #![total] core
+#   (//core:honeypot_audit_core) and the CLI binary (//:honeypot_audit) build
+#   offline against the local Rattle checkout with zero external network calls.
+# =============================================================================
+
+"""honeypot-audit: formally verified UniFi honeypot & security event risk classifier in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../../rattle/rattle",
+)

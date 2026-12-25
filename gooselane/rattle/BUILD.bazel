@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "lanpair_audit",
+    o3 = True,
+    deps = [
+        "//core:lanpair_audit_core",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "lanpair-audit",
+    actual = ":lanpair_audit",
+)

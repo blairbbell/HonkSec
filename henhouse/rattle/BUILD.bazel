@@ -1,0 +1,22 @@
+# =============================================================================
+# File: BUILD.bazel
+# Project: henhouse-audit (HonkSec / HenHouse Backup & Ransomware Watcher Core)
+# Purpose:
+#   Top-level Bazel build target for the henhouse-audit CLI binary.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "henhouse_audit",
+    o3 = True,
+    deps = [
+        "//core:henhouse_audit_core",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "henhouse-audit",
+    actual = ":henhouse_audit",
+)

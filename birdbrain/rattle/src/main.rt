@@ -1,0 +1,506 @@
+#![dialect(Rust)]
+
+//! ============================================================================
+//! File: src/main.rt
+//! Project: birdbrain-audit (HonkSec / BirdBrain Behavioral Fingerprinter Core)
+//! Purpose:
+//!   CLI wrapper around the formally verified #![total] //core:birdbrain_audit_core
+//!   library. Reads tab-separated per-host behavioral telemetry rows from stdin
+//!   (or an input file), invokes the verified Rattle core, and emits one
+//!   deterministic JSON object per line to stdout.
+//!
+//! Input TSV Columns (11 tab-separated fields per line):
+//!   0: host_id                (string, e.g. LAN IPv4 address)
+//!   1: days_observed          (u32, 0..=365)
+//!   2: baseline_frozen        (u8, 0 or 1)
+//!   3: is_iot_or_unknown      (u8, 0 or 1)
+//!   4: unseen_lan_peers       (u32)
+//!   5: unseen_dst_ports       (u32)
+//!   6: unseen_ext_asns        (u32)
+//!   7: unseen_domains         (u32)
+//!   8: off_hours_active_count (u32, 0..=24)
+//!   9: volume_ratio_x100      (u32, 100 = 1.0x baseline median)
+//!  10: sensitive_port_probes  (u32)
+//!
+//! Output NDJSON Fields:
+//!   host_id, deviation_score, classification, severity,
+//!   suppress_eligible, alertable, reason_codes
+//!
+//! Familiar-device admin-probe mode (--admin-probe):
+//!   Input TSV (6 columns): host_id, baseline_frozen, familiar, history_ready,
+//!   already_alerted, new_admin_ports. Output NDJSON: host_id, admin_probe_alert.
+//!   Decided by the verified core function is_admin_probe_alert. Without the
+//!   flag the 11-column scoring mode above is unchanged.
+//! ============================================================================
+
+use std::env;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
+use std::process;
+
+const VERSION: &str = "1.0.0";
+
+struct Config {
+    input_path: Option<String>,
+    summary: bool,
+    admin_probe: bool, // run the familiar-device admin-port probe gate
+}
+
+struct SummaryCounts {
+    total: u64,
+    learning: u64,
+    nominal: u64,
+    minor_drift: u64,
+    anomaly: u64,
+    severe: u64,
+    suppress_eligible: u64,
+    malformed: u64,
+}
+
+impl SummaryCounts {
+    fn new() -> Self {
+        Self {
+            total: 0,
+            learning: 0,
+            nominal: 0,
+            minor_drift: 0,
+            anomaly: 0,
+            severe: 0,
+            suppress_eligible: 0,
+            malformed: 0,
+        }
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "birdbrain-audit {} — HonkSec formally verified behavioral drift scorer\n\
+         Usage: birdbrain-audit [--input <path>] [--summary] [--version] [--help]\n\
+         Reads 11-column TSV rows from stdin (or --input) and writes NDJSON to stdout.",
+        VERSION
+    );
+}
+
+fn parse_args() -> Result<Config, String> {
+    let mut cfg = Config {
+        input_path: None,
+        summary: false,
+        admin_probe: false,
+    };
+    let args: Vec<String> = env::args().collect();
+    let mut i: usize = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--version" | "-V" => {
+                println!("birdbrain-audit {}", VERSION);
+                process::exit(0);
+            }
+            "--help" | "-h" => {
+                print_usage();
+                process::exit(0);
+            }
+            "--summary" => {
+                cfg.summary = true;
+            }
+            "--admin-probe" => {
+                cfg.admin_probe = true;
+            }
+            "--input" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--input requires a file path".to_string());
+                }
+                cfg.input_path = Some(args[i].clone());
+            }
+            other => {
+                return Err(format!("unknown argument: '{}'", other));
+            }
+        }
+        i += 1;
+    }
+    Ok(cfg)
+}
+
+fn parse_u32_sat(tok: &str, max_val: u32) -> Result<u32, String> {
+    let v: u64 = tok
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid integer: '{}'", tok))?;
+    if v > (max_val as u64) {
+        Ok(max_val)
+    } else {
+        Ok(v as u32)
+    }
+}
+
+fn parse_bool_u8(tok: &str) -> Result<u8, String> {
+    match tok.trim() {
+        "0" | "false" | "FALSE" => Ok(0),
+        "1" | "true" | "TRUE" => Ok(1),
+        other => Err(format!("invalid flag (expected 0/1): '{}'", other)),
+    }
+}
+
+fn class_label(code: u8) -> &'static str {
+    match code {
+        0 => "LEARNING",
+        1 => "NOMINAL",
+        2 => "MINOR_DRIFT",
+        3 => "BEHAVIORAL_ANOMALY",
+        4 => "SEVERE_DEVIATION",
+        _ => "NOMINAL",
+    }
+}
+
+fn severity_label(code: u8) -> &'static str {
+    match code {
+        4 => "CRITICAL",
+        3 => "HIGH",
+        2 => "MEDIUM",
+        1 => "LOW",
+        _ => "INFO",
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn build_reason_codes(
+    days_observed: u32,
+    baseline_frozen: u8,
+    is_iot_or_unknown: u8,
+    unseen_lan_peers: u32,
+    unseen_dst_ports: u32,
+    unseen_ext_asns: u32,
+    unseen_domains: u32,
+    off_hours_active_count: u32,
+    volume_ratio_x100: u32,
+    sensitive_port_probes: u32,
+    classification: u8,
+) -> Vec<&'static str> {
+    let mut reasons: Vec<&'static str> = Vec::new();
+    if classification == birdbrain_audit_core::CLASS_LEARNING {
+        reasons.push("LEARNING_WINDOW");
+    }
+    if sensitive_port_probes >= 1 {
+        reasons.push("SENSITIVE_ADMIN_PORT_PROBE");
+    }
+    if unseen_lan_peers >= 1 {
+        reasons.push("UNSEEN_LAN_PEERS");
+    }
+    if unseen_dst_ports >= 1 {
+        reasons.push("UNSEEN_DST_PORTS");
+    }
+    if unseen_ext_asns >= 1 {
+        reasons.push("UNSEEN_EXTERNAL_ASNS");
+    }
+    if unseen_domains >= 3 {
+        reasons.push("UNSEEN_DNS_DOMAINS");
+    }
+    if off_hours_active_count >= 1 {
+        reasons.push("OFF_HOURS_ACTIVITY");
+    }
+    if volume_ratio_x100 >= 200 {
+        reasons.push("VOLUME_SPIKE");
+    }
+    if is_iot_or_unknown >= 1 && classification >= birdbrain_audit_core::CLASS_MINOR_DRIFT {
+        reasons.push("IOT_OR_UNKNOWN_SENSITIVITY");
+    }
+    if days_observed >= birdbrain_audit_core::MIN_MATURITY_DAYS
+        && baseline_frozen >= 1
+        && classification == birdbrain_audit_core::CLASS_NOMINAL
+    {
+        reasons.push("FROZEN_BASELINE_NOMINAL");
+    }
+    if reasons.is_empty() {
+        reasons.push("BASELINE_NOMINAL");
+    }
+    reasons
+}
+
+fn process_stream<R: BufRead, W: Write>(
+    reader: R,
+    out: &mut W,
+    counts: &mut SummaryCounts,
+) -> io::Result<()> {
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 11 {
+            counts.malformed += 1;
+            continue;
+        }
+
+        let host_id = cols[0].trim();
+        let days_observed = match parse_u32_sat(cols[1], 365) {
+            Ok(v) => v,
+            Err(_) => { counts.malformed += 1; continue; }
+        };
+        let baseline_frozen = match parse_bool_u8(cols[2]) {
+            Ok(v) => v,
+            Err(_) => { counts.malformed += 1; continue; }
+        };
+        let is_iot_or_unknown = match parse_bool_u8(cols[3]) {
+            Ok(v) => v,
+            Err(_) => { counts.malformed += 1; continue; }
+        };
+        let unseen_lan_peers = match parse_u32_sat(cols[4], 100000) {
+            Ok(v) => v,
+            Err(_) => { counts.malformed += 1; continue; }
+        };
+        let unseen_dst_ports = match parse_u32_sat(cols[5], 65535) {
+            Ok(v) => v,
+            Err(_) => { counts.malformed += 1; continue; }
+        };
+        let unseen_ext_asns = match parse_u32_sat(cols[6], 100000) {
+            Ok(v) => v,
+            Err(_) => { counts.malformed += 1; continue; }
+        };
+        let unseen_domains = match parse_u32_sat(cols[7], 100000) {
+            Ok(v) => v,
+            Err(_) => { counts.malformed += 1; continue; }
+        };
+        let off_hours_active_count = match parse_u32_sat(cols[8], 24) {
+            Ok(v) => v,
+            Err(_) => { counts.malformed += 1; continue; }
+        };
+        let volume_ratio_x100 = match parse_u32_sat(cols[9], 100000) {
+            Ok(v) => v,
+            Err(_) => { counts.malformed += 1; continue; }
+        };
+        let sensitive_port_probes = match parse_u32_sat(cols[10], 100000) {
+            Ok(v) => v,
+            Err(_) => { counts.malformed += 1; continue; }
+        };
+
+        let deviation_score = birdbrain_audit_core::compute_deviation_score(
+            is_iot_or_unknown,
+            unseen_lan_peers,
+            unseen_dst_ports,
+            unseen_ext_asns,
+            unseen_domains,
+            off_hours_active_count,
+            volume_ratio_x100,
+            sensitive_port_probes,
+        );
+        let classification = birdbrain_audit_core::classify_host(
+            days_observed,
+            baseline_frozen,
+            sensitive_port_probes,
+            deviation_score,
+        );
+        let severity = birdbrain_audit_core::evaluate_severity(
+            classification,
+            deviation_score,
+            sensitive_port_probes,
+        );
+        let suppress_eligible = birdbrain_audit_core::is_suppress_eligible(
+            days_observed,
+            baseline_frozen,
+            classification,
+        );
+        let alertable = birdbrain_audit_core::is_alertable(classification);
+
+        counts.total += 1;
+        match classification {
+            0 => counts.learning += 1,
+            1 => counts.nominal += 1,
+            2 => counts.minor_drift += 1,
+            3 => counts.anomaly += 1,
+            4 => counts.severe += 1,
+            _ => {}
+        }
+        if suppress_eligible {
+            counts.suppress_eligible += 1;
+        }
+
+        let reasons = build_reason_codes(
+            days_observed,
+            baseline_frozen,
+            is_iot_or_unknown,
+            unseen_lan_peers,
+            unseen_dst_ports,
+            unseen_ext_asns,
+            unseen_domains,
+            off_hours_active_count,
+            volume_ratio_x100,
+            sensitive_port_probes,
+            classification,
+        );
+
+        let mut reasons_json = String::from("[");
+        for (idx, code) in reasons.iter().enumerate() {
+            if idx > 0 {
+                reasons_json.push(',');
+            }
+            reasons_json.push('"');
+            reasons_json.push_str(code);
+            reasons_json.push('"');
+        }
+        reasons_json.push(']');
+
+        writeln!(
+            out,
+            "{{\"host_id\":\"{}\",\"deviation_score\":{},\"classification\":\"{}\",\"severity\":\"{}\",\"suppress_eligible\":{},\"alertable\":{},\"reason_codes\":{}}}",
+            json_escape(host_id),
+            deviation_score,
+            class_label(classification),
+            severity_label(severity),
+            suppress_eligible,
+            alertable,
+            reasons_json,
+        )?;
+    }
+    Ok(())
+}
+
+/// Admin-probe mode: read 6-column admin-probe rows and emit one NDJSON verdict per row.
+/// Malformed rows are skipped (counted on stderr with --summary), never guessed.
+fn process_admin_probe_stream<R: BufRead, W: Write>(
+    reader: R,
+    out: &mut W,
+    summary: bool,
+) -> io::Result<()> {
+    let mut malformed: u64 = 0;
+    let mut alerts: u64 = 0;
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 6 {
+            malformed += 1;
+            continue;
+        }
+        let host_id = cols[0].trim();
+        let mut flags: [u8; 4] = [0; 4];
+        let mut bad = false;
+        for i in 0..4 {
+            match parse_bool_u8(cols[i + 1]) {
+                Ok(v) => flags[i] = v,
+                Err(_) => bad = true,
+            }
+        }
+        let new_ports = match parse_u32_sat(cols[5], 65535) {
+            Ok(v) => v,
+            Err(_) => {
+                bad = true;
+                0
+            }
+        };
+        if bad {
+            malformed += 1;
+            continue;
+        }
+        let alert = birdbrain_audit_core::is_admin_probe_alert(
+            flags[0], flags[1], flags[2], flags[3], new_ports,
+        );
+        if alert {
+            alerts += 1;
+        }
+        writeln!(
+            out,
+            "{{\"host_id\":\"{}\",\"admin_probe_alert\":{}}}",
+            json_escape(host_id),
+            alert,
+        )?;
+    }
+    if summary {
+        eprintln!("ADMIN_PROBE_SUMMARY\talerts={}\tmalformed={}", alerts, malformed);
+    }
+    Ok(())
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("birdbrain-audit error: {}", e);
+            process::exit(2);
+        }
+    };
+
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+
+    // Admin-probe mode is separate; the scoring path below is untouched.
+    if cfg.admin_probe {
+        let res = match cfg.input_path {
+            Some(ref path) => match File::open(path) {
+                Ok(f) => process_admin_probe_stream(BufReader::new(f), &mut out, cfg.summary),
+                Err(e) => {
+                    eprintln!("birdbrain-audit error: failed to open '{}': {}", path, e);
+                    process::exit(1);
+                }
+            },
+            None => process_admin_probe_stream(io::stdin().lock(), &mut out, cfg.summary),
+        };
+        if let Err(e) = res {
+            eprintln!("birdbrain-audit I/O error: {}", e);
+            process::exit(1);
+        }
+        if let Err(e) = out.flush() {
+            eprintln!("birdbrain-audit flush error: {}", e);
+            process::exit(1);
+        }
+        return;
+    }
+
+    let mut counts = SummaryCounts::new();
+
+    let res = match cfg.input_path {
+        Some(ref path) => match File::open(path) {
+            Ok(f) => process_stream(BufReader::new(f), &mut out, &mut counts),
+            Err(e) => {
+                eprintln!("birdbrain-audit error: failed to open '{}': {}", path, e);
+                process::exit(1);
+            }
+        },
+        None => {
+            let stdin = io::stdin();
+            process_stream(stdin.lock(), &mut out, &mut counts)
+        }
+    };
+
+    if let Err(e) = res {
+        eprintln!("birdbrain-audit I/O error: {}", e);
+        process::exit(1);
+    }
+    if let Err(e) = out.flush() {
+        eprintln!("birdbrain-audit flush error: {}", e);
+        process::exit(1);
+    }
+
+    if cfg.summary {
+        eprintln!(
+            "SUMMARY\ttotal={}\tlearning={}\tnominal={}\tminor_drift={}\tanomaly={}\tsevere={}\tsuppress_eligible={}\tmalformed={}",
+            counts.total,
+            counts.learning,
+            counts.nominal,
+            counts.minor_drift,
+            counts.anomaly,
+            counts.severe,
+            counts.suppress_eligible,
+            counts.malformed,
+        );
+    }
+}

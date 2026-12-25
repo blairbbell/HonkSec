@@ -1,0 +1,16 @@
+# =============================================================================
+# File: core/BUILD.bazel
+# Project: gooseeye-audit (HonkSec / GooseEye Network Recon Risk Classifier)
+# Purpose:
+#   Bazel library target for the formally verified #![total] recon scoring core
+#   (//core:gooseeye_audit_core). Verifies core/src/lib.rt against the AnTT
+#   mathematical specifications in core/specs/Lib.antt and proofs in
+#   core/proofs/Lib.antt at compile time with zero axioms.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "gooseeye_audit_core",
+    visibility = ["//visibility:public"],
+)

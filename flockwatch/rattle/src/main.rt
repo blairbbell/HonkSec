@@ -1,0 +1,416 @@
+#![dialect(Rust)]
+
+//! ============================================================================
+//! File: src/main.rt
+//! Project: flockwatch-audit (HonkSec / FlockWatch Performance & Self-Heal Core)
+//! Purpose:
+//!   Deterministic, zero-allocation-overhead CLI wrapper around the formally
+//!   verified //core:flockwatch_audit_core Rattle library.
+//!
+//!   Reads 14-column TSV telemetry rows for HonkSec resources (sensors,
+//!   GooseWatch service, SQLite DB/WAL, and host vitals), classifies each row
+//!   for toxic retry loops, hung processes, stale feeds, WAL bloat, resource
+//!   pressure, and slow runs, selects bounded self-healing actions, and
+//!   computes an overall deterministic Flock Health Score (0..100) and Grade.
+//!
+//! Input TSV (14 columns):
+//!   resource  kind  runtime_ms  rss_kb  cpu_pct_x10  heartbeat_age_sec
+//!   failures_1h  restarts_1h  hung_sec  db_mb  wal_mb  load_x100
+//!   mem_avail_mb  temp_c_x10
+//!
+//! Output TSV (7 columns):
+//!   resource  kind  severity  classification  recommended_action  actionable  penalty
+//! ============================================================================
+
+use std::env;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
+use std::process;
+
+const VERSION: &str = "1.0.0";
+
+/// Parsed CLI options.
+struct Config {
+    audit: bool,
+    input_path: Option<String>,
+    summary: bool,
+}
+
+/// Aggregated run statistics for --summary output and Flock Health Score.
+struct SummaryCounts {
+    total: u64,
+    malformed: u64,
+    healthy: u64,
+    low: u64,
+    medium: u64,
+    high: u64,
+    critical: u64,
+    actionable: u64,
+    total_penalty: u8,
+}
+
+impl SummaryCounts {
+    fn new() -> Self {
+        Self {
+            total: 0,
+            malformed: 0,
+            healthy: 0,
+            low: 0,
+            medium: 0,
+            high: 0,
+            critical: 0,
+            actionable: 0,
+            total_penalty: 0,
+        }
+    }
+}
+
+/// Prints CLI usage instructions to stdout.
+fn print_usage() {
+    println!(
+        "flockwatch-audit v{} — Formally verified HonkSec performance, hang & retry-loop monitor (Rattle #![total] + AnTT)",
+        VERSION
+    );
+    println!();
+    println!("USAGE:");
+    println!("  flockwatch-audit --audit    [--input PATH] [--summary]");
+    println!("  flockwatch-audit --classify [--input PATH] [--summary]");
+    println!("  flockwatch-audit --version");
+    println!("  flockwatch-audit --help");
+    println!();
+    println!("INPUT TSV (14 columns):");
+    println!("  resource\tkind\truntime_ms\trss_kb\tcpu_pct_x10\theartbeat_age_sec\tfailures_1h\trestarts_1h\thung_sec\tdb_mb\twal_mb\tload_x100\tmem_avail_mb\ttemp_c_x10");
+    println!();
+    println!("OUTPUT TSV (7 columns):");
+    println!("  resource\tkind\tseverity\tclassification\trecommended_action\tactionable\tpenalty");
+}
+
+/// Parses command-line arguments safely.
+fn parse_args() -> Result<Config, String> {
+    let args: Vec<String> = env::args().collect();
+    let mut cfg = Config {
+        audit: false,
+        input_path: None,
+        summary: false,
+    };
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                print_usage();
+                process::exit(0);
+            }
+            "--version" | "-V" => {
+                println!("flockwatch-audit {}", VERSION);
+                process::exit(0);
+            }
+            "--audit" | "--classify" => {
+                cfg.audit = true;
+            }
+            "--summary" => {
+                cfg.summary = true;
+            }
+            "--input" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--input requires a file path argument".to_string());
+                }
+                cfg.input_path = Some(args[i].clone());
+            }
+            other => {
+                return Err(format!("unknown argument: '{}' (use --help)", other));
+            }
+        }
+        i += 1;
+    }
+
+    if !cfg.audit {
+        return Err("missing required flag --audit (or --classify; use --help)".to_string());
+    }
+    Ok(cfg)
+}
+
+/// Parses an unsigned 32-bit integer safely, saturating values > u32::MAX.
+fn parse_u32_sat(tok: &str) -> Result<u32, String> {
+    let v: u64 = tok.trim().parse().map_err(|_| format!("invalid u32: '{}'", tok))?;
+    if v > 4294967295 {
+        Ok(4294967295)
+    } else {
+        Ok(v as u32)
+    }
+}
+
+/// Maps a resource kind string to its verified u8 constant (0..=3).
+fn parse_kind(tok: &str) -> Result<u8, String> {
+    match tok.trim() {
+        "sensor" => Ok(flockwatch_audit_core::KIND_SENSOR),
+        "service" => Ok(flockwatch_audit_core::KIND_SERVICE),
+        "db" | "sqlite" | "sqlite_db" => Ok(flockwatch_audit_core::KIND_DB),
+        "host" | "local_host" => Ok(flockwatch_audit_core::KIND_HOST),
+        other => Err(format!("invalid kind: '{}'", other)),
+    }
+}
+
+/// Returns the canonical kind label for output TSV.
+fn kind_label(code: u8) -> &'static str {
+    match code {
+        0 => "sensor",
+        1 => "service",
+        2 => "db",
+        _ => "host",
+    }
+}
+
+/// Returns the 3x expected cadence staleness threshold (in seconds) for a known
+/// HonkSec resource. Returns 0 for resources without heartbeat staleness checks
+/// (host/DB rows or undeployed future tools).
+fn stale_threshold_for_resource(resource: &str, kind: u8) -> u32 {
+    if kind == flockwatch_audit_core::KIND_DB || kind == flockwatch_audit_core::KIND_HOST {
+        return 0;
+    }
+    match resource {
+        // 5-minute cron sensors -> 3x cadence = 900s (15 min)
+        "unifi" | "gooseeye" | "goosesentinel" | "goosebeacon"
+        | "goosetrap" | "goosechain" | "flockwatch" => 900,
+        // 15-minute cron sensors -> 3x cadence = 2700s (45 min)
+        "goosesupply" | "gooseedge" => 2700,
+        // Hourly intelligence rollup -> 3x cadence = 10800s (3 hr)
+        "gooseintel" => 10800,
+        // Nightly brief -> 3x cadence = 259200s (72 hr)
+        "pelicanbrief" => 259200,
+        // Long-running GooseWatch Commander HTTP service -> 5 min
+        "goosewatch" => 300,
+        // Unknown sensor defaults to 3x 15-min (2700s) if sensor, else 0
+        _ => {
+            if kind == flockwatch_audit_core::KIND_SENSOR {
+                2700
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// Maps a verified severity code (0..=4) to its uppercase label.
+fn severity_label(code: u8) -> &'static str {
+    match code {
+        4 => "CRITICAL",
+        3 => "HIGH",
+        2 => "MEDIUM",
+        1 => "LOW",
+        _ => "INFO",
+    }
+}
+
+/// Maps a verified classification code (0..=6) to its snake_case identifier.
+fn classification_label(code: u8) -> &'static str {
+    match code {
+        6 => "toxic_retry_loop",
+        5 => "process_hung",
+        4 => "feed_stale",
+        3 => "resource_pressure",
+        2 => "wal_bloat",
+        1 => "slow_run",
+        _ => "healthy",
+    }
+}
+
+/// Maps a verified recommended action code (0..=4) to its snake_case identifier.
+fn action_label(code: u8) -> &'static str {
+    match code {
+        4 => "circuit_break_alert",
+        3 => "restart_with_breaker",
+        2 => "kill_hung_sensor",
+        1 => "wal_checkpoint",
+        _ => "no_action",
+    }
+}
+
+/// Maps a verified health grade code (0..=5) to its letter grade string.
+fn grade_label(code: u8) -> &'static str {
+    match code {
+        5 => "A+",
+        4 => "A",
+        3 => "B",
+        2 => "C",
+        1 => "D",
+        _ => "F",
+    }
+}
+
+/// Processes all TSV telemetry rows from reader and emits 7-column verdicts.
+fn process_stream<R: BufRead, W: Write>(
+    reader: R,
+    writer: &mut W,
+    counts: &mut SummaryCounts,
+) -> io::Result<()> {
+    let mut line_num: u64 = 0;
+    for line_res in reader.lines() {
+        let line = line_res?;
+        line_num += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Skip TSV header row if present.
+        if trimmed.starts_with("resource\tkind\t") {
+            continue;
+        }
+
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() != 14 {
+            counts.malformed += 1;
+            eprintln!(
+                "flockwatch-audit: skipping malformed line {} (expected 14 cols, got {})",
+                line_num,
+                cols.len()
+            );
+            continue;
+        }
+
+        let resource = cols[0].trim();
+        if resource.is_empty() {
+            counts.malformed += 1;
+            eprintln!("flockwatch-audit: skipping line {} (empty resource)", line_num);
+            continue;
+        }
+
+        let kind = match parse_kind(cols[1]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("flockwatch-audit: line {} error: {}", line_num, e);
+                continue;
+            }
+        };
+
+        let runtime_ms = match parse_u32_sat(cols[2]) { Ok(v) => v, Err(e) => { counts.malformed += 1; eprintln!("flockwatch-audit: line {} runtime_ms: {}", line_num, e); continue; } };
+        let rss_kb = match parse_u32_sat(cols[3]) { Ok(v) => v, Err(e) => { counts.malformed += 1; eprintln!("flockwatch-audit: line {} rss_kb: {}", line_num, e); continue; } };
+        let _cpu_pct_x10 = match parse_u32_sat(cols[4]) { Ok(v) => v, Err(e) => { counts.malformed += 1; eprintln!("flockwatch-audit: line {} cpu_pct_x10: {}", line_num, e); continue; } };
+        let heartbeat_age_sec = match parse_u32_sat(cols[5]) { Ok(v) => v, Err(e) => { counts.malformed += 1; eprintln!("flockwatch-audit: line {} heartbeat_age_sec: {}", line_num, e); continue; } };
+        let failures_1h = match parse_u32_sat(cols[6]) { Ok(v) => v, Err(e) => { counts.malformed += 1; eprintln!("flockwatch-audit: line {} failures_1h: {}", line_num, e); continue; } };
+        let restarts_1h = match parse_u32_sat(cols[7]) { Ok(v) => v, Err(e) => { counts.malformed += 1; eprintln!("flockwatch-audit: line {} restarts_1h: {}", line_num, e); continue; } };
+        let hung_sec = match parse_u32_sat(cols[8]) { Ok(v) => v, Err(e) => { counts.malformed += 1; eprintln!("flockwatch-audit: line {} hung_sec: {}", line_num, e); continue; } };
+        let _db_mb = match parse_u32_sat(cols[9]) { Ok(v) => v, Err(e) => { counts.malformed += 1; eprintln!("flockwatch-audit: line {} db_mb: {}", line_num, e); continue; } };
+        let wal_mb = match parse_u32_sat(cols[10]) { Ok(v) => v, Err(e) => { counts.malformed += 1; eprintln!("flockwatch-audit: line {} wal_mb: {}", line_num, e); continue; } };
+        let load_x100 = match parse_u32_sat(cols[11]) { Ok(v) => v, Err(e) => { counts.malformed += 1; eprintln!("flockwatch-audit: line {} load_x100: {}", line_num, e); continue; } };
+        let mem_avail_mb = match parse_u32_sat(cols[12]) { Ok(v) => v, Err(e) => { counts.malformed += 1; eprintln!("flockwatch-audit: line {} mem_avail_mb: {}", line_num, e); continue; } };
+        let temp_c_x10 = match parse_u32_sat(cols[13]) { Ok(v) => v, Err(e) => { counts.malformed += 1; eprintln!("flockwatch-audit: line {} temp_c_x10: {}", line_num, e); continue; } };
+
+        let stale_threshold_sec = stale_threshold_for_resource(resource, kind);
+
+        let class_code = flockwatch_audit_core::evaluate_classification(
+            kind,
+            runtime_ms,
+            rss_kb,
+            heartbeat_age_sec,
+            stale_threshold_sec,
+            failures_1h,
+            restarts_1h,
+            hung_sec,
+            wal_mb,
+            load_x100,
+            mem_avail_mb,
+            temp_c_x10,
+        );
+        let sev_code = flockwatch_audit_core::evaluate_severity(
+            kind,
+            runtime_ms,
+            rss_kb,
+            heartbeat_age_sec,
+            stale_threshold_sec,
+            failures_1h,
+            restarts_1h,
+            hung_sec,
+            wal_mb,
+            load_x100,
+            mem_avail_mb,
+            temp_c_x10,
+        );
+        let act_code = flockwatch_audit_core::evaluate_action(kind, class_code, restarts_1h);
+        let actionable = flockwatch_audit_core::is_actionable(sev_code);
+        let penalty = flockwatch_audit_core::severity_penalty(sev_code);
+
+        counts.total += 1;
+        counts.total_penalty = flockwatch_audit_core::add_penalty_clamped(counts.total_penalty, sev_code);
+        if actionable {
+            counts.actionable += 1;
+        }
+        match sev_code {
+            4 => counts.critical += 1,
+            3 => counts.high += 1,
+            2 => counts.medium += 1,
+            1 => counts.low += 1,
+            _ => counts.healthy += 1,
+        }
+
+        writeln!(
+            writer,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            resource,
+            kind_label(kind),
+            severity_label(sev_code),
+            classification_label(class_code),
+            action_label(act_code),
+            if actionable { "1" } else { "0" },
+            penalty,
+        )?;
+    }
+    Ok(())
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("flockwatch-audit error: {}", e);
+            process::exit(2);
+        }
+    };
+
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut counts = SummaryCounts::new();
+
+    let res = match cfg.input_path {
+        Some(ref path) => match File::open(path) {
+            Ok(f) => process_stream(BufReader::new(f), &mut out, &mut counts),
+            Err(e) => {
+                eprintln!("flockwatch-audit error: failed to open '{}': {}", path, e);
+                process::exit(1);
+            }
+        },
+        None => {
+            let stdin = io::stdin();
+            process_stream(stdin.lock(), &mut out, &mut counts)
+        }
+    };
+
+    if let Err(e) = res {
+        eprintln!("flockwatch-audit I/O error: {}", e);
+        process::exit(1);
+    }
+    if let Err(e) = out.flush() {
+        eprintln!("flockwatch-audit flush error: {}", e);
+        process::exit(1);
+    }
+
+    if cfg.summary {
+        let score = flockwatch_audit_core::compute_health_score(counts.total_penalty);
+        let grade = flockwatch_audit_core::compute_health_grade(score);
+        eprintln!(
+            "SUMMARY\ttotal={}\thealthy={}\tlow={}\tmedium={}\thigh={}\tcritical={}\tactionable={}\tmalformed={}\thealth_score={}\thealth_grade={}",
+            counts.total,
+            counts.healthy,
+            counts.low,
+            counts.medium,
+            counts.high,
+            counts.critical,
+            counts.actionable,
+            counts.malformed,
+            score,
+            grade_label(grade),
+        );
+    }
+}

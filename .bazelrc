@@ -1,0 +1,4 @@
+# HonkSec: optional user settings from a sibling Rattle checkout (ignored if absent).
+try-import %workspace%/../../../rattle/rattle/user.bazelrc
+# HonkSec: hermetic builds with a strict, minimal action environment.
+build --incompatible_strict_action_env

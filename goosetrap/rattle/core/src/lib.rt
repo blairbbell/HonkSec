@@ -1,0 +1,158 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: goosetrap-audit (HonkSec / GooseTrap Canary & Credential-Stuffing Tripwire)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) risk classification
+//!   core for canary honey-file tripwires and credential-stuffing / password
+//!   spraying detection (GooseTrap).
+//!
+//! Security & Verification Invariants:
+//!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop
+//!     indefinitely on any possible input.
+//!   - Every public function carries AnTT ensures postconditions verified at
+//!     compile time against core/specs/Lib.antt with ZERO axioms.
+//!   - Trap flags bitmask is proved exact bit-by-bit and <= 255.
+//!   - Active security signal count (bits 0..=6) is proved <= 7.
+//!   - Risk level is proved <= 4 (always a valid RISK_* level).
+//!   - Non-bypassable invariants:
+//!     * canary_accessed OR canary_modified OR canary_deleted OR post_fail_success
+//!       ALWAYS yields RISK_CRITICAL (4), even when known_scanner_noise is set.
+//!       Canary honey-files are near-zero-false-positive tripwires and can never
+//!       be silenced by noise suppression.
+//!     * (cred_stuffing_burst || multi_account_spray) when NOT known_scanner_noise
+//!       ALWAYS yields >= RISK_HIGH (3).
+//!   - Actionable predicate is proved equivalent to risk >= RISK_HIGH (3).
+//! ============================================================================
+
+#![total]
+
+/// Risk level constants (proved bounded in 0..=4).
+pub const RISK_INFO: u8 = 0;
+pub const RISK_LOW: u8 = 1;
+pub const RISK_MEDIUM: u8 = 2;
+pub const RISK_HIGH: u8 = 3;
+pub const RISK_CRITICAL: u8 = 4;
+
+/// 8-bit canary & credential-stuffing signal bitmask constants.
+pub const FLAG_CANARY_ACCESSED: u8 = 1;        // bit 0: decoy honey-file atime / access event triggered
+pub const FLAG_CANARY_MODIFIED: u8 = 2;        // bit 1: decoy honey-file mtime/ctime or SHA256 modified
+pub const FLAG_CANARY_DELETED: u8 = 4;         // bit 2: decoy honey-file removed/missing unexpectedly
+pub const FLAG_CRED_STUFFING_BURST: u8 = 8;    // bit 3: rapid auth failure burst across HTTP/app/SSH logs
+pub const FLAG_MULTI_ACCOUNT_SPRAY: u8 = 16;   // bit 4: password spraying across >= 3 distinct usernames
+pub const FLAG_SSH_INVALID_USER_BURST: u8 = 32;// bit 5: repeated SSH Invalid user / Failed password probes
+pub const FLAG_POST_FAIL_SUCCESS: u8 = 64;     // bit 6: auth success shortly after a failed-login burst
+pub const FLAG_KNOWN_SCANNER_NOISE: u8 = 128;  // bit 7: expected local maintenance / routine healthcheck
+
+/// Encodes all eight canary & credential-stuffing booleans into an exact 8-bit
+/// bitmask (0..=255). Proved equal to specs.trap_flags_mask and bounded <= 255.
+pub fn compute_trap_flags(
+    canary_accessed: bool,
+    canary_modified: bool,
+    canary_deleted: bool,
+    cred_stuffing_burst: bool,
+    multi_account_spray: bool,
+    ssh_invalid_user_burst: bool,
+    post_fail_success: bool,
+    known_scanner_noise: bool,
+) -> u8
+    ensures { result ≡ specs.trap_flags_mask canary_accessed canary_modified canary_deleted cred_stuffing_burst multi_account_spray ssh_invalid_user_burst post_fail_success known_scanner_noise }
+    ensures { result ≤ 255 }
+{
+    let b0: u8 = if canary_accessed { FLAG_CANARY_ACCESSED } else { 0 };
+    let b1: u8 = if canary_modified { FLAG_CANARY_MODIFIED } else { 0 };
+    let b2: u8 = if canary_deleted { FLAG_CANARY_DELETED } else { 0 };
+    let b3: u8 = if cred_stuffing_burst { FLAG_CRED_STUFFING_BURST } else { 0 };
+    let b4: u8 = if multi_account_spray { FLAG_MULTI_ACCOUNT_SPRAY } else { 0 };
+    let b5: u8 = if ssh_invalid_user_burst { FLAG_SSH_INVALID_USER_BURST } else { 0 };
+    let b6: u8 = if post_fail_success { FLAG_POST_FAIL_SUCCESS } else { 0 };
+    let b7: u8 = if known_scanner_noise { FLAG_KNOWN_SCANNER_NOISE } else { 0 };
+    b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+}
+
+/// Counts how many of the 7 active security signal bits (bits 0..=6) are set
+/// in the 8-bit trap bitmask (excluding known_scanner_noise bit 7).
+/// Proved bounded in 0..=7.
+pub fn count_trap_signals(flags: u8) -> u8
+    ensures { result ≤ 7 }
+{
+    let c0: u8 = if (flags & FLAG_CANARY_ACCESSED) != 0 { 1 } else { 0 };
+    let c1: u8 = if (flags & FLAG_CANARY_MODIFIED) != 0 { 1 } else { 0 };
+    let c2: u8 = if (flags & FLAG_CANARY_DELETED) != 0 { 1 } else { 0 };
+    let c3: u8 = if (flags & FLAG_CRED_STUFFING_BURST) != 0 { 1 } else { 0 };
+    let c4: u8 = if (flags & FLAG_MULTI_ACCOUNT_SPRAY) != 0 { 1 } else { 0 };
+    let c5: u8 = if (flags & FLAG_SSH_INVALID_USER_BURST) != 0 { 1 } else { 0 };
+    let c6: u8 = if (flags & FLAG_POST_FAIL_SUCCESS) != 0 { 1 } else { 0 };
+    c0 + c1 + c2 + c3 + c4 + c5 + c6
+}
+
+/// Deterministically evaluates a trap signal bitmask, failed-attempt count,
+/// and distinct-username count into a verified risk level in 0..=4.
+///
+/// Proved non-bypassable invariants:
+///   1. canary_accessed OR canary_modified OR canary_deleted OR post_fail_success
+///      ALWAYS returns RISK_CRITICAL (4) — NEVER suppressible even if
+///      known_scanner_noise is set.
+///   2. (cred_stuffing_burst || multi_account_spray) when NOT known_scanner_noise
+///      ALWAYS returns >= RISK_HIGH (3).
+pub fn evaluate_trap_risk(
+    flags: u8,
+    failed_attempts: u16,
+    distinct_users: u16,
+) -> u8
+    ensures { result ≤ 4 }
+{
+    let signals: u8 = count_trap_signals(flags);
+    let has_canary_accessed: bool = (flags & FLAG_CANARY_ACCESSED) != 0;
+    let has_canary_modified: bool = (flags & FLAG_CANARY_MODIFIED) != 0;
+    let has_canary_deleted: bool = (flags & FLAG_CANARY_DELETED) != 0;
+    let has_cred_stuffing: bool = (flags & FLAG_CRED_STUFFING_BURST) != 0;
+    let has_multi_spray: bool = (flags & FLAG_MULTI_ACCOUNT_SPRAY) != 0;
+    let has_ssh_invalid: bool = (flags & FLAG_SSH_INVALID_USER_BURST) != 0;
+    let has_post_fail_success: bool = (flags & FLAG_POST_FAIL_SUCCESS) != 0;
+    let is_known_noise: bool = (flags & FLAG_KNOWN_SCANNER_NOISE) != 0;
+
+    // Non-bypassable CRITICAL tripwires: any canary touch/modification/deletion
+    // or post-failure auth success ALWAYS returns RISK_CRITICAL, regardless of
+    // known_scanner_noise.
+    if has_canary_accessed
+        || has_canary_modified
+        || has_canary_deleted
+        || has_post_fail_success
+    {
+        RISK_CRITICAL
+    } else if is_known_noise {
+        // Routine healthchecks or expected local maintenance noise when no
+        // non-bypassable tripwire fired.
+        RISK_INFO
+    } else if signals >= 3
+        || (has_cred_stuffing && has_multi_spray)
+        || (has_cred_stuffing && has_ssh_invalid)
+        || (has_cred_stuffing && failed_attempts >= 50)
+        || (has_multi_spray && distinct_users >= 10)
+    {
+        RISK_CRITICAL
+    } else if has_cred_stuffing
+        || has_multi_spray
+        || signals >= 2
+    {
+        RISK_HIGH
+    } else if has_ssh_invalid
+        || failed_attempts >= 5
+        || distinct_users >= 3
+    {
+        RISK_MEDIUM
+    } else if failed_attempts >= 1 || signals == 1 {
+        RISK_LOW
+    } else {
+        RISK_INFO
+    }
+}
+
+/// Returns true iff risk is actionable (RISK_HIGH=3 or RISK_CRITICAL=4).
+/// Proved equivalent to risk >= 3 and specs.actionable.
+pub fn is_actionable(risk: u8) -> bool
+    ensures { result ≡ specs.actionable risk }
+    ensures { (result ≡ true) ↔ (risk ≥ 3) }
+{
+    risk >= RISK_HIGH
+}

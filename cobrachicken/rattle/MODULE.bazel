@@ -1,0 +1,17 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: cobrachicken-audit (HonkSec / CobraChicken Real-Time EDR Classifier)
+# Purpose:
+#   Bazel Bzlmod root module definition for cobrachicken-audit. Declares the
+#   local Rattle toolchain dependency so both the formally verified #![total]
+#   core (//core:cobrachicken_audit_core) and the CLI binary
+#   (//:cobrachicken-audit) build fully offline with zero network calls.
+# =============================================================================
+
+"""cobrachicken-audit: formally verified alert-only process-tree EDR classifier in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

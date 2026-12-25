@@ -1,0 +1,162 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: henhouse-audit (HonkSec / HenHouse Backup & Ransomware Watcher Core)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) backup freshness
+//!   and ransomware-integrity anomaly classifier.
+//!
+//! Verification Invariants (discharged with ZERO axioms):
+//!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop.
+//!   - add_score_clamped: proved bounded in 0..=100.
+//!   - effective_ransom_ext_hits: proved <= raw hits and == 0 when all hits
+//!     are known allowlisted encrypted backups.
+//!   - is_fail_closed_missing: proved exact against specs.fail_closed_missing.
+//!   - is_backup_stale: proved exact against specs.backup_stale.
+//!   - is_ransomware_burst: proved exact against specs.ransomware_burst.
+//!   - evaluate_severity: proved bounded in 0..=4 with fail-closed escalation.
+//!   - is_alertable: proved exact against specs.alertable.
+//! ============================================================================
+
+#![total]
+
+pub const SEV_INFO: u8 = 0;
+pub const SEV_LOW: u8 = 1;
+pub const SEV_MEDIUM: u8 = 2;
+pub const SEV_HIGH: u8 = 3;
+pub const SEV_CRITICAL: u8 = 4;
+
+/// Safely adds a score increment, clamping at 100 without overflow.
+pub fn add_score_clamped(cur: u8, delta: u8) -> u8
+    ensures { result ≤ 100 }
+{
+    if cur >= 100 {
+        100
+    } else if delta >= 100 - cur {
+        100
+    } else {
+        cur + delta
+    }
+}
+
+/// Subtracts known allowlisted encrypted-backup extension hits from raw
+/// extension hits, saturating at zero so legitimate encrypted backups
+/// (such as password-vault-*.tar.gz.enc) never trigger ransomware burst alerts.
+pub fn effective_ransom_ext_hits(
+    raw_ransom_ext_hits: u32,
+    known_backup_ext_hits: u32,
+) -> u32
+    ensures { result ≤ raw_ransom_ext_hits }
+    ensures { (raw_ransom_ext_hits ≤ known_backup_ext_hits) → (result ≡ 0) }
+{
+    if raw_ransom_ext_hits <= known_backup_ext_hits {
+        0
+    } else {
+        raw_ransom_ext_hits - known_backup_ext_hits
+    }
+}
+
+/// Fail-closed check: missing/unreadable or failed backup always triggers.
+pub fn is_fail_closed_missing(backup_missing: u8, backup_failed: u8) -> bool
+    ensures { result ≡ specs.fail_closed_missing backup_missing backup_failed }
+{
+    backup_missing >= 1 || backup_failed >= 1
+}
+
+/// Backup staleness check: true iff max_age_hours >= 1 and age_hours > max_age_hours.
+pub fn is_backup_stale(age_hours: u32, max_age_hours: u32) -> bool
+    ensures { result ≡ specs.backup_stale age_hours max_age_hours }
+{
+    max_age_hours >= 1 && age_hours > max_age_hours
+}
+
+/// Ransomware burst check: canary tripped, effective ransomware extensions
+/// seen (after subtracting known encrypted backups), or mass file churn >= 500.
+pub fn is_ransomware_burst(
+    ransom_ext_hits: u32,
+    canary_tripped: u8,
+    churn_files_delta: u32,
+) -> bool
+    ensures { result ≡ specs.ransomware_burst ransom_ext_hits canary_tripped churn_files_delta }
+{
+    canary_tripped >= 1 || ransom_ext_hits >= 1 || churn_files_delta >= 500
+}
+
+/// Deterministic bounded backup/integrity risk score (0..=100).
+pub fn compute_integrity_score(
+    backup_missing: u8,
+    backup_failed: u8,
+    age_hours: u32,
+    max_age_hours: u32,
+    churn_files_delta: u32,
+    ransom_ext_hits: u32,
+    canary_tripped: u8,
+    snapshot_count_dropped: u8,
+) -> u8
+    ensures { result ≤ 100 }
+{
+    let mut score: u8 = 0;
+    if canary_tripped >= 1 {
+        score = add_score_clamped(score, 90);
+    }
+    if ransom_ext_hits >= 1 {
+        score = add_score_clamped(score, 85);
+    }
+    if churn_files_delta >= 500 {
+        score = add_score_clamped(score, 75);
+    } else if churn_files_delta >= 150 {
+        score = add_score_clamped(score, 35);
+    }
+    if backup_missing >= 1 {
+        score = add_score_clamped(score, 65);
+    }
+    if backup_failed >= 1 {
+        score = add_score_clamped(score, 65);
+    }
+    if is_backup_stale(age_hours, max_age_hours) {
+        score = add_score_clamped(score, 40);
+        if age_hours >= 72 {
+            score = add_score_clamped(score, 25);
+        }
+    }
+    if snapshot_count_dropped >= 1 {
+        score = add_score_clamped(score, 55);
+    }
+    score
+}
+
+/// Monotonic severity classifier (0..=4) with fail-closed missing-backup
+/// escalation and guaranteed CRITICAL escalation on ransomware bursts.
+pub fn evaluate_severity(
+    score: u8,
+    backup_missing: u8,
+    backup_failed: u8,
+    age_hours: u32,
+    max_age_hours: u32,
+    churn_files_delta: u32,
+    ransom_ext_hits: u32,
+    canary_tripped: u8,
+    snapshot_count_dropped: u8,
+) -> u8
+    ensures { result ≤ 4 }
+{
+    if is_ransomware_burst(ransom_ext_hits, canary_tripped, churn_files_delta) || score >= 85 {
+        return SEV_CRITICAL;
+    }
+    if is_fail_closed_missing(backup_missing, backup_failed) || snapshot_count_dropped >= 1 || score >= 60 {
+        return SEV_HIGH;
+    }
+    if is_backup_stale(age_hours, max_age_hours) || score >= 30 {
+        return SEV_MEDIUM;
+    }
+    if score >= 10 {
+        return SEV_LOW;
+    }
+    SEV_INFO
+}
+
+/// Returns true iff severity >= MEDIUM (2).
+pub fn is_alertable(severity: u8) -> bool
+    ensures { result ≡ specs.alertable severity }
+{
+    severity >= SEV_MEDIUM
+}

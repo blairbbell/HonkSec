@@ -1,0 +1,13 @@
+-- =============================================================================
+-- File: core/proofs/Lib.antt
+-- Project: flockwatch-audit (HonkSec / FlockWatch Performance & Self-Heal Core)
+-- Purpose:
+--   AnTT proof module for //core:flockwatch_audit_core. All postconditions in
+--   core/src/lib.rt discharge automatically via the Rattle auto tactic with
+--   zero axioms.
+-- =============================================================================
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

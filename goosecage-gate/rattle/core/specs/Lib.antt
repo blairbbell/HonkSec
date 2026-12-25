@@ -1,0 +1,71 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: goosecage-gate (HonkSec / GooseCage Record-Only Blocking Trial Gate)
+-- Purpose:
+--   Formal AnTT specifications for //core:goosecage_gate_core.
+--   Proves all safety invariants with zero axioms and zero sorry:
+--     1. Protected hosts (core infra, admin devices, SSH paths, work laptop)
+--        are NEVER block-eligible.
+--     2. Learning or unfrozen hosts (baseline_frozen == 0 or days_observed < 7)
+--        are NEVER block-eligible.
+--     3. Stale or missing data (data_fresh == 0) fails open (NEVER block-eligible).
+--     4. A single alert or BirdBrain deviation alone NEVER qualifies.
+--     5. WOULD_BLOCK_TRIAL requires: unprotected LAN device AND honeypot hit
+--        AND >= 1 independent strong alert AND frozen baseline (>= 7 days)
+--        AND fresh data.
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb
+from std.Bool use Bool, true, false, cond
+
+-- Exact eligibility predicate for WOULD_BLOCK_TRIAL (record-only shadow verdict).
+abbrev pub would_block_trial : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+would_block_trial is_protected is_lan honeypot_hit indep_alerts baseline_frozen days_observed data_fresh =
+  cond (leb 1 is_protected)
+    false
+    (cond (leb 1 is_lan)
+      (cond (leb 1 honeypot_hit)
+        (cond (leb 1 indep_alerts)
+          (cond (leb 1 baseline_frozen)
+            (cond (leb 7 days_observed)
+              (cond (leb 1 data_fresh) true false)
+              false)
+            false)
+          false)
+        false)
+      false)
+
+-- True iff every condition for WOULD_BLOCK_TRIAL is met EXCEPT the frozen
+-- mature BirdBrain baseline (useful for shadow-trial diagnostics).
+abbrev pub missing_frozen_only : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+missing_frozen_only is_protected is_lan honeypot_hit indep_alerts baseline_frozen days_observed data_fresh =
+  cond (leb 1 is_protected)
+    false
+    (cond (leb 1 is_lan)
+      (cond (leb 1 honeypot_hit)
+        (cond (leb 1 indep_alerts)
+          (cond (leb 1 data_fresh)
+            (cond (leb 1 baseline_frozen)
+              (cond (leb 7 days_observed) false true)
+              true)
+            false)
+          false)
+        false)
+      false)
+
+-- True iff candidate qualifies for a human-confirmed one-click GooseCage
+-- suggestion (never auto-blocked, still requires unprotected LAN + fresh data).
+abbrev pub one_click_suggest : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+one_click_suggest is_protected is_lan honeypot_hit indep_alerts data_fresh =
+  cond (leb 1 is_protected)
+    false
+    (cond (leb 1 is_lan)
+      (cond (leb 1 data_fresh)
+        (cond (leb 2 indep_alerts)
+          true
+          (cond (leb 1 honeypot_hit)
+            (cond (leb 1 indep_alerts) true false)
+            false))
+        false)
+      false)

@@ -1,0 +1,25 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: flockwatch-audit (HonkSec / FlockWatch Performance & Self-Heal Core)
+-- Purpose:
+--   AnTT formal mathematical specifications for //core:flockwatch_audit_core.
+--   Specifies the circuit-breaker restart bound, toxic retry-loop predicate,
+--   and actionable severity verdict discharged at compile time with zero axioms.
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb, ltb
+from std.Bool use Bool, true, cond
+
+-- Actionable alert verdict: true iff severity is HIGH (3) or CRITICAL (4).
+abbrev pub actionable : ℕ → Bool
+actionable sev = leb 3 sev
+
+-- Circuit-breaker guard: service restarts are permitted only when restarts_1h < 2.
+-- Guarantees FlockWatch itself can never enter a toxic restart loop.
+abbrev pub can_restart : ℕ → Bool
+can_restart restarts_1h = ltb restarts_1h 2
+
+-- Toxic retry loop predicate: failures_1h >= 6 OR restarts_1h >= 3.
+abbrev pub toxic_retry : ℕ → ℕ → Bool
+toxic_retry failures_1h restarts_1h = cond (leb 6 failures_1h) true (leb 3 restarts_1h)

@@ -1,0 +1,19 @@
+# =============================================================================
+# File: BUILD.bazel
+# Project: gooseedge-audit (HonkSec / GooseEdge Perimeter & Attack-Surface Auditor)
+# Purpose:
+#   Top-level Bazel build target for the gooseedge-audit CLI binary.
+#   Compiles src/main.rt with -O3 optimizations linked against the formally
+#   verified //core:gooseedge_audit_core library and the Rattle stdlib.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "gooseedge_audit",
+    o3 = True,
+    deps = [
+        "//core:gooseedge_audit_core",
+        "@rattle//library/std",
+    ],
+)

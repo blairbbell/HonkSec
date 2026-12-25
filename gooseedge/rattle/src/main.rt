@@ -1,0 +1,435 @@
+#![dialect(Rust)]
+
+//! ============================================================================
+//! File: src/main.rt
+//! Project: gooseedge-audit (HonkSec / GooseEdge Perimeter & Attack-Surface Auditor)
+//! Purpose:
+//!   Command-line interface wrapping the formally verified #![total] Rattle
+//!   core (gooseedge_audit_core). Reads 12-column tab-separated perimeter and
+//!   attack-surface records from stdin or --input PATH, classifies every
+//!   record via the proved core functions, and emits 7-column tab-separated
+//!   verdicts on stdout.
+//!
+//! Input TSV format (12 columns per line; blank lines and # comments skipped):
+//!   event_id	wan_port_forward	sensitive_port	upnp_lease	caddy_route_drift	tls_cert_expiring	host_listener_new	tailscale_serve_drift	tailscale_funnel_new	baseline_mode	cert_days_left	exposure_scope
+//!
+//!   Where:
+//!     - Columns 2..=9 are booleans (0/1/true/false/yes/no)
+//!     - baseline_mode  is unchanged|0, baseline_new|1, or drift|2
+//!     - cert_days_left is u16 days until TLS cert expiry (65535 if not a cert)
+//!     - exposure_scope is local|0, lan|1, or wan|2
+//!
+//! Output TSV format (7 columns per line):
+//!   event_id	risk_code	risk_label	flags_mask	flags_csv	signals	actionable
+//!
+//! Safety & Security Model:
+//!   - Strictly read-only: performs zero network calls, zero file writes, and
+//!     never mutates firewall, proxy, or host state.
+//!   - Panic-free on malformed input lines: invalid rows are counted and
+//!     skipped with a warning on stderr so batch pipelines never abort.
+//! ============================================================================
+
+use std::env;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::process;
+
+const VERSION: &str = "1.0.0";
+
+/// Parsed CLI configuration.
+struct Config {
+    classify: bool,
+    input_path: Option<String>,
+    summary: bool,
+}
+
+/// Aggregate risk counts accumulated across a batch run.
+struct SummaryCounts {
+    total: u64,
+    malformed: u64,
+    info: u64,
+    low: u64,
+    medium: u64,
+    high: u64,
+    critical: u64,
+    actionable: u64,
+}
+
+impl SummaryCounts {
+    fn new() -> Self {
+        Self {
+            total: 0,
+            malformed: 0,
+            info: 0,
+            low: 0,
+            medium: 0,
+            high: 0,
+            critical: 0,
+            actionable: 0,
+        }
+    }
+}
+
+/// Prints CLI usage instructions to stdout.
+fn print_usage() {
+    println!(
+        "gooseedge-audit v{} — Formally verified HonkSec perimeter & attack-surface classifier (Rattle #![total] + AnTT)",
+        VERSION
+    );
+    println!();
+    println!("USAGE:");
+    println!("  gooseedge-audit --classify [--input PATH] [--summary]");
+    println!("  gooseedge-audit --version");
+    println!("  gooseedge-audit --help");
+    println!();
+    println!("INPUT TSV (12 columns):");
+    println!("  event_id\twan_port_forward\tsensitive_port\tupnp_lease\tcaddy_route_drift\ttls_cert_expiring\thost_listener_new\ttailscale_serve_drift\ttailscale_funnel_new\tbaseline_mode\tcert_days_left\texposure_scope");
+    println!();
+    println!("OUTPUT TSV (7 columns):");
+    println!("  event_id\trisk_code\trisk_label\tflags_mask\tflags_csv\tsignals\tactionable");
+}
+
+/// Parses command-line arguments safely.
+fn parse_args() -> Result<Config, String> {
+    let args: Vec<String> = env::args().collect();
+    let mut cfg = Config {
+        classify: false,
+        input_path: None,
+        summary: false,
+    };
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                print_usage();
+                process::exit(0);
+            }
+            "--version" | "-V" => {
+                println!("gooseedge-audit {}", VERSION);
+                process::exit(0);
+            }
+            "--classify" => {
+                cfg.classify = true;
+            }
+            "--summary" => {
+                cfg.summary = true;
+            }
+            "--input" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--input requires a file path argument".to_string());
+                }
+                cfg.input_path = Some(args[i].clone());
+            }
+            other => {
+                return Err(format!("unknown argument: '{}' (use --help)", other));
+            }
+        }
+        i += 1;
+    }
+
+    if !cfg.classify {
+        return Err("missing required flag --classify (use --help for usage)".to_string());
+    }
+    Ok(cfg)
+}
+
+/// Parses a boolean token ("0"/"1"/"true"/"false"/"yes"/"no") safely.
+fn parse_bool(tok: &str) -> Result<bool, String> {
+    match tok.trim() {
+        "1" | "true" | "TRUE" | "yes" | "YES" => Ok(true),
+        "0" | "false" | "FALSE" | "no" | "NO" => Ok(false),
+        other => Err(format!("invalid boolean: '{}'", other)),
+    }
+}
+
+/// Parses baseline mode token (unchanged/0, baseline_new/1, drift/2).
+fn parse_baseline_mode(tok: &str) -> Result<u8, String> {
+    match tok.trim() {
+        "0" | "unchanged" | "UNCHANGED" => Ok(gooseedge_audit_core::MODE_UNCHANGED),
+        "1" | "baseline_new" | "BASELINE_NEW" => Ok(gooseedge_audit_core::MODE_BASELINE_NEW),
+        "2" | "drift" | "DRIFT" => Ok(gooseedge_audit_core::MODE_DRIFT),
+        other => Err(format!("invalid baseline_mode: '{}'", other)),
+    }
+}
+
+/// Parses exposure scope token (local/0, lan/1, wan/2).
+fn parse_exposure_scope(tok: &str) -> Result<u8, String> {
+    match tok.trim() {
+        "0" | "local" | "LOCAL" => Ok(gooseedge_audit_core::SCOPE_LOCAL),
+        "1" | "lan" | "LAN" | "tailnet" | "TAILNET" => Ok(gooseedge_audit_core::SCOPE_LAN),
+        "2" | "wan" | "WAN" | "public" | "PUBLIC" => Ok(gooseedge_audit_core::SCOPE_WAN),
+        other => Err(format!("invalid exposure_scope: '{}'", other)),
+    }
+}
+
+/// Parses an unsigned 16-bit integer safely, saturating values > 65535.
+fn parse_u16_sat(tok: &str) -> Result<u16, String> {
+    let v: u64 = tok.trim().parse().map_err(|_| format!("invalid integer: '{}'", tok))?;
+    if v > 65535 {
+        Ok(65535)
+    } else {
+        Ok(v as u16)
+    }
+}
+
+/// Maps a verified risk code (0..=4) to its uppercase label.
+fn risk_label(code: u8) -> &'static str {
+    match code {
+        4 => "CRITICAL",
+        3 => "HIGH",
+        2 => "MEDIUM",
+        1 => "LOW",
+        _ => "INFO",
+    }
+}
+
+/// Formats an 8-bit edge flags bitmask as a deterministic comma-separated list
+/// of human-readable flag names (or "none" when 0).
+fn format_flags_csv(flags: u8) -> String {
+    let mut parts: Vec<&'static str> = Vec::new();
+    if (flags & gooseedge_audit_core::FLAG_WAN_PORT_FORWARD) != 0 {
+        parts.push("wan_port_forward");
+    }
+    if (flags & gooseedge_audit_core::FLAG_SENSITIVE_PORT) != 0 {
+        parts.push("sensitive_port");
+    }
+    if (flags & gooseedge_audit_core::FLAG_UPNP_LEASE) != 0 {
+        parts.push("upnp_lease");
+    }
+    if (flags & gooseedge_audit_core::FLAG_CADDY_ROUTE_DRIFT) != 0 {
+        parts.push("caddy_route_drift");
+    }
+    if (flags & gooseedge_audit_core::FLAG_TLS_CERT_EXPIRING) != 0 {
+        parts.push("tls_cert_expiring");
+    }
+    if (flags & gooseedge_audit_core::FLAG_HOST_LISTENER_NEW) != 0 {
+        parts.push("host_listener_new");
+    }
+    if (flags & gooseedge_audit_core::FLAG_TAILSCALE_SERVE_DRIFT) != 0 {
+        parts.push("tailscale_serve_drift");
+    }
+    if (flags & gooseedge_audit_core::FLAG_TAILSCALE_FUNNEL_NEW) != 0 {
+        parts.push("tailscale_funnel_new");
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(",")
+    }
+}
+
+/// Processes a stream of 12-column TSV rows, calling the formally verified
+/// gooseedge_audit_core functions on each valid row and emitting 7-column TSV.
+fn process_stream<R: BufRead, W: Write>(
+    reader: R,
+    writer: &mut W,
+    counts: &mut SummaryCounts,
+) -> io::Result<()> {
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('	').collect();
+        if cols.len() != 12 {
+            counts.malformed += 1;
+            eprintln!(
+                "gooseedge-audit: warn: line {} expected 12 columns, got {}",
+                idx + 1,
+                cols.len()
+            );
+            continue;
+        }
+
+        let event_id = cols[0].trim();
+        if event_id.is_empty() {
+            counts.malformed += 1;
+            eprintln!("gooseedge-audit: warn: line {} empty event_id", idx + 1);
+            continue;
+        }
+
+        let wan_pf = match parse_bool(cols[1]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("gooseedge-audit: warn: line {} col 2: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let sensitive_port = match parse_bool(cols[2]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("gooseedge-audit: warn: line {} col 3: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let upnp_lease = match parse_bool(cols[3]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("gooseedge-audit: warn: line {} col 4: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let caddy_route_drift = match parse_bool(cols[4]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("gooseedge-audit: warn: line {} col 5: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let tls_cert_expiring = match parse_bool(cols[5]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("gooseedge-audit: warn: line {} col 6: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let host_listener_new = match parse_bool(cols[6]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("gooseedge-audit: warn: line {} col 7: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let tailscale_serve_drift = match parse_bool(cols[7]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("gooseedge-audit: warn: line {} col 8: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let tailscale_funnel_new = match parse_bool(cols[8]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("gooseedge-audit: warn: line {} col 9: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let baseline_mode = match parse_baseline_mode(cols[9]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("gooseedge-audit: warn: line {} col 10: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let cert_days_left = match parse_u16_sat(cols[10]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("gooseedge-audit: warn: line {} col 11: {}", idx + 1, e);
+                continue;
+            }
+        };
+        let exposure_scope = match parse_exposure_scope(cols[11]) {
+            Ok(v) => v,
+            Err(e) => {
+                counts.malformed += 1;
+                eprintln!("gooseedge-audit: warn: line {} col 12: {}", idx + 1, e);
+                continue;
+            }
+        };
+
+        // Call the formally verified #![total] core functions.
+        let flags = gooseedge_audit_core::compute_edge_flags(
+            wan_pf,
+            sensitive_port,
+            upnp_lease,
+            caddy_route_drift,
+            tls_cert_expiring,
+            host_listener_new,
+            tailscale_serve_drift,
+            tailscale_funnel_new,
+        );
+        let signals = gooseedge_audit_core::count_edge_signals(flags);
+        let risk = gooseedge_audit_core::evaluate_edge_risk(
+            flags,
+            baseline_mode,
+            cert_days_left,
+            exposure_scope,
+        );
+        let actionable = gooseedge_audit_core::is_actionable(risk);
+
+        counts.total += 1;
+        match risk {
+            4 => counts.critical += 1,
+            3 => counts.high += 1,
+            2 => counts.medium += 1,
+            1 => counts.low += 1,
+            _ => counts.info += 1,
+        }
+        if actionable {
+            counts.actionable += 1;
+        }
+
+        writeln!(
+            writer,
+            "{}	{}	{}	{}	{}	{}	{}",
+            event_id,
+            risk,
+            risk_label(risk),
+            flags,
+            format_flags_csv(flags),
+            signals,
+            if actionable { "1" } else { "0" }
+        )?;
+    }
+    Ok(())
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("gooseedge-audit: error: {}", e);
+            process::exit(2);
+        }
+    };
+
+    let mut counts = SummaryCounts::new();
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+
+    let res = match &cfg.input_path {
+        Some(path) => match File::open(path) {
+            Ok(f) => process_stream(BufReader::new(f), &mut writer, &mut counts),
+            Err(e) => {
+                eprintln!("gooseedge-audit: error opening '{}': {}", path, e);
+                process::exit(1);
+            }
+        },
+        None => {
+            let stdin = io::stdin();
+            process_stream(stdin.lock(), &mut writer, &mut counts)
+        }
+    };
+
+    if let Err(e) = res.and_then(|_| writer.flush()) {
+        eprintln!("gooseedge-audit: io error: {}", e);
+        process::exit(1);
+    }
+
+    if cfg.summary {
+        eprintln!(
+            "gooseedge-audit summary: total={} info={} low={} medium={} high={} critical={} actionable={} malformed={}",
+            counts.total,
+            counts.info,
+            counts.low,
+            counts.medium,
+            counts.high,
+            counts.critical,
+            counts.actionable,
+            counts.malformed
+        );
+    }
+}

@@ -1,0 +1,22 @@
+# =============================================================================
+# File: BUILD.bazel
+# Project: gooseeggs-audit (HonkSec / GooseEggs Asset & New-Device Watcher Core)
+# Purpose:
+#   Top-level Bazel build target for the gooseeggs-audit CLI binary.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "gooseeggs_audit",
+    o3 = True,
+    deps = [
+        "//core:gooseeggs_audit_core",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "gooseeggs-audit",
+    actual = ":gooseeggs_audit",
+)

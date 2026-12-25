@@ -1,0 +1,19 @@
+# =============================================================================
+# File: BUILD.bazel
+# Project: goosebeacon-audit (HonkSec / GooseBeacon Outbound C2 & Exfil Detector)
+# Purpose:
+#   Top-level Bazel build target for the goosebeacon-audit CLI binary.
+#   Compiles src/main.rt with -O3 optimizations linked against the formally
+#   verified //core:goosebeacon_audit_core library and the Rattle stdlib.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "goosebeacon_audit",
+    o3 = True,
+    deps = [
+        "//core:goosebeacon_audit_core",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,47 @@
+# =============================================================================
+# File: cobrachicken-tetragon-policy.yaml
+# Project: HonkSec — CobraChicken Real-Time Alert-Only EDR
+# Purpose:
+#   Cilium Tetragon TracingPolicy for BTF-enabled Linux hosts (e.g., if a NAS distribution
+#   enables CONFIG_DEBUG_INFO_BTF=y in a future kernel or on standard Linux
+#   servers). Monitors sensitive file opens, Docker socket access, and
+#   privilege escalation syscalls in STRICTLY ALERT-ONLY mode.
+#
+# Safety Guarantee:
+#   ZERO Sigkill, Override, or Signal enforcement actions are present.
+# =============================================================================
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: cobrachicken-alert-only-edr
+spec:
+  kprobes:
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/var/run/docker.sock"
+                - "/run/docker.sock"
+                - "/etc/shadow"
+                - "/root/.ssh"
+          matchActions:
+            - action: Post
+    - call: "sys_setuid"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Equal"
+              values:
+                - "0"
+          matchActions:
+            - action: Post

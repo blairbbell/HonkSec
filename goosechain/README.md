@@ -1,0 +1,67 @@
+# GooseChain (HonkSec Plugin #7)
+
+**GooseChain** is a 100% formally verified **MITRE ATT&CK kill-chain correlator** built in [Rattle](https://github.com/anthropics/rattle) (`#![total]` + AnTT, **zero axioms**). It fuses 24-hour security signals across UniFi and all HonkSec sensors (`gooseeye`, `goosesentinel`, `goosebeacon`, `goosesupply`, `goosetrap`, `gooseedge`), enriches entities with passive CrowdSec LAPI decisions and strictly read-only Greenbone vulnerability snapshots, and emits deduplicated multi-stage incidents into **GooseWatch Commander** (`POST /api/ingest`).
+
+## Architecture
+
+- **`rattle/` (`goosechain-audit` v1.0.0)**: Formally verified `#![total]` Rattle binary with AnTT specifications (`core/specs/Lib.antt`) and zero-axiom proofs (`core/proofs/Lib.antt`).
+  - **8-Phase MITRE ATT&CK Bitmask (`0..=255`)**:
+    - Bit 0 (`1`): `RECON` (`TA0043`) — honeypot hits, port scans, GooseEye recon/ARP anomalies
+    - Bit 1 (`2`): `INITIAL_ACCESS` (`TA0001`) — GooseEdge perimeter drift, CrowdSec bans, WAN brute force
+    - Bit 2 (`4`): `EXECUTION_SUPPLY` (`TA0002`) — GooseSupply image/digest/config drift
+    - Bit 3 (`8`): `PERSISTENCE_PRIV_ESC` (`TA0003/TA0004`) — GooseSentinel SSH/cron/sudo/privileged drift
+    - Bit 4 (`16`): `CREDENTIAL_ACCESS` (`TA0006`) — GooseTrap canary honey-file touch or credential burst
+    - Bit 5 (`32`): `DISCOVERY_LATERAL` (`TA0007/TA0008`) — lateral port or cross-VLAN movement
+    - Bit 6 (`64`): `C2_BEACON` (`TA0011`) — GooseBeacon periodic C2 beacon or DNS tunneling/DGA
+    - Bit 7 (`128`): `EXFILTRATION` (`TA0010`) — GooseBeacon high-entropy DNS exfil or anomalous raw-IP egress
+  - **Deterministic Escalation**:
+    - `CRITICAL` (`kill_chain_active`): `>= 3` phases, OR `CREDENTIAL_ACCESS` + any other phase, OR `PERSISTENCE_PRIV_ESC` + `C2_BEACON`/`EXFILTRATION`, OR (`RECON`/`INITIAL_ACCESS` + Greenbone high CVEs + `EXECUTION_SUPPLY`/`PERSISTENCE_PRIV_ESC`).
+    - `HIGH` (`multi_stage_suspect` / `high_risk_vuln_target`): `>= 2` phases across `>= 2` tools, OR CrowdSec-banned + any internal phase, OR exposed + Greenbone high CVEs + active recon.
+    - `MEDIUM` (`correlated_warning`): single phase reinforced by `>= 2` tools or high-severity events.
+    - `LOW` / `SUPPRESSED` (`isolated_noise`): isolated single-tool low/info noise suppressed from creating duplicate alerts.
+  - **Bounded Confidence Score**: Proved `0..=100` combining phase breadth, tool corroboration, event severity, CrowdSec ban status, and Greenbone CVE exposure.
+- **`sensor/goosechain.py`**: Zero-dependency Python 3 correlator. Reads GooseWatch SQLite in strictly read-only mode (`?mode=ro`, excluding `source_tool='goosechain'` to prevent feedback loops), pipes 13-column per-entity TSV through `goosechain-audit --correlate`, deduplicates against `state.json` by `(entity, phase_mask, severity, classification)`, and posts new/escalated incidents + live heartbeat to GooseWatch.
+
+## CLI Usage (`goosechain-audit`)
+
+```bash
+# Build with Bazel (requires sibling ../rattle/rattle checkout)
+cd goosechain/rattle
+bazel build //:goosechain_audit
+
+# Correlate 13-column TSV records on stdin -> 8-column TSV verdicts on stdout
+printf '192.0.2.33\t1\t1\t1\t0\t0\t0\t0\t0\t0\t0\t3\t3\n' | ./bazel-bin/goosechain_audit --correlate --summary
+```
+
+## Cron Example
+
+```cron
+*/5 * * * * /usr/bin/flock -n /tmp/goosechain.cron.lock /usr/bin/nice -n 10 /usr/bin/timeout 120 /usr/bin/python3 /usr/local/bin/goosechain.py >> /var/log/goosechain.log 2>&1
+```
+
+## Phase 1: Evidence-Backed Planned Maintenance
+
+GooseSentinel and GooseSupply events are checked against maintenance receipts with `sensor/honksec_maint.py`. A receipt matches only when the host, a tight time window, and the exact changed file or container all agree, so activity cannot hide just by happening during a maintenance hour. A matched event is labeled in `maintenance_labeled` and does not set the EXECUTION_SUPPLY or PERSISTENCE_PRIV_ESC phase bits. Unmatched events are scored as before. The underlying GooseSentinel events stay unchanged in the events database. Receipts are read from `HONKSEC_MAINT_RECEIPTS`.
+
+## Phase 2: BirdBrain Verdict Correlation (goosechain-audit 4.1.0)
+
+GooseChain reads the BirdBrain verdict snapshot (`GOOSECHAIN_VERDICTS_PATH`, default `/var/lib/honksec/birdbrain/verdicts.json`) and sends each entity to the verified core with extra columns: BirdBrain verdict, frozen flag, confidence, honeypot hit, persistence signal, and stale flag.
+
+- **Quieted as nominal** only when the entity has a FROZEN, fresh BirdBrain NOMINAL verdict, no honeypot or persistence signal, and **exactly one** contributing tool. The disposition is `quieted_nominal`.
+- **Never quieted when corroborated.** If two or more distinct tools contributed signals to the entity, the incident stays visible. A count of 0 means unknown, so it is not quieted either (fail safe). Noise events and BirdBrain's nominal verdict itself are not counted as contributing tools.
+- **Drift** raises confidence and can raise severity (`boosted_drift`).
+- Missing, corrupt, stale, or unfrozen verdicts leave the Phase 1 result unchanged.
+- Alert-only: nothing is blocked or deleted.
+
+`GOOSECHAIN_LOCAL_RATTLE_BIN` runs a local `goosechain-audit` binary instead of the remote one, for offline tests. Tests: `tests/test_honksec_phase2.py`.
+
+## Routine Activity and Linked CRITICAL Verdicts
+
+- **Routine activity does not count as an attack step.** A container's own health check is routine when the process database shows it ran inside its own container, its parent is the container runtime, and its command exactly matches that container's configured health check. Routine rows are left out of the phase bits, but they stay in the event database.
+- **Recreated or removed containers.** A health check whose container is no longer in the snapshot stays routine only when all of these hold: the event carries the in-container flag, the parent is the container runtime, the command exactly matches a health check of some current container, and the event has no sensitive-path-read or docker-socket flag. The same command with a sensitive-path-read or docker-socket flag always counts.
+- **Backup health is not exfiltration.** A backup monitor finding whose only reasons are a dropped snapshot count or a stale backup marks the backup as degraded but does not set EXFILTRATION. Other backup findings, such as a ransomware indicator, are scored as before.
+- **CRITICAL needs linked evidence.** Events are linked when they are within `GOOSECHAIN_LINK_WINDOW_MIN` minutes of each other, or when they share a container or a process (same process, or parent/child). If the verified core rates an entity CRITICAL but no linked group of its events is itself CRITICAL, the verdict is lowered to HIGH. If linkage data is missing, the CRITICAL verdict is kept.
+- **Alerts explain themselves.** The alert lists the events behind each tactic, how many routine rows were left out, and, when lowered, that the verdict was lowered from CRITICAL because the evidence was not linked.
+- **Repeat alerts after a downgrade.** A downgrade from CRITICAL to HIGH is quiet when it adds no new tactic and no new tactic-setting event. Otherwise it alerts. If the stored event ids are missing, it alerts.
+
+Optional inputs (both read-only): `GOOSECHAIN_COBRACHICKEN_DB` (process database) and `GOOSECHAIN_CONTAINER_SNAPSHOT` (current containers and health checks). Missing data never hides an alert: without the snapshot no row is treated as a health check, and without the process database the health-check rules are off and CRITICAL is kept. Tests: `tests/test_goosechain_routine_linking.py`.

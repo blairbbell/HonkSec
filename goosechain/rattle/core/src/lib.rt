@@ -1,0 +1,558 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: goosechain-audit v4 (HonkSec / GooseChain MITRE ATT&CK Correlator)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) MITRE ATT&CK
+//!   kill-chain correlation state machine for HonkSec (GooseChain v4),
+//!   extended with HonkSec Phase 2 BirdBrain correlation & combination ranking.
+//!
+//! Kill-Chain Phase Bitmask (8 phases, 0..=255):
+//!   - Bit 0 (1):   RECON                (TA0043) — honeypot hits, port scans, ARP/rogue recon
+//!   - Bit 1 (2):   INITIAL_ACCESS       (TA0001) — WAN/Funnel drift, CrowdSec attack, auth brute
+//!   - Bit 2 (4):   EXECUTION_SUPPLY     (TA0002) — container image/digest/config/env-key/EDR exec
+//!   - Bit 3 (8):   PERSISTENCE_PRIV_ESC (TA0003/TA0004) — SSH key, cron, sudo, priv container, identity drift
+//!   - Bit 4 (16):  CREDENTIAL_ACCESS    (TA0006) — canary honey-file touch, credential-stuffing
+//!   - Bit 5 (32):  DISCOVERY_LATERAL    (TA0007/TA0008) — multi-host/VLAN jump/lateral movement
+//!   - Bit 6 (64):  C2_BEACON            (TA0011) — periodic C2 beaconing, DNS tunneling/DGA, outbound intel
+//!   - Bit 7 (128): EXFILTRATION         (TA0010) — high-entropy DNS exfil, anomalous raw-IP egress
+//!
+//! Phase 2 Verification Invariants (all discharged with ZERO axioms):
+//!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop.
+//!   - Only a FROZEN, fresh (non-stale) BirdBrain NOMINAL verdict may quiet
+//!     LOW/MEDIUM uncorroborated signals.
+//!   - Learning, unknown, unfrozen, or stale verdicts change NOTHING.
+//!   - HIGH/CRITICAL severities, honeypot hits, and persistence/credential
+//!     signals are NEVER quieted or lowered.
+//!   - FROZEN, fresh BirdBrain DRIFT corroborated by threat intel, Greenbone
+//!     high CVEs, or a honeypot hit ranks higher while preserving the single-
+//!     event/single-tool CRITICAL guard.
+//! ============================================================================
+
+#![total]
+
+/// Correlated incident severity levels (proved bounded in 0..=4).
+pub const SEV_SUPPRESSED: u8 = 0; // Isolated low/info noise (suppressed)
+pub const SEV_LOW: u8 = 1;        // Isolated single-tool medium event or quieted nominal
+pub const SEV_MEDIUM: u8 = 2;     // Correlated warning (single phase reinforced by >=2 tools or high-sev)
+pub const SEV_HIGH: u8 = 3;       // Multi-stage suspect, high-risk vulnerable target, or corroborated drift
+pub const SEV_CRITICAL: u8 = 4;   // Active multi-stage MITRE ATT&CK kill chain
+
+/// Correlated incident classification codes (proved bounded in 0..=4).
+pub const CLASS_ISOLATED_NOISE: u8 = 0;        // isolated_noise
+pub const CLASS_CORRELATED_WARNING: u8 = 1;    // correlated_warning
+pub const CLASS_HIGH_RISK_VULN_TARGET: u8 = 2; // high_risk_vuln_target
+pub const CLASS_MULTI_STAGE_SUSPECT: u8 = 3;   // multi_stage_suspect
+pub const CLASS_KILL_CHAIN_ACTIVE: u8 = 4;     // kill_chain_active
+
+/// 8-bit MITRE ATT&CK kill-chain phase bitmask constants.
+pub const PHASE_RECON: u8 = 1;                // bit 0: TA0043
+pub const PHASE_INITIAL_ACCESS: u8 = 2;       // bit 1: TA0001
+pub const PHASE_EXECUTION_SUPPLY: u8 = 4;     // bit 2: TA0002
+pub const PHASE_PERSISTENCE_PRIV_ESC: u8 = 8; // bit 3: TA0003/TA0004
+pub const PHASE_CREDENTIAL_ACCESS: u8 = 16;   // bit 4: TA0006
+pub const PHASE_DISCOVERY_LATERAL: u8 = 32;   // bit 5: TA0007/TA0008
+pub const PHASE_C2_BEACON: u8 = 64;           // bit 6: TA0011
+pub const PHASE_EXFILTRATION: u8 = 128;       // bit 7: TA0010
+
+/// Phase 2 BirdBrain verdict codes.
+pub const VERDICT_UNKNOWN: u8 = 0;
+pub const VERDICT_LEARNING: u8 = 1;
+pub const VERDICT_NOMINAL: u8 = 2;
+pub const VERDICT_DRIFT: u8 = 3;
+
+/// Phase 2 disposition codes (proved bounded in 0..=5).
+pub const DISP_NORMAL: u8 = 0;
+pub const DISP_QUIETED_NOMINAL: u8 = 1;
+pub const DISP_BOOSTED_DRIFT: u8 = 2;
+pub const DISP_BOOSTED_DRIFT_INTEL: u8 = 3;
+pub const DISP_BOOSTED_DRIFT_VULN: u8 = 4;
+pub const DISP_BOOSTED_DRIFT_HONEYPOT: u8 = 5;
+
+/// Safely adds a score increment, clamping at 100 without u8 overflow.
+pub fn add_score_clamped(cur: u8, delta: u8) -> u8
+    ensures { result ≤ 100 }
+{
+    if cur >= 100 {
+        100
+    } else if delta >= 100 - cur {
+        100
+    } else {
+        cur + delta
+    }
+}
+
+/// Encodes all eight MITRE ATT&CK kill-chain phase booleans into an exact
+/// 8-bit bitmask (0..=255). Proved equal to specs.chain_phase_mask and <= 255.
+pub fn compute_phase_mask(
+    recon: bool,
+    initial_access: bool,
+    execution_supply: bool,
+    persistence_priv_esc: bool,
+    credential_access: bool,
+    discovery_lateral: bool,
+    c2_beacon: bool,
+    exfiltration: bool,
+) -> u8
+    ensures { result ≡ specs.chain_phase_mask recon initial_access execution_supply persistence_priv_esc credential_access discovery_lateral c2_beacon exfiltration }
+    ensures { result ≤ 255 }
+{
+    let b0: u8 = if recon { PHASE_RECON } else { 0 };
+    let b1: u8 = if initial_access { PHASE_INITIAL_ACCESS } else { 0 };
+    let b2: u8 = if execution_supply { PHASE_EXECUTION_SUPPLY } else { 0 };
+    let b3: u8 = if persistence_priv_esc { PHASE_PERSISTENCE_PRIV_ESC } else { 0 };
+    let b4: u8 = if credential_access { PHASE_CREDENTIAL_ACCESS } else { 0 };
+    let b5: u8 = if discovery_lateral { PHASE_DISCOVERY_LATERAL } else { 0 };
+    let b6: u8 = if c2_beacon { PHASE_C2_BEACON } else { 0 };
+    let b7: u8 = if exfiltration { PHASE_EXFILTRATION } else { 0 };
+    b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+}
+
+/// Counts active kill-chain phases in an 8-bit bitmask (0..=8).
+pub fn count_phases(mask: u8) -> u8
+    ensures { result ≤ 8 }
+{
+    let c0: u8 = if (mask & PHASE_RECON) != 0 { 1 } else { 0 };
+    let c1: u8 = if (mask & PHASE_INITIAL_ACCESS) != 0 { 1 } else { 0 };
+    let c2: u8 = if (mask & PHASE_EXECUTION_SUPPLY) != 0 { 1 } else { 0 };
+    let c3: u8 = if (mask & PHASE_PERSISTENCE_PRIV_ESC) != 0 { 1 } else { 0 };
+    let c4: u8 = if (mask & PHASE_CREDENTIAL_ACCESS) != 0 { 1 } else { 0 };
+    let c5: u8 = if (mask & PHASE_DISCOVERY_LATERAL) != 0 { 1 } else { 0 };
+    let c6: u8 = if (mask & PHASE_C2_BEACON) != 0 { 1 } else { 0 };
+    let c7: u8 = if (mask & PHASE_EXFILTRATION) != 0 { 1 } else { 0 };
+    c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7
+}
+
+/// Determines whether the entity exhibits a CRITICAL multi-stage kill chain.
+/// Formally proved: a single event from a single tool can NEVER trigger CRITICAL.
+pub fn is_critical_chain(
+    phase_mask: u8,
+    greenbone_high_cves: u16,
+    distinct_tools: u8,
+    event_count: u16,
+    backup_degraded: bool,
+) -> bool
+    ensures { (distinct_tools ≤ 1) → (event_count ≤ 1) → (result ≡ false) }
+{
+    if distinct_tools <= 1 && event_count <= 1 {
+        return false;
+    }
+    let phases: u8 = count_phases(phase_mask);
+    let has_recon: bool = (phase_mask & PHASE_RECON) != 0;
+    let has_init: bool = (phase_mask & PHASE_INITIAL_ACCESS) != 0;
+    let has_exec: bool = (phase_mask & PHASE_EXECUTION_SUPPLY) != 0;
+    let has_persist: bool = (phase_mask & PHASE_PERSISTENCE_PRIV_ESC) != 0;
+    let has_cred: bool = (phase_mask & PHASE_CREDENTIAL_ACCESS) != 0;
+    let has_c2: bool = (phase_mask & PHASE_C2_BEACON) != 0;
+    let has_exfil: bool = (phase_mask & PHASE_EXFILTRATION) != 0;
+
+    (phases >= 3 && distinct_tools >= 2)
+        || (has_cred && phases >= 2 && distinct_tools >= 2)
+        || (has_persist && (has_c2 || has_exfil) && distinct_tools >= 2)
+        || (backup_degraded && distinct_tools >= 2 && (has_exec || has_persist || has_c2 || has_exfil))
+        || ((has_recon || has_init) && greenbone_high_cves > 0 && (has_exec || has_persist) && distinct_tools >= 2)
+}
+
+/// Evaluates deterministic correlated severity (0..=4) from the 8-bit phase
+/// mask and cross-tool context modifiers. Proved bounded <= 4 and never
+/// CRITICAL on a single event from a single tool.
+pub fn evaluate_severity(
+    phase_mask: u8,
+    crowdsec_banned: bool,
+    greenbone_high_cves: u16,
+    distinct_tools: u8,
+    max_event_sev: u8,
+    event_count: u16,
+    asset_criticality: u8,
+    backup_degraded: bool,
+    outbound_intel_risk: u8,
+) -> u8
+    ensures { result ≤ 4 }
+    ensures { (distinct_tools ≤ 1) → (event_count ≤ 1) → (result ≤ 3) }
+{
+    let phases: u8 = count_phases(phase_mask);
+    let has_recon: bool = (phase_mask & PHASE_RECON) != 0;
+    let has_init: bool = (phase_mask & PHASE_INITIAL_ACCESS) != 0;
+    let has_c2: bool = (phase_mask & PHASE_C2_BEACON) != 0;
+    let has_internal: bool = (phase_mask & (
+        PHASE_EXECUTION_SUPPLY
+        | PHASE_PERSISTENCE_PRIV_ESC
+        | PHASE_CREDENTIAL_ACCESS
+        | PHASE_DISCOVERY_LATERAL
+        | PHASE_C2_BEACON
+        | PHASE_EXFILTRATION
+    )) != 0;
+
+    if is_critical_chain(phase_mask, greenbone_high_cves, distinct_tools, event_count, backup_degraded) {
+        SEV_CRITICAL
+    } else if (phases >= 2 && distinct_tools >= 2)
+        || (crowdsec_banned && has_internal)
+        || (has_init && greenbone_high_cves > 0 && has_recon)
+        || (has_c2 && outbound_intel_risk >= 60 && distinct_tools >= 2)
+        || (backup_degraded && has_internal)
+        || (asset_criticality >= 2 && phases >= 2 && max_event_sev >= 3)
+    {
+        SEV_HIGH
+    } else if phases >= 1 && (distinct_tools >= 2 || phases >= 2 || max_event_sev >= 3 || crowdsec_banned || outbound_intel_risk >= 40) {
+        SEV_MEDIUM
+    } else if phases == 1 && max_event_sev >= 2 {
+        SEV_LOW
+    } else {
+        SEV_SUPPRESSED
+    }
+}
+
+/// Evaluates deterministic classification code (0..=4) aligned with
+/// evaluate_severity. Proved bounded <= 4.
+pub fn evaluate_classification(
+    phase_mask: u8,
+    crowdsec_banned: bool,
+    greenbone_high_cves: u16,
+    distinct_tools: u8,
+    max_event_sev: u8,
+    event_count: u16,
+    asset_criticality: u8,
+    backup_degraded: bool,
+    outbound_intel_risk: u8,
+) -> u8
+    ensures { result ≤ 4 }
+{
+    let phases: u8 = count_phases(phase_mask);
+    let has_recon: bool = (phase_mask & PHASE_RECON) != 0;
+    let has_init: bool = (phase_mask & PHASE_INITIAL_ACCESS) != 0;
+    let has_c2: bool = (phase_mask & PHASE_C2_BEACON) != 0;
+    let has_internal: bool = (phase_mask & (
+        PHASE_EXECUTION_SUPPLY
+        | PHASE_PERSISTENCE_PRIV_ESC
+        | PHASE_CREDENTIAL_ACCESS
+        | PHASE_DISCOVERY_LATERAL
+        | PHASE_C2_BEACON
+        | PHASE_EXFILTRATION
+    )) != 0;
+
+    if is_critical_chain(phase_mask, greenbone_high_cves, distinct_tools, event_count, backup_degraded) {
+        CLASS_KILL_CHAIN_ACTIVE
+    } else if (phases >= 2 && distinct_tools >= 2)
+        || (crowdsec_banned && has_internal)
+        || (has_c2 && outbound_intel_risk >= 60 && distinct_tools >= 2)
+        || (backup_degraded && has_internal)
+        || (asset_criticality >= 2 && phases >= 2 && max_event_sev >= 3)
+    {
+        CLASS_MULTI_STAGE_SUSPECT
+    } else if has_init && greenbone_high_cves > 0 && has_recon {
+        CLASS_HIGH_RISK_VULN_TARGET
+    } else if phases >= 1 && (distinct_tools >= 2 || phases >= 2 || max_event_sev >= 3 || crowdsec_banned || outbound_intel_risk >= 40) {
+        CLASS_CORRELATED_WARNING
+    } else {
+        CLASS_ISOLATED_NOISE
+    }
+}
+
+/// Computes a bounded 0..=100 confidence score from kill-chain phases and
+/// cross-tool context modifiers.
+pub fn compute_confidence(
+    phase_mask: u8,
+    crowdsec_banned: bool,
+    greenbone_high_cves: u16,
+    distinct_tools: u8,
+    max_event_sev: u8,
+    asset_criticality: u8,
+    backup_degraded: bool,
+    outbound_intel_risk: u8,
+) -> u8
+    ensures { result ≤ 100 }
+{
+    let phases: u8 = count_phases(phase_mask);
+    let p_pts: u8 = if phases >= 4 {
+        42
+    } else if phases == 3 {
+        34
+    } else if phases == 2 {
+        24
+    } else if phases == 1 {
+        12
+    } else {
+        0
+    };
+    let t_pts: u8 = if distinct_tools >= 3 {
+        20
+    } else if distinct_tools == 2 {
+        14
+    } else if distinct_tools == 1 {
+        6
+    } else {
+        0
+    };
+    let s_pts: u8 = if max_event_sev >= 4 {
+        14
+    } else if max_event_sev == 3 {
+        10
+    } else if max_event_sev == 2 {
+        6
+    } else if max_event_sev == 1 {
+        3
+    } else {
+        0
+    };
+    let cs_pts: u8 = if crowdsec_banned { 8 } else { 0 };
+    let gb_pts: u8 = if greenbone_high_cves >= 3 {
+        8
+    } else if greenbone_high_cves >= 1 {
+        5
+    } else {
+        0
+    };
+    let crit_pts: u8 = if asset_criticality >= 2 {
+        6
+    } else if asset_criticality == 1 {
+        3
+    } else {
+        0
+    };
+    let backup_pts: u8 = if backup_degraded { 5 } else { 0 };
+    let intel_pts: u8 = if outbound_intel_risk >= 60 {
+        6
+    } else if outbound_intel_risk >= 30 {
+        3
+    } else {
+        0
+    };
+
+    let mut score: u8 = add_score_clamped(p_pts, t_pts);
+    score = add_score_clamped(score, s_pts);
+    score = add_score_clamped(score, cs_pts);
+    score = add_score_clamped(score, gb_pts);
+    score = add_score_clamped(score, crit_pts);
+    score = add_score_clamped(score, backup_pts);
+    add_score_clamped(score, intel_pts)
+}
+
+/// Phase 2 safety predicate: returns true iff the entity carries a protected
+/// high-signal indicator (HIGH/CRITICAL severity, honeypot hit, persistence,
+/// or credential access) that may NEVER be quieted or lowered.
+pub fn is_protected_signal(
+    base_sev: u8,
+    phase_mask: u8,
+    honeypot_hit: bool,
+    persistence_signal: bool,
+) -> bool
+    ensures { (base_sev ≥ 3) → (result ≡ true) }
+    ensures { (honeypot_hit ≡ true) → (result ≡ true) }
+    ensures { (persistence_signal ≡ true) → (result ≡ true) }
+{
+    base_sev >= SEV_HIGH
+        || honeypot_hit
+        || persistence_signal
+        || (phase_mask & PHASE_PERSISTENCE_PRIV_ESC) != 0
+        || (phase_mask & PHASE_CREDENTIAL_ACCESS) != 0
+}
+
+/// Phase 2 quieting predicate: returns true ONLY when a FROZEN, fresh
+/// BirdBrain NOMINAL verdict (confidence >= 60) permits quieting an
+/// uncorroborated LOW/MEDIUM signal with no protected indicators.
+pub fn can_quiet_nominal(
+    base_sev: u8,
+    phase_mask: u8,
+    bb_verdict: u8,
+    bb_frozen: bool,
+    bb_stale: bool,
+    bb_confidence: u8,
+    crowdsec_banned: bool,
+    greenbone_high_cves: u16,
+    outbound_intel_risk: u8,
+    honeypot_hit: bool,
+    persistence_signal: bool,
+) -> bool
+    ensures { (base_sev ≥ 3) → (result ≡ false) }
+    ensures { (honeypot_hit ≡ true) → (result ≡ false) }
+    ensures { (persistence_signal ≡ true) → (result ≡ false) }
+    ensures { (bb_frozen ≡ false) → (result ≡ false) }
+    ensures { (bb_stale ≡ true) → (result ≡ false) }
+    ensures { (bb_verdict ≡ 0) → (result ≡ false) }
+    ensures { (bb_verdict ≡ 1) → (result ≡ false) }
+    ensures { (bb_verdict ≡ 3) → (result ≡ false) }
+{
+    if is_protected_signal(base_sev, phase_mask, honeypot_hit, persistence_signal) {
+        false
+    } else if !bb_frozen || bb_stale {
+        false
+    } else if bb_verdict != VERDICT_NOMINAL || bb_confidence < 60 {
+        false
+    } else if crowdsec_banned || greenbone_high_cves > 0 || outbound_intel_risk >= 40 {
+        false
+    } else {
+        base_sev <= SEV_MEDIUM
+    }
+}
+
+/// Corroboration guard: quieting is allowed ONLY when exactly one
+/// distinct source tool contributed evidence. Column 11 (distinct_tools) counts
+/// the tools whose non-noise events contributed a signal to the entity.
+/// GooseChain's own earlier output and noise events (e.g. UniFi blocked flows)
+/// are excluded before counting, and BirdBrain's NOMINAL verdict is not an
+/// event, so it never adds to the count. A BirdBrain anomaly/drift event does.
+/// Two or more tools mean cross-plugin corroboration, which must stay visible.
+/// Zero means the count is missing or unknown, so fail safe: do not quiet.
+pub fn single_contributing_tool(distinct_tools: u8) -> bool
+    ensures { (distinct_tools ≢ 1) → (result ≡ false) }
+    ensures { (distinct_tools ≡ 1) → (result ≡ true) }
+{
+    distinct_tools == 1
+}
+
+/// Phase 2 severity adjustment combining BirdBrain verdict with threat intel,
+/// Greenbone high CVEs, and honeypot hits.
+/// Formally proved:
+///   - Unfrozen, stale, unknown, or learning verdicts return base_sev unchanged.
+///   - Protected signals (HIGH/CRITICAL, honeypot, persistence) are NEVER lowered.
+///   - Single event from a single tool never escalates above HIGH (3).
+pub fn apply_phase2_severity(
+    base_sev: u8,
+    phase_mask: u8,
+    distinct_tools: u8,
+    event_count: u16,
+    crowdsec_banned: bool,
+    greenbone_high_cves: u16,
+    outbound_intel_risk: u8,
+    bb_verdict: u8,
+    bb_frozen: bool,
+    bb_stale: bool,
+    bb_confidence: u8,
+    honeypot_hit: bool,
+    persistence_signal: bool,
+) -> u8
+    ensures { (base_sev ≤ 4) → (result ≤ 4) }
+    ensures { (base_sev ≥ 3) → (result ≥ base_sev) }
+    ensures { (honeypot_hit ≡ true) → (result ≥ base_sev) }
+    ensures { (persistence_signal ≡ true) → (result ≥ base_sev) }
+    ensures { (bb_frozen ≡ false) → (result ≡ base_sev) }
+    ensures { (bb_stale ≡ true) → (result ≡ base_sev) }
+    ensures { (bb_verdict ≡ 0) → (result ≡ base_sev) }
+    ensures { (bb_verdict ≡ 1) → (result ≡ base_sev) }
+    ensures { (distinct_tools ≤ 1) → (event_count ≤ 1) → (base_sev ≤ 3) → (result ≤ 3) }
+{
+    if !bb_frozen || bb_stale || bb_verdict == VERDICT_UNKNOWN || bb_verdict == VERDICT_LEARNING {
+        return base_sev;
+    }
+
+    if can_quiet_nominal(
+        base_sev,
+        phase_mask,
+        bb_verdict,
+        bb_frozen,
+        bb_stale,
+        bb_confidence,
+        crowdsec_banned,
+        greenbone_high_cves,
+        outbound_intel_risk,
+        honeypot_hit,
+        persistence_signal,
+    ) && single_contributing_tool(distinct_tools) {
+        // Multi-tool (corroborated) or unknown tool count: keep base severity.
+        if base_sev == SEV_MEDIUM {
+            return SEV_LOW;
+        }
+        return base_sev;
+    }
+
+    if bb_verdict == VERDICT_DRIFT && bb_confidence >= 50 {
+        let has_intel: bool = crowdsec_banned || outbound_intel_risk >= 40;
+        let has_vuln: bool = greenbone_high_cves > 0;
+        let has_corroboration: bool = has_intel || has_vuln || honeypot_hit;
+        let multi_signal: bool = !(distinct_tools <= 1 && event_count <= 1);
+
+        if has_corroboration {
+            if base_sev == SEV_HIGH && multi_signal {
+                return SEV_CRITICAL;
+            } else if base_sev >= SEV_LOW && base_sev < SEV_HIGH {
+                return SEV_HIGH;
+            }
+        }
+    }
+
+    base_sev
+}
+
+/// Phase 2 disposition label code (0..=5) explaining how BirdBrain influenced
+/// the correlated verdict. Proved bounded <= 5.
+pub fn evaluate_phase2_disposition(
+    base_sev: u8,
+    phase_mask: u8,
+    distinct_tools: u8,
+    crowdsec_banned: bool,
+    greenbone_high_cves: u16,
+    outbound_intel_risk: u8,
+    bb_verdict: u8,
+    bb_frozen: bool,
+    bb_stale: bool,
+    bb_confidence: u8,
+    honeypot_hit: bool,
+    persistence_signal: bool,
+) -> u8
+    ensures { result ≤ 5 }
+{
+    if !bb_frozen || bb_stale {
+        return DISP_NORMAL;
+    }
+    if can_quiet_nominal(
+        base_sev,
+        phase_mask,
+        bb_verdict,
+        bb_frozen,
+        bb_stale,
+        bb_confidence,
+        crowdsec_banned,
+        greenbone_high_cves,
+        outbound_intel_risk,
+        honeypot_hit,
+        persistence_signal,
+    ) && base_sev == SEV_MEDIUM && single_contributing_tool(distinct_tools) {
+        // Same corroboration guard as apply_phase2_severity.
+        return DISP_QUIETED_NOMINAL;
+    }
+    if bb_verdict == VERDICT_DRIFT && bb_confidence >= 50 {
+        if honeypot_hit {
+            return DISP_BOOSTED_DRIFT_HONEYPOT;
+        } else if crowdsec_banned || outbound_intel_risk >= 40 {
+            return DISP_BOOSTED_DRIFT_INTEL;
+        } else if greenbone_high_cves > 0 {
+            return DISP_BOOSTED_DRIFT_VULN;
+        } else {
+            return DISP_BOOSTED_DRIFT;
+        }
+    }
+    DISP_NORMAL
+}
+
+/// Adjusts bounded confidence score (0..=100) for Phase 2 disposition.
+pub fn apply_phase2_confidence(base_conf: u8, disp: u8) -> u8
+    ensures { result ≤ 100 }
+{
+    let clamped: u8 = if base_conf > 100 { 100 } else { base_conf };
+    if disp == DISP_QUIETED_NOMINAL {
+        if clamped > 20 {
+            clamped - 15
+        } else if clamped > 5 {
+            5
+        } else {
+            clamped
+        }
+    } else if disp == DISP_BOOSTED_DRIFT_INTEL
+        || disp == DISP_BOOSTED_DRIFT_VULN
+        || disp == DISP_BOOSTED_DRIFT_HONEYPOT
+    {
+        add_score_clamped(clamped, 15)
+    } else if disp == DISP_BOOSTED_DRIFT {
+        add_score_clamped(clamped, 10)
+    } else {
+        clamped
+    }
+}
+
+/// Returns true iff severity is actionable (SEV_HIGH=3 or SEV_CRITICAL=4).
+/// Proved equivalent to severity >= 3 and specs.actionable.
+pub fn is_actionable(severity: u8) -> bool
+    ensures { result ≡ specs.actionable severity }
+    ensures { (result ≡ true) ↔ (severity ≥ 3) }
+{
+    severity >= SEV_HIGH
+}

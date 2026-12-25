@@ -1,0 +1,310 @@
+# Settings
+
+Environment variables read by the tools in this repository.
+
+- `BB_RATTLE_BIN`: birdbrain/tests/test_birdbrain_admin_probe.py, birdbrain/tests/test_birdbrain_false_alarms.py
+- `BB_SCHEMA`: birdbrain/tests/test_birdbrain_admin_probe.py, birdbrain/tests/test_birdbrain_false_alarms.py
+- `BIRDBRAIN_ADMIN_PROBE_WINDOW_SEC`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_DB_PATH`: birdbrain/sensor/birdbrain.py, birdbrain/sensor/birdbrain_verdict.py
+- `BIRDBRAIN_GOOSELANE_DIR`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_GREENBONE_SNAPSHOT`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_INGEST_URL`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_IOT_VLANS`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_LANFLOW_DB`: birdbrain/sensor/birdbrain.py, gooselane/tests/test_gooselane.py, gooselane/tests/test_gooselane_reply_fold.py
+- `BIRDBRAIN_LOCAL_PIHOLE_DB`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_LOCAL_RATTLE_BIN`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_LOCK_PATH`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_PATH`: gooselane/tests/test_gooselane.py
+- `BIRDBRAIN_RATTLE_BIN`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_REPEAT_REMINDER_SEC`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_SERVER_HOST`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_SERVER_PIHOLE_DB`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_TZ`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_UNIFI_BASE`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_UNIFI_KEY_PATH`: birdbrain/sensor/birdbrain.py
+- `BIRDBRAIN_VERDICTS_PATH`: birdbrain/sensor/birdbrain_verdict.py
+- `BIRDBRAIN_VERDICT_MAX_AGE_SEC`: birdbrain/sensor/birdbrain_verdict.py
+- `CLASSIFIER_CMD`: goosewatch/collector/goosewatch-collector.py
+- `COBRACHICKEN_DB_PATH`: cobrachicken/cobrachicken.py
+- `COBRACHICKEN_DEDUP_WINDOW_SEC`: cobrachicken/cobrachicken.py
+- `COBRACHICKEN_INGEST_URL`: cobrachicken/cobrachicken.py
+- `COBRACHICKEN_PUSH_INGEST`: cobrachicken/cobrachicken.py
+- `COBRACHICKEN_RATTLE_BIN`: cobrachicken/cobrachicken.py
+- `COBRACHICKEN_SERVER_SSH`: cobrachicken/cobrachicken.py
+- `COBRACHICKEN_TRACEFS_BIN`: cobrachicken/cobrachicken.py
+- `CROWDSEC_CMD`: goosewatch/collector/goosewatch-collector.py
+- `DBUS_SESSION_BUS_ADDRESS`: flockwatch/sensor/flockwatch.py
+- `DB_PATH`: goosewatch/collector/goosewatch-collector.py
+- `FLIGHTSCHOOL_WORK`: flightschool/run_honksec_tests.py
+- `FLOCKWATCH_EVENTS_DB`: flockwatch/sensor/flockwatch.py
+- `FLOCKWATCH_GOOSEWATCH_URL`: flockwatch/sensor/flockwatch.py
+- `FLOCKWATCH_GW_SERVICE`: flockwatch/sensor/flockwatch.py
+- `FLOCKWATCH_LOCK_PATH`: flockwatch/sensor/flockwatch.py
+- `FLOCKWATCH_LOGS_DIR`: flockwatch/sensor/flockwatch.py
+- `FLOCKWATCH_RATTLE_BIN`: flockwatch/sensor/flockwatch.py
+- `FLOCKWATCH_REMOTE_SSH`: flockwatch/sensor/flockwatch.py
+- `FLOCKWATCH_SSH_TIMEOUT`: flockwatch/sensor/flockwatch.py
+- `FLOCKWATCH_STATE_DIR`: flockwatch/sensor/flockwatch.py
+- `GOOSEBEACON_BEACON_MAX_CV`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_BEACON_MAX_INTERVAL`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_BEACON_MIN_HITS`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_BEACON_MIN_INTERVAL`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_DGA_ENTROPY`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_DGA_MIN_DOMAINS`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_EXFIL_ABS_MB`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_EXFIL_RATIO_MB`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_EXFIL_RATIO_MIN`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_EXTRA_TELEMETRY_SUFFIXES`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_IGNORED_DOMAIN_SUFFIXES`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_IOT_PREFIX`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_IOT_VLAN`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_LOCAL_PIHOLE_DB`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_LOCK_PATH`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_RATTLE_BIN`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_SERVER_HOST`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_SERVER_PIHOLE_DB`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_STATE_PATH`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_TUNNEL_DOMAIN_LEN`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_TUNNEL_ENTROPY`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_TUNNEL_LABEL_LEN`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_TXT_NULL_MIN`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_TZ`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_UNIFI_BASE`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_UNIFI_KEY_PATH`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_UNIFI_MAX_PAGES`: goosebeacon/sensor/goosebeacon.py
+- `GOOSEBEACON_WINDOW_MIN`: goosebeacon/sensor/goosebeacon.py
+- `GOOSECAGE_AUDIT_DB`: goosecage-gate/sensor/goosecage_trial.py, goosecage/goosecage.py, greenbone-snapshot/greenbone_targeted.py
+- `GOOSECAGE_GATE_BIN`: goosecage-gate/sensor/goosecage_trial.py
+- `GOOSECAGE_GATE_LOCAL_ONLY`: goosecage-gate/sensor/goosecage_trial.py
+- `GOOSECAGE_PROTECTED_CONTAINERS` is added to the default protected containers `pihole`, `caddy`, `tailscale`, and `crowdsec`. GooseCage prints the protected list when it starts.
+- `GOOSECAGE_PROTECTED_IPS`: goosecage-gate/sensor/goosecage_trial.py
+- `GOOSECAGE_PROTECTED_MACS`: goosecage-gate/sensor/goosecage_trial.py, goosecage/goosecage.py
+- `GOOSECAGE_SERVER_SSH`: goosecage/goosecage.py
+- `GOOSECAGE_UNIFI_BASE`: goosecage/goosecage.py
+- `GOOSECAGE_UNIFI_CA_BUNDLE`: goosecage/goosecage.py
+- `GOOSECAGE_UNIFI_KEY_PATH`: goosecage/goosecage.py
+- `GOOSECHAIN_COBRACHICKEN_DB`: goosechain/sensor/goosechain.py, goosechain/tests/test_goosechain_routine_linking.py
+- `GOOSECHAIN_CONTAINER_SNAPSHOT`: goosechain/sensor/goosechain.py, goosechain/tests/test_goosechain_routine_linking.py
+- `GOOSECHAIN_CROWDSEC_URL`: goosechain/sensor/goosechain.py
+- `GOOSECHAIN_EVENTS_DB`: goosechain/sensor/goosechain.py
+- `GOOSECHAIN_GREENBONE_SNAPSHOT`: goosechain/sensor/goosechain.py
+- `GOOSECHAIN_HENHOUSE_STATE`: goosechain/sensor/goosechain.py, goosewatch/web/goosewatch-web.py
+- `GOOSECHAIN_INGEST_URL`: goosechain/sensor/goosechain.py
+- `GOOSECHAIN_LINK_WINDOW_MIN`: goosechain/sensor/goosechain.py
+- `GOOSECHAIN_LOCAL_RATTLE_BIN`: goosechain/sensor/goosechain.py, goosechain/tests/test_goosechain_routine_linking.py
+- `GOOSECHAIN_LOCK_PATH`: goosechain/sensor/goosechain.py
+- `GOOSECHAIN_OUTBOUND_INTEL`: goosechain/sensor/goosechain.py
+- `GOOSECHAIN_RATTLE_BIN`: goosechain/sensor/goosechain.py
+- `GOOSECHAIN_REMOTE_SSH`: goosechain/sensor/goosechain.py
+- `GOOSECHAIN_SSH_TIMEOUT`: goosechain/sensor/goosechain.py
+- `GOOSECHAIN_STATE_DIR`: goosechain/sensor/goosechain.py
+- `GOOSECHAIN_VERDICTS_PATH`: goosechain/sensor/goosechain.py
+- `GOOSECHAIN_WINDOW_HOURS`: goosechain/sensor/goosechain.py
+- `GOOSEEDGE_GATEWAY_IP`: gooseedge/sensor/gooseedge.py
+- `GOOSEEDGE_INGEST_URL`: gooseedge/sensor/gooseedge.py
+- `GOOSEEDGE_LOCK_FILE`: gooseedge/sensor/gooseedge.py
+- `GOOSEEDGE_RATTLE_BIN`: gooseedge/sensor/gooseedge.py
+- `GOOSEEDGE_REMOTE_IP`: gooseedge/sensor/gooseedge.py
+- `GOOSEEDGE_REMOTE_SSH`: gooseedge/sensor/gooseedge.py
+- `GOOSEEDGE_SENSOR_IP`: gooseedge/sensor/gooseedge.py
+- `GOOSEEDGE_STATE_DIR`: gooseedge/sensor/gooseedge.py
+- `GOOSEEDGE_STATE_PATH`: greenbone-snapshot/greenbone_exposure.py
+- `GOOSEEDGE_UNIFI_KEY`: gooseedge/sensor/gooseedge.py
+- `GOOSEEDGE_UNIFI_URL`: gooseedge/sensor/gooseedge.py
+- `GOOSEEGGS_DB_PATH`: gooseeggs/sensor/gooseeggs.py
+- `GOOSEEGGS_DHCP_MAX`: gooseeggs/sensor/gooseeggs.py
+- `GOOSEEGGS_DHCP_MIN`: gooseeggs/sensor/gooseeggs.py
+- `GOOSEEGGS_INGEST_URL`: gooseeggs/sensor/gooseeggs.py
+- `GOOSEEGGS_LOCK_PATH`: gooseeggs/sensor/gooseeggs.py
+- `GOOSEEGGS_RATTLE_BIN`: gooseeggs/sensor/gooseeggs.py
+- `GOOSEEGGS_SENSITIVE_VLANS`: gooseeggs/sensor/gooseeggs.py
+- `GOOSEEGGS_SERVER_HOST`: gooseeggs/sensor/gooseeggs.py
+- `GOOSEEGGS_STATE_PATH`: birdbrain/sensor/birdbrain.py, gooseeggs/sensor/gooseeggs.py
+- `GOOSEEGGS_UNIFI_KEY`: gooseeggs/sensor/gooseeggs.py
+- `GOOSEEGGS_UNIFI_URL`: gooseeggs/sensor/gooseeggs.py
+- `GOOSEEYE_ARP_FAILED`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_DISCOVERY_EVENTS`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_EXTRA_NONADMIN_PREFIX`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_INTERNAL_NX_TARGETS`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_LOCAL_IP`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_LOCAL_PIHOLE_DB`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_LOCK_PATH`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_NXDOMAIN_TARGETS`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_PEER_FANOUT`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_RATTLE_BIN`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_RDNS_TARGETS`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_SERVER_HOST`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_SERVER_IP`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_SERVER_PIHOLE_DB`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_STATE_PATH`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_TZ`: gooseeye/sensor/gooseeye.py
+- `GOOSEEYE_WINDOW_MIN`: gooseeye/sensor/gooseeye.py
+- `GOOSEINTEL_DB_PATH`: gooseintel/sensor/gooseintel.py
+- `GOOSEINTEL_FEEDS_DIR`: gooseintel/sensor/gooseintel.py
+- `GOOSEINTEL_GOOSEWATCH_URL`: gooseintel/sensor/gooseintel.py
+- `GOOSEINTEL_LOCK_PATH`: gooseintel/sensor/gooseintel.py
+- `GOOSEINTEL_MAX_NEW_PER_RUN`: gooseintel/sensor/gooseintel.py
+- `GOOSEINTEL_OUTBOUND_PATH`: birdbrain/sensor/birdbrain.py, gooseintel/sensor/gooseintel.py, goosewatch/web/goosewatch-web.py
+- `GOOSEINTEL_PROXY_ORG_KEYWORDS`: gooseintel/sensor/gooseintel.py
+- `GOOSEINTEL_RATTLE_BIN`: gooseintel/sensor/gooseintel.py
+- `GOOSEINTEL_SERVER_HOST`: gooseintel/sensor/gooseintel.py
+- `GOOSEINTEL_STATE_DIR`: gooseintel/sensor/gooseintel.py
+- `GOOSELANE_DATA_DIR`: gooselane/sensor/gooselane.py
+- `GOOSELANE_EPHEMERAL_MIN`: gooselane/sensor/gooselane.py
+- `GOOSELANE_EVENTS_DB`: gooselane/sensor/gooselane.py
+- `GOOSELANE_GOOSEEGGS_STATE`: gooselane/sensor/gooselane.py
+- `GOOSELANE_GOOSEEYE_ADMIN_TARGETS`: gooselane/sensor/gooselane.py
+- `GOOSELANE_INFRA_IPS`: gooselane/sensor/gooselane.py
+- `GOOSELANE_INGEST_URL`: gooselane/sensor/gooselane.py
+- `GOOSELANE_LAN_SUPERNET`: gooselane/sensor/gooselane.py, gooselane/tests/test_gooselane.py
+- `GOOSELANE_LOCK_PATH`: gooselane/sensor/gooselane.py
+- `GOOSELANE_MAX_PAIR_ROWS`: gooselane/sensor/gooselane.py
+- `GOOSELANE_PAIR_LEARNING_DAYS`: gooselane/sensor/gooselane.py
+- `GOOSELANE_RATTLE_BIN`: gooselane/sensor/gooselane.py
+- `GOOSELANE_RESTRICTED_PREFIXES`: gooselane/sensor/gooselane.py
+- `GOOSELANE_RETENTION_DAYS`: gooselane/sensor/gooselane.py
+- `GOOSELANE_SAME_L2_PREFIX`: gooselane/sensor/gooselane.py
+- `GOOSELANE_SERVER_HOST`: gooselane/sensor/gooselane.py
+- `GOOSELANE_SERVER_LAN_IP`: gooselane/sensor/gooselane.py, gooselane/tests/test_gooselane_reply_fold.py
+- `GOOSESENTINEL_CROWDSEC_GROUP_PREFIX`: goosesentinel/sensor/goosesentinel.py
+- `GOOSESENTINEL_LOCAL_IP`: goosesentinel/sensor/goosesentinel.py
+- `GOOSESENTINEL_MAINTENANCE_PERSISTENCE_KEYS`: goosesentinel/sensor/goosesentinel.py
+- `GOOSESENTINEL_OPTIONAL_CONTAINERS`: goosesentinel/sensor/goosesentinel.py
+- `GOOSESENTINEL_RATTLE_BIN`: goosesentinel/sensor/goosesentinel.py
+- `GOOSESENTINEL_SERVER_CRON_DIR`: goosesentinel/sensor/goosesentinel.py
+- `GOOSESENTINEL_SERVER_HOST`: goosesentinel/sensor/goosesentinel.py
+- `GOOSESENTINEL_SERVER_IP`: goosesentinel/sensor/goosesentinel.py
+- `GOOSESENTINEL_SERVER_PERSISTENCE_FILES`: goosesentinel/sensor/goosesentinel.py
+- `GOOSESENTINEL_STATE_PATH`: goosesentinel/sensor/goosesentinel.py
+- `GOOSESENTINEL_TRUSTED_IPS`: goosesentinel/sensor/goosesentinel.py
+- `GOOSESENTINEL_TZ`: goosesentinel/sensor/goosesentinel.py
+- `GOOSESENTINEL_UNIFI_BASE`: goosesentinel/sensor/goosesentinel.py
+- `GOOSESENTINEL_UNIFI_KEY_PATH`: goosesentinel/sensor/goosesentinel.py
+- `GOOSESUPPLY_DOCKER_SSH`: goosesupply/sensor/goosesupply.py
+- `GOOSESUPPLY_HOST_IP`: goosesupply/sensor/goosesupply.py
+- `GOOSESUPPLY_HOST_LABEL`: goosesupply/sensor/goosesupply.py
+- `GOOSESUPPLY_RATTLE_BIN`: goosesupply/sensor/goosesupply.py
+- `GOOSESUPPLY_STATE_PATH`: goosesupply/sensor/goosesupply.py, greenbone-snapshot/greenbone_exposure.py
+- `GOOSESUPPLY_TRIVY_DOCKER_HOST_SSH`: goosesupply-trivy/goosesupply_trivy.py
+- `GOOSESUPPLY_TRUSTED_REGISTRIES`: goosesupply/sensor/goosesupply.py
+- `GOOSESUPPLY_UPDATE_WINDOW`: goosesupply/sensor/goosesupply.py
+- `GOOSETRAP_GIT_CONTAINERS`: goosetrap/sensor/goosetrap.py
+- `GOOSETRAP_INGEST_URL`: goosetrap/sensor/goosetrap.py
+- `GOOSETRAP_LOCAL_DECOY_DIR`: goosetrap/sensor/goosetrap.py
+- `GOOSETRAP_LOCAL_IP`: goosetrap/sensor/goosetrap.py
+- `GOOSETRAP_LOGIN_SUCCESS_CONTAINERS`: goosetrap/sensor/goosetrap.py
+- `GOOSETRAP_RATTLE_BIN`: goosetrap/sensor/goosetrap.py
+- `GOOSETRAP_REMOTE_DECOY_DIR`: goosetrap/sensor/goosetrap.py
+- `GOOSETRAP_REMOTE_IP`: goosetrap/sensor/goosetrap.py
+- `GOOSETRAP_REMOTE_SSH`: goosetrap/sensor/goosetrap.py
+- `GOOSETRAP_STATE_DIR`: goosetrap/sensor/goosetrap.py
+- `GOOSETRAP_WATCHED_CONTAINERS`: goosetrap/sensor/goosetrap.py
+- `GOOSETRAP_WINDOW_MINUTES`: goosetrap/sensor/goosetrap.py
+- `GOOSEVERIFY_GIT_DB`: gooseverify/sensor/gooseverify.py
+- `GOOSEVERIFY_INGEST_URL`: gooseverify/sensor/gooseverify.py
+- `GOOSEVERIFY_LOCK_PATH`: gooseverify/sensor/gooseverify.py
+- `GOOSEVERIFY_PASSWORD_VAULT_DB`: gooseverify/sensor/gooseverify.py
+- `GOOSEVERIFY_RATTLE_BIN`: gooseverify/sensor/gooseverify.py
+- `GOOSEVERIFY_SSH_HOST`: gooseverify/sensor/gooseverify.py
+- `GOOSEVERIFY_STATE_PATH`: gooseverify/sensor/gooseverify.py
+- `GOOSEVERIFY_UNIFI_KEY`: gooseverify/sensor/gooseverify.py
+- `GOOSEVERIFY_UNIFI_URL`: gooseverify/sensor/gooseverify.py
+- `GOOSEWATCH_ADMIN_ALLOWED_IPS`: goosewatch/web/goosewatch-web.py
+- `GOOSEWATCH_ADMIN_TOKEN`: goosewatch/web/goosewatch-web.py
+- `GOOSEWATCH_DB_PATH`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosewatch/web/goosewatch-web.py, pelicanbrief/sensor/honksec-db-prune.py, pelicanbrief/sensor/pelicanbrief.py
+- `GOOSEWATCH_GREENBONE_SNAPSHOT`: goosewatch/web/goosewatch-web.py
+- `GOOSEWATCH_ICONS_DIR`: goosewatch/web/goosewatch-web.py
+- `GOOSEWATCH_INGEST_URL`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosesentinel/sensor/goosesentinel.py, goosesupply/sensor/goosesupply.py
+- `GOOSEWATCH_TZ`: goosewatch/collector/goosewatch-collector.py
+- `GOOSEWATCH_URL`: pelicanbrief/sensor/pelicanbrief.py
+- `GREENBONE_GMP_CMD`: greenbone-snapshot/greenbone-export-snapshot.py, greenbone-snapshot/greenbone_targeted.py
+- `GREENBONE_HEALTH_CMD`: greenbone-snapshot/greenbone_targeted.py
+- `GREENBONE_HISTORY_DIR`: greenbone-snapshot/greenbone-export-snapshot.py
+- `GREENBONE_OFFLINE_MODE`: greenbone-snapshot/greenbone_targeted.py
+- `GREENBONE_PROTECTED_IPS`: greenbone-snapshot/greenbone_targeted.py
+- `GREENBONE_SCAN_CONFIG`: greenbone-snapshot/greenbone_targeted.py
+- `GREENBONE_SCAN_CONFIG_ID`: greenbone-snapshot/greenbone_targeted.py
+- `GREENBONE_SNAPSHOT_PATH`: gooseeggs/sensor/honksec_registry.py, goosewatch/web/goosewatch-web.py, greenbone-snapshot/greenbone-export-snapshot.py, greenbone-snapshot/greenbone_exposure.py, greenbone-snapshot/greenbone_targeted.py
+- `GREENBONE_TASK_NAME`: greenbone-snapshot/greenbone-export-snapshot.py
+- `HENHOUSE_APPDATA_LOG`: henhouse/sensor/henhouse.py
+- `HENHOUSE_APPDATA_MAX_AGE_HOURS`: henhouse/sensor/henhouse.py, henhouse/tests/test_henhouse_false_alarms.py
+- `HENHOUSE_BACKUP_EXT_ALLOWLIST`: henhouse/sensor/henhouse.py
+- `HENHOUSE_INGEST_URL`: henhouse/sensor/henhouse.py
+- `HENHOUSE_LOCAL_IP`: henhouse/sensor/henhouse.py
+- `HENHOUSE_LOCK_PATH`: henhouse/sensor/henhouse.py
+- `HENHOUSE_RATTLE_BIN`: henhouse/sensor/henhouse.py
+- `HENHOUSE_SCRIPTS_BACKUP_LOG`: henhouse/sensor/henhouse.py
+- `HENHOUSE_SERVER_HOST`: henhouse/sensor/henhouse.py
+- `HENHOUSE_SERVER_IP`: henhouse/sensor/henhouse.py
+- `HENHOUSE_STATE_PATH`: henhouse/sensor/henhouse.py
+- `HENHOUSE_WATCH_SHARES`: henhouse/sensor/henhouse.py, henhouse/tests/test_henhouse_false_alarms.py
+- `HONEYPOT_IPS`: goosewatch/collector/goosewatch-collector.py
+- `HONEYPOT_WEB_HOST`: goosewatch/web/goosewatch-web.py
+- `HONEYPOT_WEB_PORT`: goosewatch/web/goosewatch-web.py
+- `HONKSEC_ASSET_REGISTRY`: gooseeggs/sensor/honksec_registry.py
+- `HONKSEC_DEDUP_BIN`: honksec-dedup/sensor/honksec_dedup.py
+- `HONKSEC_DEDUP_LOCAL_ONLY`: honksec-dedup/sensor/honksec_dedup.py
+- `HONKSEC_DEDUP_PHASE2`: honksec-dedup/sensor/honksec_dedup.py
+- `HONKSEC_DEDUP_VERDICTS_PATH`: honksec-dedup/sensor/honksec_dedup.py
+- `HONKSEC_DIR`: flightschool/run_honksec_tests.py
+- `HONKSEC_EVENTS_DB`: goosecage-gate/sensor/goosecage_trial.py, gooseeggs/sensor/honksec_registry.py, honksec-dedup/sensor/honksec_dedup.py
+- `HONKSEC_GIT_SERVICE_NAMES`: goosechain/sensor/goosechain.py, pelicanbrief/sensor/pelicanbrief.py
+- `HONKSEC_GUEST_VLANS`: gooseeggs/sensor/honksec_registry.py
+- `HONKSEC_INFRA_IPS`: gooseeggs/sensor/honksec_registry.py
+- `HONKSEC_IOT_VLANS`: gooseeggs/sensor/honksec_registry.py
+- `HONKSEC_MAINT_RECEIPTS`: goosechain/sensor/honksec_maint.py
+- `HONKSEC_REPEATS_DB`: honksec-dedup/sensor/honksec_dedup.py
+- `HONKSEC_SENSITIVE_VLANS`: greenbone-snapshot/greenbone_exposure.py
+- `HONKSEC_TZ`: greenbone-snapshot/greenbone-export-snapshot.py, pelicanbrief/sensor/honksec-db-prune.py, pelicanbrief/sensor/pelicanbrief.py
+- `HONKSEC_WORKSTATION_IPS`: gooseeggs/sensor/honksec_registry.py
+- `INGEST_ALLOWED_IPS`: goosewatch/web/goosewatch-web.py
+- `IOT_ISOLATION_POLICIES`: goosewatch/collector/goosewatch-collector.py
+- `IOT_VLANS`: goosewatch/collector/goosewatch-collector.py
+- `LANPAIR_BIN`: gooselane/tests/test_gooselane.py
+- `LOCK_PATH`: goosewatch/collector/goosewatch-collector.py
+- `PELICANBRIEF_GREENBONE_SNAPSHOT`: pelicanbrief/sensor/pelicanbrief.py
+- `PELICANBRIEF_MAINTENANCE_PERSISTENCE_KEYS`: pelicanbrief/sensor/pelicanbrief.py
+- `PELICANBRIEF_RATTLE_BIN`: pelicanbrief/sensor/pelicanbrief.py
+- `PELICANCASE_COBRACHICKEN_DB`: pelicancase/pelicancase.py
+- `PELICANCASE_GOOSEWATCH_DB`: pelicancase/pelicancase.py
+- `PELICANCASE_GREENBONE_JSON`: pelicancase/pelicancase.py
+- `PELICANCASE_HENHOUSE_STATE`: pelicancase/pelicancase.py
+- `PELICANCASE_OUTBOUND_INTEL`: pelicancase/pelicancase.py
+- `PELICANCASE_OUT_DIR`: goosewatch/web/goosewatch-web.py, pelicancase/pelicancase.py
+- `PELICANCASE_PIHOLE_DB`: pelicancase/pelicancase.py
+- `PELICANCASE_SERVER_IP`: pelicancase/pelicancase.py
+- `PELICANCASE_SERVER_PIHOLE_DB`: pelicancase/pelicancase.py
+- `PELICANCASE_SERVER_SSH`: pelicancase/pelicancase.py
+- `PELICANCASE_UNIFI_BASE`: pelicancase/pelicancase.py
+- `PELICANCASE_UNIFI_KEY_PATH`: pelicancase/pelicancase.py
+- `SCANNER_IPS`: goosewatch/collector/goosewatch-collector.py
+- `SCANNER_MACS`: goosewatch/collector/goosewatch-collector.py
+- `SCANNER_RUNNING_CMD`: goosewatch/collector/goosewatch-collector.py
+- `SCANNER_WINDOW`: goosewatch/collector/goosewatch-collector.py
+- `SERVER_SSH_HOST`: pelicanbrief/sensor/pelicanbrief.py
+- `UNIFI_API_KEY_FILE`: goosewatch/collector/goosewatch-collector.py
+- `UNIFI_CERT_SHA256`: birdbrain/sensor/birdbrain.py, goosebeacon/sensor/goosebeacon.py, goosecage/goosecage.py, gooseedge/sensor/gooseedge.py, gooseeggs/sensor/gooseeggs.py, goosesentinel/sensor/goosesentinel.py, gooseverify/sensor/gooseverify.py, goosewatch/collector/goosewatch-collector.py, pelicancase/pelicancase.py
+- `UNIFI_CERT_SHA256_FILE`: birdbrain/sensor/birdbrain.py, goosebeacon/sensor/goosebeacon.py, goosecage/goosecage.py, gooseedge/sensor/gooseedge.py, gooseeggs/sensor/gooseeggs.py, goosesentinel/sensor/goosesentinel.py, gooseverify/sensor/gooseverify.py, goosewatch/collector/goosewatch-collector.py, pelicancase/pelicancase.py
+- `UNIFI_SITE`: goosewatch/collector/goosewatch-collector.py
+- `UNIFI_URL`: goosewatch/collector/goosewatch-collector.py
+- `UNIFI_VERIFY_TLS`: goosewatch/collector/goosewatch-collector.py
+- `XDG_RUNTIME_DIR`: flockwatch/sensor/flockwatch.py
+
+## Defaults
+
+- `HONKSEC_EXTRA_BENIGN_DOMAINS` (comma-separated, default empty): extra benign domain suffixes read by GooseBeacon, GooseChain, and PelicanBrief. The built-in lists keep only broad, well-known CDN, OS-update, and time-service domains. Fewer built-in benign domains means more alerts, never fewer. Add your own routine services here if you want them treated as benign.
+- `GOOSEBEACON_IGNORED_DOMAIN_SUFFIXES` defaults to empty.
+- `GOOSEBEACON_EXTRA_TELEMETRY_SUFFIXES` is appended to the benign telemetry list.
+- `GOOSEBEACON_IOT_PREFIX` and `GOOSEEYE_IOT_PREFIX` default to empty. An empty prefix turns the IoT prefix check off; it never matches every address.
+- `GOOSEEGGS_DHCP_MIN` / `GOOSEEGGS_DHCP_MAX` default to neutral bounds `100` and `200`. Set them to your own DHCP pool bounds.
+- `GOOSECAGE_PROTECTED_CONTAINERS` is added to the default protected containers `pihole`, `caddy`, `tailscale`, and `crowdsec`. GooseCage prints the protected list when it starts.
+- `COBRACHICKEN_EXTRA_BENIGN_ALLOWLIST` (comma-separated `container:command` pairs, default empty) adds benign health-check pairs. CobraChicken prints the allowlist in effect when it starts.
+- `GREENBONE_SCAN_CONFIG` defaults to Greenbone's stock scan config name `Full and fast`. `GREENBONE_SCAN_CONFIG_ID` defaults to `daba56c8-73ec-11df-a475-002264764cea`, the stock public UUID of that config. `GREENBONE_TASK_NAME` defaults to `Full and fast`; set it to your task name.
+
+## Example addresses
+
+Example addresses use documentation and private ranges with invented host numbers: gateway `.1`, monitor `.33`, server `.34`, workstation `.30`, controller `.35`, proxy `.36`, and test devices from `.101` upward.
+
+## Scan window
+
+- `HONKSEC_SCAN_WINDOW` (default empty): optional weekly vulnerability-scan window, format `Ddd HH:MM-Ddd HH:MM`, for example `Sun 01:00-Sun 05:00`. Read by BirdBrain, GooseEye, and the GooseWatch collector (the collector also accepts `SCANNER_WINDOW`). Empty means no window, so nothing is paused by schedule. A scan that is actually running can still pause scan-sensitive checks. An invalid value means no window and prints a warning. Times are evaluated in `HONKSEC_TZ`.

@@ -1,0 +1,191 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: gooseverify-audit (HonkSec / GooseVerify Identity & Remote-Access Core)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) identity and
+//!   remote-access posture drift classifier.
+//!
+//! Verification Invariants (discharged with ZERO axioms):
+//!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop.
+//!   - add_score_clamped: proved bounded in 0..=100.
+//!   - is_critical_exposure: proved exact against specs.critical_exposure.
+//!   - is_high_drift: proved exact against specs.high_drift.
+//!   - is_baseline_clean: proved exact against specs.baseline_clean.
+//!   - evaluate_severity: proved bounded in 0..=4.
+//!   - is_alertable: proved exact against specs.alertable.
+//! ============================================================================
+
+#![total]
+
+pub const SEV_INFO: u8 = 0;
+pub const SEV_LOW: u8 = 1;
+pub const SEV_MEDIUM: u8 = 2;
+pub const SEV_HIGH: u8 = 3;
+pub const SEV_CRITICAL: u8 = 4;
+
+/// Safely adds a score increment, clamping at 100 without overflow.
+pub fn add_score_clamped(cur: u8, delta: u8) -> u8
+    ensures { result ≤ 100 }
+{
+    if cur >= 100 {
+        100
+    } else if delta >= 100 - cur {
+        100
+    } else {
+        cur + delta
+    }
+}
+
+/// Critical exposure check: new admin, new public Funnel, or privilege escalation.
+pub fn is_critical_exposure(
+    new_admin_count: u32,
+    new_funnel_exposed: u32,
+    privilege_escalated: u8,
+) -> bool
+    ensures { result ≡ specs.critical_exposure new_admin_count new_funnel_exposed privilege_escalated }
+{
+    new_admin_count >= 1 || new_funnel_exposed >= 1 || privilege_escalated >= 1
+}
+
+/// High drift check: new API key, new Tailscale node, or new user account.
+pub fn is_high_drift(
+    new_api_key_count: u32,
+    new_tailscale_nodes: u32,
+    new_user_count: u32,
+) -> bool
+    ensures { result ≡ specs.high_drift new_api_key_count new_tailscale_nodes new_user_count }
+{
+    new_api_key_count >= 1 || new_tailscale_nodes >= 1 || new_user_count >= 1
+}
+
+/// Clean baseline suppression check.
+pub fn is_baseline_clean(
+    baseline_match: u8,
+    new_admin_count: u32,
+    new_user_count: u32,
+    new_api_key_count: u32,
+    new_tailscale_nodes: u32,
+    new_funnel_exposed: u32,
+    new_serve_changed: u32,
+    privilege_escalated: u8,
+) -> bool
+    ensures {
+        result ≡ specs.baseline_clean
+            baseline_match
+            new_admin_count
+            new_user_count
+            new_api_key_count
+            new_tailscale_nodes
+            new_funnel_exposed
+            new_serve_changed
+            privilege_escalated
+    }
+{
+    baseline_match >= 1
+        && new_admin_count == 0
+        && new_user_count == 0
+        && new_api_key_count == 0
+        && new_tailscale_nodes == 0
+        && new_funnel_exposed == 0
+        && new_serve_changed == 0
+        && privilege_escalated == 0
+}
+
+/// Deterministic bounded identity & remote-access risk score (0..=100).
+pub fn compute_identity_score(
+    baseline_match: u8,
+    new_admin_count: u32,
+    new_user_count: u32,
+    new_api_key_count: u32,
+    new_tailscale_nodes: u32,
+    new_funnel_exposed: u32,
+    new_serve_changed: u32,
+    privilege_escalated: u8,
+) -> u8
+    ensures { result ≤ 100 }
+{
+    if is_baseline_clean(
+        baseline_match,
+        new_admin_count,
+        new_user_count,
+        new_api_key_count,
+        new_tailscale_nodes,
+        new_funnel_exposed,
+        new_serve_changed,
+        privilege_escalated,
+    ) {
+        return 0;
+    }
+
+    let mut score: u8 = 0;
+    if new_admin_count >= 1 {
+        score = add_score_clamped(score, 90);
+    }
+    if privilege_escalated >= 1 {
+        score = add_score_clamped(score, 90);
+    }
+    if new_funnel_exposed >= 1 {
+        score = add_score_clamped(score, 85);
+    }
+    if new_api_key_count >= 1 {
+        score = add_score_clamped(score, 70);
+    }
+    if new_tailscale_nodes >= 1 {
+        score = add_score_clamped(score, 65);
+    }
+    if new_user_count >= 1 {
+        score = add_score_clamped(score, 60);
+    }
+    if new_serve_changed >= 1 {
+        score = add_score_clamped(score, 35);
+    }
+    score
+}
+
+/// Monotonic severity classifier (0..=4).
+pub fn evaluate_severity(
+    score: u8,
+    baseline_match: u8,
+    new_admin_count: u32,
+    new_user_count: u32,
+    new_api_key_count: u32,
+    new_tailscale_nodes: u32,
+    new_funnel_exposed: u32,
+    new_serve_changed: u32,
+    privilege_escalated: u8,
+) -> u8
+    ensures { result ≤ 4 }
+{
+    if is_baseline_clean(
+        baseline_match,
+        new_admin_count,
+        new_user_count,
+        new_api_key_count,
+        new_tailscale_nodes,
+        new_funnel_exposed,
+        new_serve_changed,
+        privilege_escalated,
+    ) {
+        return SEV_INFO;
+    }
+    if is_critical_exposure(new_admin_count, new_funnel_exposed, privilege_escalated) || score >= 85 {
+        return SEV_CRITICAL;
+    }
+    if is_high_drift(new_api_key_count, new_tailscale_nodes, new_user_count) || score >= 60 {
+        return SEV_HIGH;
+    }
+    if new_serve_changed >= 1 || score >= 30 {
+        return SEV_MEDIUM;
+    }
+    if score >= 10 {
+        return SEV_LOW;
+    }
+    SEV_INFO
+}
+
+/// Returns true iff severity >= MEDIUM (2).
+pub fn is_alertable(severity: u8) -> bool
+    ensures { result ≡ specs.alertable severity }
+{
+    severity >= SEV_MEDIUM
+}

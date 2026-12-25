@@ -1,0 +1,14 @@
+# =============================================================================
+# File: core/BUILD.bazel
+# Project: henhouse-audit (HonkSec / HenHouse Backup & Ransomware Watcher Core)
+# Purpose:
+#   Bazel library target for the formally verified #![total] backup &
+#   ransomware-integrity classifier (//core:henhouse_audit_core).
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "henhouse_audit_core",
+    visibility = ["//visibility:public"],
+)

@@ -1,0 +1,17 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: goosebeacon-audit (HonkSec / GooseBeacon Outbound C2 & Exfil Detector)
+# Purpose:
+#   Bazel Bzlmod root module definition for goosebeacon-audit. Points at a
+#   sibling Rattle checkout (../../../rattle/rattle) so both the formally
+#   verified #![total] core (//core:goosebeacon_audit_core) and the CLI binary
+#   (//:goosebeacon_audit) build offline with zero network calls.
+# =============================================================================
+
+"""goosebeacon-audit: formally verified outbound C2, DNS tunneling/DGA, and exfiltration classifier in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../../rattle/rattle",
+)

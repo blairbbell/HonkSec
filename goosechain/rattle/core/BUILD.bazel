@@ -1,0 +1,17 @@
+# =============================================================================
+# File: core/BUILD.bazel
+# Project: goosechain-audit (HonkSec / GooseChain MITRE ATT&CK Kill-Chain Correlator)
+# Purpose:
+#   Bazel library target for the formally verified #![total] MITRE ATT&CK
+#   kill-chain state machine core (//core:goosechain_audit_core).
+#   Verifies core/src/lib.rt against the AnTT mathematical specifications in
+#   core/specs/Lib.antt and proofs in core/proofs/Lib.antt at compile time
+#   with zero axioms.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "goosechain_audit_core",
+    visibility = ["//visibility:public"],
+)

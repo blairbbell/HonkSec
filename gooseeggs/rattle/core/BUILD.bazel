@@ -1,0 +1,14 @@
+# =============================================================================
+# File: core/BUILD.bazel
+# Project: gooseeggs-audit (HonkSec / GooseEggs Asset & New-Device Watcher Core)
+# Purpose:
+#   Bazel library target for the formally verified #![total] asset classifier
+#   (//core:gooseeggs_audit_core) verified against AnTT zero-axiom specs.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "gooseeggs_audit_core",
+    visibility = ["//visibility:public"],
+)

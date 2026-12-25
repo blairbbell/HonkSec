@@ -1,0 +1,315 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: birdbrain-audit (HonkSec / BirdBrain Behavioral Fingerprinter Core)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) per-host behavioral
+//!   drift scorer and anti-poisoning suppression gate.
+//!
+//!   Compares a host's live 24-hour behavioral telemetry against its stored
+//!   baseline using deterministic bounded integer math:
+//!     - Unseen sensitive admin/management port probes (22, 23, 445, 3389, ...)
+//!     - Unseen internal LAN peers
+//!     - Unseen destination ports
+//!     - Unseen external ASNs
+//!     - Unseen queried DNS domains
+//!     - Off-hours active hour delta (24-bit activity bitmask difference)
+//!     - Robust volume ratio (live 24h events vs baseline median x 100)
+//!     - IoT / unknown device sensitivity weighting
+//!
+//!   Outputs:
+//!     - Deviation Score (0..=100, proved bounded & overflow-free)
+//!     - Classification (0..=4 -> LEARNING, NOMINAL, MINOR_DRIFT,
+//!       BEHAVIORAL_ANOMALY, SEVERE_DEVIATION)
+//!     - Severity (0..=4 -> INFO, LOW, MEDIUM, HIGH, CRITICAL)
+//!     - Suppress Eligible (proved exact against specs.suppress_eligible:
+//!       true ONLY when days_observed >= 7 AND baseline_frozen == 1 AND
+//!       classification == NOMINAL)
+//!     - Alertable Flag (proved exact against specs.alertable)
+//!     - Familiar-device admin-port probe gate (proved exact against
+//!       specs.admin_probe_alert): a FROZEN, familiar (not restricted/unknown)
+//!       device with complete learned admin-port history alerts only when it
+//!       reached or tried >= 3 distinct admin ports it never used while
+//!       learning, inside the short window, and GooseLane/GooseEye did not
+//!       already alert on it.
+//!
+//! Verification Invariants (all discharged with ZERO axioms):
+//!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop.
+//!   - add_score_clamped: proved bounded in 0..=100 without arithmetic wrap.
+//!   - compute_deviation_score: proved bounded in 0..=100.
+//!   - classify_host: proved bounded in 0..=4.
+//!   - evaluate_severity: proved bounded in 0..=4.
+//!   - is_learning_mode: proved exact against specs.in_learning_mode.
+//!   - is_suppress_eligible: proved exact against specs.suppress_eligible.
+//!   - is_alertable: proved exact against specs.alertable.
+//! ============================================================================
+
+#![total]
+
+/// Verified behavioral classification codes (proved bounded in 0..=4).
+pub const CLASS_LEARNING: u8 = 0;
+pub const CLASS_NOMINAL: u8 = 1;
+pub const CLASS_MINOR_DRIFT: u8 = 2;
+pub const CLASS_BEHAVIORAL_ANOMALY: u8 = 3;
+pub const CLASS_SEVERE_DEVIATION: u8 = 4;
+
+/// Verified severity codes (proved bounded in 0..=4).
+pub const SEV_INFO: u8 = 0;
+pub const SEV_LOW: u8 = 1;
+pub const SEV_MEDIUM: u8 = 2;
+pub const SEV_HIGH: u8 = 3;
+pub const SEV_CRITICAL: u8 = 4;
+
+/// Minimum days of observation required before a baseline is eligible to
+/// down-weight downstream sensor alerts.
+pub const MIN_MATURITY_DAYS: u32 = 7;
+
+/// Safely adds a score increment to a running deviation score, clamping at 100
+/// without any possibility of u8 overflow.
+/// Proved bounded in 0..=100.
+pub fn add_score_clamped(cur: u8, delta: u8) -> u8
+    ensures { result ≤ 100 }
+{
+    if cur >= 100 {
+        100
+    } else if delta >= 100 - cur {
+        100
+    } else {
+        cur + delta
+    }
+}
+
+/// Returns true iff the host is currently in its initial 7-day learning window
+/// (days_observed < 7, baseline not yet frozen, and zero unseen sensitive port
+/// probes). Sensitive port probes always bypass learning mode.
+/// Proved exact against specs.in_learning_mode.
+pub fn is_learning_mode(
+    days_observed: u32,
+    baseline_frozen: u8,
+    sensitive_port_probes: u32,
+) -> bool
+    ensures { result ≡ specs.in_learning_mode days_observed baseline_frozen sensitive_port_probes }
+{
+    days_observed < MIN_MATURITY_DAYS && baseline_frozen == 0 && sensitive_port_probes == 0
+}
+
+/// Computes the deterministic 0..=100 behavioral deviation score from a host's
+/// live 24-hour telemetry deltas relative to its stored baseline.
+/// Proved bounded in 0..=100 with zero overflow risk.
+pub fn compute_deviation_score(
+    is_iot_or_unknown: u8,
+    unseen_lan_peers: u32,
+    unseen_dst_ports: u32,
+    unseen_ext_asns: u32,
+    unseen_domains: u32,
+    off_hours_active_count: u32,
+    volume_ratio_x100: u32,
+    sensitive_port_probes: u32,
+) -> u8
+    ensures { result ≤ 100 }
+{
+    let mut score: u8 = 0;
+
+    // 1. Unseen internal admin/management port probes (highest weight).
+    let d_sens: u8 = if sensitive_port_probes >= 3 {
+        45
+    } else if sensitive_port_probes == 2 {
+        35
+    } else if sensitive_port_probes == 1 {
+        25
+    } else {
+        0
+    };
+    score = add_score_clamped(score, d_sens);
+
+    // 2. Unseen internal LAN peer connections (lateral movement indicator).
+    let d_peers: u8 = if unseen_lan_peers >= 5 {
+        25
+    } else if unseen_lan_peers >= 3 {
+        18
+    } else if unseen_lan_peers >= 1 {
+        10
+    } else {
+        0
+    };
+    score = add_score_clamped(score, d_peers);
+
+    // 3. Unseen destination ports.
+    let d_ports: u8 = if unseen_dst_ports >= 8 {
+        20
+    } else if unseen_dst_ports >= 4 {
+        12
+    } else if unseen_dst_ports >= 1 {
+        6
+    } else {
+        0
+    };
+    score = add_score_clamped(score, d_ports);
+
+    // 4. Unseen external ASNs (novel outbound footprint).
+    let d_asns: u8 = if unseen_ext_asns >= 5 {
+        20
+    } else if unseen_ext_asns >= 2 {
+        12
+    } else if unseen_ext_asns >= 1 {
+        6
+    } else {
+        0
+    };
+    score = add_score_clamped(score, d_asns);
+
+    // 5. Unseen queried DNS domains (new service or C2/exfil signal).
+    let d_doms: u8 = if unseen_domains >= 20 {
+        15
+    } else if unseen_domains >= 8 {
+        8
+    } else if unseen_domains >= 3 {
+        4
+    } else {
+        0
+    };
+    score = add_score_clamped(score, d_doms);
+
+    // 6. Off-hours activity relative to the host's 24-hour baseline bitmask.
+    let d_hours: u8 = if off_hours_active_count >= 6 {
+        20
+    } else if off_hours_active_count >= 3 {
+        12
+    } else if off_hours_active_count >= 1 {
+        6
+    } else {
+        0
+    };
+    score = add_score_clamped(score, d_hours);
+
+    // 7. Volume spike relative to baseline median (x100 fixed-point ratio).
+    let d_vol: u8 = if volume_ratio_x100 >= 500 {
+        18
+    } else if volume_ratio_x100 >= 300 {
+        10
+    } else if volume_ratio_x100 >= 200 {
+        5
+    } else {
+        0
+    };
+    score = add_score_clamped(score, d_vol);
+
+    // 8. Tighter sensitivity for IoT or unknown devices showing any drift.
+    if is_iot_or_unknown >= 1 && score > 0 {
+        score = add_score_clamped(score, 10);
+    }
+
+    score
+}
+
+/// Classifies a host into one of 5 deterministic behavioral states (0..=4).
+/// During the initial 7-day learning window (days_observed < 7 and unfrozen),
+/// hosts without sensitive port probes classify as CLASS_LEARNING so brand-new
+/// devices never spam CRITICAL alerts on day one.
+/// Proved bounded in 0..=4.
+pub fn classify_host(
+    days_observed: u32,
+    baseline_frozen: u8,
+    sensitive_port_probes: u32,
+    deviation_score: u8,
+) -> u8
+    ensures { result ≤ 4 }
+{
+    if is_learning_mode(days_observed, baseline_frozen, sensitive_port_probes) {
+        CLASS_LEARNING
+    } else if deviation_score >= 70 || sensitive_port_probes >= 2 {
+        CLASS_SEVERE_DEVIATION
+    } else if deviation_score >= 45 || sensitive_port_probes >= 1 {
+        CLASS_BEHAVIORAL_ANOMALY
+    } else if deviation_score >= 15 {
+        CLASS_MINOR_DRIFT
+    } else {
+        CLASS_NOMINAL
+    }
+}
+
+/// Maps a verified behavioral classification and score into a 0..=4 severity.
+/// Proved bounded in 0..=4.
+pub fn evaluate_severity(
+    classification: u8,
+    deviation_score: u8,
+    sensitive_port_probes: u32,
+) -> u8
+    ensures { result ≤ 4 }
+{
+    if classification == CLASS_SEVERE_DEVIATION {
+        if sensitive_port_probes >= 2 || deviation_score >= 85 {
+            SEV_CRITICAL
+        } else {
+            SEV_HIGH
+        }
+    } else if classification == CLASS_BEHAVIORAL_ANOMALY {
+        if deviation_score >= 60 || sensitive_port_probes >= 1 {
+            SEV_HIGH
+        } else {
+            SEV_MEDIUM
+        }
+    } else if classification == CLASS_MINOR_DRIFT {
+        SEV_LOW
+    } else {
+        SEV_INFO
+    }
+}
+
+/// Anti-poisoning suppression gate:
+/// Returns true ONLY when the host has at least 7 days of observation, its
+/// baseline is explicitly frozen (baseline_frozen >= 1), AND its current
+/// classification is CLASS_NOMINAL.
+/// Proved exact against specs.suppress_eligible.
+pub fn is_suppress_eligible(
+    days_observed: u32,
+    baseline_frozen: u8,
+    classification: u8,
+) -> bool
+    ensures { result ≡ specs.suppress_eligible days_observed baseline_frozen classification }
+{
+    days_observed >= MIN_MATURITY_DAYS && baseline_frozen >= 1 && classification == CLASS_NOMINAL
+}
+
+/// Returns true iff the classification represents an actionable behavioral
+/// anomaly (BEHAVIORAL_ANOMALY or SEVERE_DEVIATION).
+/// Proved exact against specs.alertable.
+pub fn is_alertable(classification: u8) -> bool
+    ensures { result ≡ specs.alertable classification }
+{
+    classification >= CLASS_BEHAVIORAL_ANOMALY
+}
+
+// ---------------------------------------------------------------------------
+// Familiar-device admin-port probe gate.
+// ---------------------------------------------------------------------------
+// A known, familiar LAN device probing several admin ports on internal
+// servers is not alerted by GooseLane (its admin alert targets restricted
+// devices only) or GooseEye (unknown devices). BirdBrain owns this
+// case. The existing scorer treats ONE unseen sensitive port as an anomaly, so
+// this gate is deliberately separate: it needs several (3+) distinct admin
+// ports that the device never used while learning.
+
+/// Minimum number of distinct never-learned admin ports inside the short
+/// window that counts as a probe. Normal administrative use rarely touches
+/// more than 1-2 distinct new admin ports within one hour, while a scan or
+/// lateral-movement sweep typically touches several.
+pub const ADMIN_PROBE_MIN_PORTS: u32 = 3;
+
+/// Returns true iff BirdBrain should raise the familiar-device admin-port
+/// probe alert. All inputs are 0/1 flags except new_admin_ports.
+/// Proved exact against specs.admin_probe_alert.
+pub fn is_admin_probe_alert(
+    baseline_frozen: u8,
+    familiar: u8,
+    history_ready: u8,
+    already_alerted: u8,
+    new_admin_ports: u32,
+) -> bool
+    ensures { result ≡ specs.admin_probe_alert baseline_frozen familiar history_ready already_alerted new_admin_ports }
+{
+    baseline_frozen >= 1
+        && familiar >= 1
+        && history_ready >= 1
+        && already_alerted == 0
+        && new_admin_ports >= ADMIN_PROBE_MIN_PORTS
+}

@@ -1,0 +1,38 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: gooseedge-audit (HonkSec / GooseEdge Perimeter & Attack-Surface Auditor)
+-- Purpose:
+--   Mathematical AnTT specifications for //core:gooseedge_audit_core.
+--   Defines the exact 8-bit perimeter & attack-surface signal bitmask and the
+--   actionable risk threshold predicate verified at compile time with zero axioms.
+--
+--   Bit layout of edge_flags_mask (guaranteed <= 255):
+--     bit 0 (1):   FLAG_WAN_PORT_FORWARD     (new/unexpected WAN port forward)
+--     bit 1 (2):   FLAG_SENSITIVE_PORT       (sensitive port: SSH/RDP/SMB/Docker/DB/admin)
+--     bit 2 (4):   FLAG_UPNP_LEASE           (unexpected UPnP port-mapping lease)
+--     bit 3 (8):   FLAG_CADDY_ROUTE_DRIFT    (new/changed reverse-proxy route or upstream)
+--     bit 4 (16):  FLAG_TLS_CERT_EXPIRING    (TLS certificate expired or nearing expiry)
+--     bit 5 (32):  FLAG_HOST_LISTENER_NEW    (new 0.0.0.0 or :: wildcard host listener)
+--     bit 6 (64):  FLAG_TAILSCALE_SERVE_DRIFT(new/changed Tailscale Serve endpoint)
+--     bit 7 (128): FLAG_TAILSCALE_FUNNEL_NEW (public Tailscale Funnel newly enabled)
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use leb
+from std.Bool use Bool, cond
+
+-- Exact 8-bit perimeter & attack-surface signal bitmask (guaranteed <= 255).
+abbrev pub edge_flags_mask : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+edge_flags_mask wan_pf sensitive upnp caddy_drift tls_exp listener ts_serve ts_funnel =
+    (cond wan_pf 1 0)
+    + (cond sensitive 2 0)
+    + (cond upnp 4 0)
+    + (cond caddy_drift 8 0)
+    + (cond tls_exp 16 0)
+    + (cond listener 32 0)
+    + (cond ts_serve 64 0)
+    + (cond ts_funnel 128 0)
+
+-- Actionable verdict: true iff risk level is HIGH (3) or CRITICAL (4).
+abbrev pub actionable : ℕ → Bool
+actionable risk = leb 3 risk

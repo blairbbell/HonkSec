@@ -1,0 +1,19 @@
+# =============================================================================
+# File: BUILD.bazel
+# Project: goosechain-audit (HonkSec / GooseChain MITRE ATT&CK Kill-Chain Correlator)
+# Purpose:
+#   Top-level Bazel build target for the goosechain-audit CLI binary.
+#   Compiles src/main.rt with -O3 optimizations linked against the formally
+#   verified //core:goosechain_audit_core library and the Rattle stdlib.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "goosechain_audit",
+    o3 = True,
+    deps = [
+        "//core:goosechain_audit_core",
+        "@rattle//library/std",
+    ],
+)

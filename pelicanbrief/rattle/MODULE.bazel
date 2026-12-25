@@ -1,0 +1,18 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: pelicanbrief-audit (HonkSec / PelicanBrief Daily Posture Core)
+# Purpose:
+#   Bazel Bzlmod root module definition for pelicanbrief-audit. Declares the
+#   local Rattle toolchain dependency so both the formally verified #![total]
+#   core (//core:pelicanbrief_audit_core) and the CLI binary
+#   (//:pelicanbrief-audit) build fully offline against the local Rattle
+#   checkout with zero network calls.
+# =============================================================================
+
+"""pelicanbrief-audit: formally verified daily security posture & threat-score grader in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../../rattle/rattle",
+)

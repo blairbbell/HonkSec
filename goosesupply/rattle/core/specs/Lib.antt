@@ -1,0 +1,41 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: goosesupply-audit (HonkSec / GooseSupply Container Supply-Chain Auditor)
+-- Purpose:
+--   Mathematical specifications in AnTT for //core:goosesupply_audit_core.
+--   Contracts in core/src/lib.rt reference these definitions via specs.<name>.
+--   Every proof is checked by the AnTT kernel at compile time with zero axioms.
+--
+-- Constants:
+--   Risk levels (0..=4):
+--     0=INFO, 1=LOW, 2=MEDIUM, 3=HIGH, 4=CRITICAL
+--   8-bit container supply-chain drift bitmask (sum <= 255):
+--     bit 0 (1):   FLAG_DIGEST_CHANGED       (pinned SHA256 image digest / ID changed)
+--     bit 1 (2):   FLAG_ENTRYPOINT_CMD_DRIFT (ENTRYPOINT or CMD changed since baseline)
+--     bit 2 (4):   FLAG_EXPOSED_PORTS_DRIFT  (new or altered ExposedPorts / published ports)
+--     bit 3 (8):   FLAG_ENV_KEYS_DRIFT       (new or altered env var KEY names, never values)
+--     bit 4 (16):  FLAG_REGISTRY_ORIGIN_DRIFT(registry/repo origin changed or untrusted)
+--     bit 5 (32):  FLAG_UNPINNED_LATEST_TAG  (mutable :latest or untagged ref without digest)
+--     bit 6 (64):  FLAG_ROOT_USER_DRIFT      (switched to root / UID 0 from non-root baseline)
+--     bit 7 (128): FLAG_KNOWN_UPDATE_WINDOW  (expected scheduled maintenance/updater window)
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use leb
+from std.Bool use Bool, cond
+
+-- Exact 8-bit supply-chain drift signal bitmask (guaranteed <= 255).
+abbrev pub supply_flags_mask : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+supply_flags_mask digest entrypoint ports env_keys registry unpinned root_user update_win =
+    (cond digest 1 0)
+    + (cond entrypoint 2 0)
+    + (cond ports 4 0)
+    + (cond env_keys 8 0)
+    + (cond registry 16 0)
+    + (cond unpinned 32 0)
+    + (cond root_user 64 0)
+    + (cond update_win 128 0)
+
+-- Actionable verdict: true iff risk level is HIGH (3) or CRITICAL (4).
+abbrev pub actionable : ℕ → Bool
+actionable risk = leb 3 risk

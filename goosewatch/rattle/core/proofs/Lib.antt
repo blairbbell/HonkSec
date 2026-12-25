@@ -1,0 +1,13 @@
+-- =============================================================================
+-- File: core/proofs/Lib.antt
+-- Project: honeypot-audit (Rattle UniFi Honeypot & Security Analyzer)
+-- Purpose:
+--   AnTT proof module for //core:honeypot_audit_core. All postconditions in
+--   core/src/lib.rt discharge automatically via Rattle auto tactic with
+--   zero axioms.
+-- =============================================================================
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

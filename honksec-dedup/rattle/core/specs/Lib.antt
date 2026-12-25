@@ -1,0 +1,28 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: honksec-dedup (HonkSec Repeat-Grouping Decision Core)
+-- Purpose:
+--   Formal AnTT specifications for //core:honksec_dedup_core.
+--   Proves that:
+--     1. The first occurrence of a behavior is ALWAYS kept (never grouped).
+--     2. HIGH (3) and CRITICAL (4) alerts are NEVER grouped.
+--     3. A severity increase (sev > prev_sev) ALWAYS starts a new alert.
+--     4. A different behavior or expired window ALWAYS starts a new alert.
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb
+from std.Bool use Bool, true, false, cond
+
+-- True iff an incoming alert may be grouped into an existing active repeat group.
+abbrev pub should_group : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+should_group sev prev_sev within_win same_beh is_first =
+  cond (leb 1 is_first)
+    false
+    (cond (leb 3 sev)
+      false
+      (cond (leb sev prev_sev)
+        (cond (leb 1 within_win)
+          (cond (leb 1 same_beh) true false)
+          false)
+        false))

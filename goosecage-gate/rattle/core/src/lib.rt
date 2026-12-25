@@ -1,0 +1,157 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: goosecage-gate (HonkSec / GooseCage Record-Only Blocking Trial Gate)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) eligibility gate
+//!   for the record-only blocking trial. Pure decision logic with ZERO network
+//!   or enforcement side effects.
+//!
+//!   Verdicts (proved bounded in 0..=2):
+//!     0 = ALERT_ONLY         (never block, not even one-click suggested)
+//!     1 = ONE_CLICK_SUGGEST  (human-confirmed GooseCage suggestion only)
+//!     2 = WOULD_BLOCK_TRIAL  (would qualify in shadow trial; record-only)
+//! ============================================================================
+
+#![total]
+
+pub const VERDICT_ALERT_ONLY: u8 = 0;
+pub const VERDICT_ONE_CLICK_SUGGEST: u8 = 1;
+pub const VERDICT_WOULD_BLOCK_TRIAL: u8 = 2;
+
+pub const MIN_MATURITY_DAYS: u32 = 7;
+
+/// Proved exact against specs.would_block_trial with zero axioms.
+pub fn is_would_block_trial(
+    is_protected: u8,
+    is_lan: u8,
+    honeypot_hit: u8,
+    indep_alerts: u32,
+    baseline_frozen: u8,
+    days_observed: u32,
+    data_fresh: u8,
+) -> bool
+    ensures {
+        result ≡ specs.would_block_trial
+            is_protected is_lan honeypot_hit indep_alerts baseline_frozen days_observed data_fresh
+    }
+{
+    if is_protected >= 1 {
+        false
+    } else if is_lan >= 1 {
+        if honeypot_hit >= 1 {
+            if indep_alerts >= 1 {
+                if baseline_frozen >= 1 {
+                    if days_observed >= MIN_MATURITY_DAYS {
+                        data_fresh >= 1
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+/// Proved exact against specs.missing_frozen_only with zero axioms.
+pub fn is_missing_frozen_only(
+    is_protected: u8,
+    is_lan: u8,
+    honeypot_hit: u8,
+    indep_alerts: u32,
+    baseline_frozen: u8,
+    days_observed: u32,
+    data_fresh: u8,
+) -> bool
+    ensures {
+        result ≡ specs.missing_frozen_only
+            is_protected is_lan honeypot_hit indep_alerts baseline_frozen days_observed data_fresh
+    }
+{
+    if is_protected >= 1 {
+        false
+    } else if is_lan >= 1 {
+        if honeypot_hit >= 1 {
+            if indep_alerts >= 1 {
+                if data_fresh >= 1 {
+                    if baseline_frozen >= 1 {
+                        days_observed < MIN_MATURITY_DAYS
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+/// Proved exact against specs.one_click_suggest with zero axioms.
+pub fn is_one_click_suggest(
+    is_protected: u8,
+    is_lan: u8,
+    honeypot_hit: u8,
+    indep_alerts: u32,
+    data_fresh: u8,
+) -> bool
+    ensures {
+        result ≡ specs.one_click_suggest
+            is_protected is_lan honeypot_hit indep_alerts data_fresh
+    }
+{
+    if is_protected >= 1 {
+        false
+    } else if is_lan >= 1 {
+        if data_fresh >= 1 {
+            if indep_alerts >= 2 {
+                true
+            } else if honeypot_hit >= 1 {
+                indep_alerts >= 1
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+/// Evaluates final trial verdict (proved bounded in 0..=2).
+pub fn evaluate_verdict(
+    is_protected: u8,
+    is_lan: u8,
+    honeypot_hit: u8,
+    indep_alerts: u32,
+    baseline_frozen: u8,
+    days_observed: u32,
+    data_fresh: u8,
+) -> u8
+    ensures { result ≤ 2 }
+{
+    if is_would_block_trial(
+        is_protected, is_lan, honeypot_hit, indep_alerts,
+        baseline_frozen, days_observed, data_fresh
+    ) {
+        VERDICT_WOULD_BLOCK_TRIAL
+    } else if is_one_click_suggest(is_protected, is_lan, honeypot_hit, indep_alerts, data_fresh) {
+        VERDICT_ONE_CLICK_SUGGEST
+    } else {
+        VERDICT_ALERT_ONLY
+    }
+}

@@ -1,0 +1,19 @@
+# =============================================================================
+# File: BUILD.bazel
+# Project: goosesentinel-audit (HonkSec / GooseSentinel Privilege & Persistence Watchdog)
+# Purpose:
+#   Top-level Bazel build target for the goosesentinel-audit CLI binary.
+#   Compiles src/main.rt with -O3 optimizations linked against the formally
+#   verified //core:goosesentinel_audit_core library and the Rattle stdlib.
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "goosesentinel_audit",
+    o3 = True,
+    deps = [
+        "//core:goosesentinel_audit_core",
+        "@rattle//library/std",
+    ],
+)
