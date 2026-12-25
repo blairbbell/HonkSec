@@ -600,13 +600,13 @@ def detect_unknown_device_probes(
     findings: list[dict] = []
     if not os.path.exists(GOOSEWATCH_DB_PATH):
         return findings
-    hour_bucket = now_ms // 3600000
     conn = sqlite3.connect(f"file:{GOOSEWATCH_DB_PATH}?mode=ro", uri=True, timeout=10)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
             """
-            SELECT src_ip, dst_ip, dst_port, kind, event_code, COUNT(*) AS n
+            SELECT src_ip, dst_ip, dst_port, kind, event_code, COUNT(*) AS n,
+                   MAX(ts_ms) AS last_ms
             FROM events
             WHERE source_tool = 'unifi' AND ts_ms >= ? AND src_ip != ''
             GROUP BY src_ip, dst_ip, dst_port, kind, event_code
@@ -625,16 +625,20 @@ def detect_unknown_device_probes(
         if src_ip in clients_by_ip:
             continue  # known device: handled by existing recon heuristics
         if dst_ip in HONEYPOT_IPS or str(r["kind"] or "") == "honeypot":
-            a = agg.setdefault((src_ip, "honeypot"), {"n": 0, "ports": set(), "dst": dst_ip})
+            a = agg.setdefault((src_ip, "honeypot"), {"n": 0, "ports": set(), "dst": dst_ip, "last_ms": 0})
         elif dst_ip in ADMIN_TARGET_IPS and dst_port in ADMIN_PROBE_PORTS:
-            a = agg.setdefault((src_ip, "admin"), {"n": 0, "ports": set(), "dst": dst_ip})
+            a = agg.setdefault((src_ip, "admin"), {"n": 0, "ports": set(), "dst": dst_ip, "last_ms": 0})
         else:
             continue
         a["n"] += int(r["n"] or 0)
+        a["last_ms"] = max(a["last_ms"], int(r["last_ms"] or 0))
         if dst_port:
             a["ports"].add(dst_port)
     for (src_ip, kind), a in sorted(agg.items()):
         ports = ",".join(str(x) for x in sorted(a["ports"])) or "n/a"
+        # Hour of the newest probe, not of this scan: one probe stays in the
+        # one-hour lookback across a clock hour and must not alert twice.
+        hour_bucket = a["last_ms"] // 3600000
         if kind == "honeypot":
             findings.append(_high_signal_event(
                 f"gooseeye:hs:unknown-honeypot:{src_ip}:{hour_bucket}", now_ms,
