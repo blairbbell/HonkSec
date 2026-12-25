@@ -120,6 +120,11 @@ SEV_TO_RISK_CODE = {
     "SUPPRESSED": 0,
 }
 
+# noise_reason honksec_dedup.py puts on events quieted by a BirdBrain NOMINAL
+# verdict. Unlike other known noise these are still correlated, so a second
+# plugin can corroborate them.
+NOMINAL_NOISE_REASON = "birdbrain-nominal"
+
 # Severity labels that warrant emitting a correlated GooseWatch incident.
 # LOW and SUPPRESSED are isolated single-tool noise and are intentionally suppressed.
 EMIT_SEVERITIES = {"MEDIUM", "HIGH", "CRITICAL"}
@@ -1001,10 +1006,10 @@ def downgrade_can_stay_quiet(
     rec: dict[str, Any] | None,
 ) -> bool:
     """
-    Decide whether a verdict that is LOWER than the stored one may be recorded
-    without an alert.
+    Decide whether a changed verdict that is not HIGHER than the stored one may be
+    recorded without an alert.
 
-    A drop is quiet only when all of these hold:
+    The change is quiet only when all of these hold:
       * the new tactic mask is a subset of the stored tactic mask, and
       * every tactic-setting, non-routine event now behind the verdict is in
         the stored tactic_event_ids.
@@ -1099,8 +1104,9 @@ def build_tactic_sources_text(rec: dict[str, Any], budget: int = 330) -> str:
 # -----------------------------------------------------------------------------
 def read_24h_events(window_hours: int) -> list[dict[str, Any]]:
     """
-    Read the last window_hours of non-noise, non-goosechain events from
-    GooseWatch SQLite using strictly read-only URI mode (?mode=ro).
+    Read the last window_hours of non-goosechain events from GooseWatch SQLite
+    using strictly read-only URI mode (?mode=ro). Known noise is left out, except
+    events quieted only because BirdBrain finds the device nominal.
     """
     if not EVENTS_DB_PATH.exists():
         raise FileNotFoundError(f"GooseWatch SQLite DB not found: {EVENTS_DB_PATH}")
@@ -1121,11 +1127,11 @@ def read_24h_events(window_hours: int) -> list[dict[str, Any]]:
                 raw_json
             FROM events
             WHERE ts_ms >= ?
-              AND known_noise = 0
+              AND (known_noise = 0 OR noise_reason = ?)
               AND source_tool != ?
             ORDER BY ts_ms ASC
             """,
-            (cutoff_ms, TOOL_ID),
+            (cutoff_ms, NOMINAL_NOISE_REASON, TOOL_ID),
         ).fetchall()
         return [dict(r) for r in rows]
     finally:
@@ -1877,15 +1883,16 @@ def main() -> int:
                 and prev.get("severity") == sig["severity"]
                 and prev.get("classification") == sig["classification"]
             )
-            # A verdict that only got LOWER than the stored one (for example an
-            # earlier CRITICAL that is now HIGH while the same rows are still in
-            # the window) is not a new incident. It is recorded quietly ONLY if
-            # no tactic was added and no new tactic-setting, non-routine event
-            # arrived (see downgrade_can_stay_quiet); otherwise it is emitted.
+            # A verdict that changed without getting higher than the stored one
+            # (an earlier CRITICAL that is now HIGH, or a HIGH that lost a tactic
+            # because old rows left the window) is not a new incident. It is
+            # recorded quietly ONLY if no tactic was added and no new
+            # tactic-setting, non-routine event arrived (see
+            # downgrade_can_stay_quiet); otherwise it is emitted.
             downgraded = (
                 isinstance(prev, dict)
                 and not unchanged
-                and SEVERITY_RANK.get(str(sev), 0) < SEVERITY_RANK.get(str(prev.get("severity")), 0)
+                and SEVERITY_RANK.get(str(sev), 0) <= SEVERITY_RANK.get(str(prev.get("severity")), 0)
                 and downgrade_can_stay_quiet(prev, v, entities.get(ent))
             )
             cur_ids = tactic_event_ids(entities.get(ent))
