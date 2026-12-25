@@ -124,16 +124,23 @@ def _mark_quieted(ev: dict[str, Any]) -> dict[str, Any]:
 
 
 def _outside_baseline(tool_id: str, ev: dict[str, Any], dev_key: str, vstore: Any) -> bool:
-    """True when the event names a LAN peer, port or site not in the device's frozen baseline."""
+    """
+    True unless the event names a LAN peer, port or site and all it names are in the
+    device's frozen baseline. An event that names none cannot be checked, so it alerts.
+    """
     checks: list[tuple[str, str]] = []
     if tool_id == "goosebeacon":
-        checks.append(("domain", _beacon_dest(ev)))
+        dest = _beacon_dest(ev)
+        if dest:
+            checks.append(("domain", dest))
     else:
         dst, port = str(ev.get("dst_ip") or "").strip(), int(ev.get("dst_port") or 0)
         if dst:
             checks.append(("lan_peer", dst))
         if port > 0:
             checks.append(("dst_port", str(port)))
+    if not checks:
+        return True
     ident = {"ip": str(ev.get("src_ip") or ""), "mac": str(ev.get("src_mac") or ""), "entity": dev_key}
     return any(
         vstore.lookup(**ident, behavior_type=kind, behavior_value=value).behavior_known is not True
@@ -171,7 +178,8 @@ def _phase2_columns(
             bb_frozen = 1 if dv.baseline_frozen else 0
             bb_stale = 1 if dv.stale else 0
             # A verdict can be older than the event, so it says nothing about a
-            # peer, port or site the device never used before: alert on those.
+            # peer, port or site the device never used before: alert on those, and
+            # on events that name nothing to check.
             if bb_verdict == 2 and _outside_baseline(tool_id, ev, dev_key, vstore):
                 is_protected = 1
         except Exception:
@@ -187,8 +195,16 @@ def extract_behavior_key(tool_id: str, ev: dict[str, Any]) -> tuple[str, str]:
     flags = str(ev.get("flags_csv") or "").strip().lower()
     noise = str(ev.get("noise_reason") or "").strip().lower()
     if tool_id == "goosesentinel" and code == "GOOSESENTINEL_SSH_AUTH_ANOMALY":
-        m_fail = re.search(r"failed=(\d+)", str(ev.get("message") or ""))
-        auth_kind = "accepted_only" if (m_fail and int(m_fail.group(1)) == 0) else "failed_auth"
+        # A login that succeeds alongside failures must not be grouped as a repeat
+        # of plain failures.
+        msg = str(ev.get("message") or "")
+        m_fail, m_ok = re.search(r"failed=(\d+)", msg), re.search(r"accepted=(\d+)", msg)
+        if m_fail and int(m_fail.group(1)) == 0:
+            auth_kind = "accepted_only"
+        elif m_ok and int(m_ok.group(1)) > 0:
+            auth_kind = "failed_and_accepted"
+        else:
+            auth_kind = "failed_auth"
         return src, f"{code}|{dst}|{auth_kind}"
     if tool_id == "goosebeacon":
         # dst_ip is only a sample address: one CDN-hosted site answers from many

@@ -194,6 +194,8 @@ class TestHonkSecDedupPhase2(unittest.TestCase):
             # 7. Stale frozen nominal + MEDIUM -> NEVER quieted
             {"event_id": "e7", "ts_ms": now_ms + 6, "severity": "MEDIUM", "risk_code": 2, "src_ip": "192.0.2.147", "event_code": "routine_chatter", "title": "Stale"},
         ]
+        for ev in events:
+            ev["dst_ip"] = "192.0.2.1"  # in the baseline, so each event tests only its own rule
 
         with tempfile.TemporaryDirectory() as td:
             rdb = os.path.join(td, "repeats.db")

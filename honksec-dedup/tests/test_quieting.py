@@ -68,7 +68,7 @@ class NominalQuieting(unittest.TestCase):
         self.db = str(Path(tempfile.mkdtemp(dir=TMP)) / "repeats.db")
 
     def group(self, tool: str, *events: dict, **kw):
-        base = {"ts_ms": NOW, "src_ip": DEVICE, "risk_code": 2, "event_code": "X"}
+        base = {"ts_ms": NOW, "src_ip": DEVICE, "dst_ip": "192.0.2.10", "risk_code": 2, "event_code": "X"}
         return dedup.group_events(tool, [{**base, **e} for e in events], repeats_db=self.db, verdict_store=store(**kw))
 
     def test_quieted_once_as_known_noise(self) -> None:
@@ -92,6 +92,10 @@ class NominalQuieting(unittest.TestCase):
             ("gooseeye", {"dst_ip": "192.0.2.10", "dst_port": 22}, 1),
             ("goosebeacon", site("known.example"), 0),
             ("goosebeacon", site("new.example"), 1),
+            # Nothing to check against the baseline.
+            ("gooseeye", {"dst_ip": "", "dst_port": 0}, 1),
+            ("gooselane", {"dst_ip": None}, 1),
+            ("goosebeacon", {"dst_port": 443}, 1),
         ):
             _, stats = self.group(tool, {"event_id": "a", **event})
             self.assertEqual(stats["kept"], alerts, (tool, event))
@@ -105,6 +109,19 @@ class NominalQuieting(unittest.TestCase):
             kept, stats = self.group(tool, {"event_id": tool, **event}, **kw)
             self.assertEqual(stats["kept"], 1, (tool, event, kw))
             self.assertNotIn("known_noise", kept[0])
+
+
+class SshAuthRepeats(unittest.TestCase):
+    def test_grouped_by_auth_kind(self) -> None:
+        def ev(eid: int, failed: int, accepted: int) -> dict:
+            return {"event_id": str(eid), "ts_ms": NOW + eid, "src_ip": DEVICE, "dst_ip": "192.0.2.10", "risk_code": 2,
+                    "event_key": "GOOSESENTINEL_SSH_AUTH_ANOMALY", "message": f"failed={failed}, accepted={accepted}"}
+
+        kept, _ = dedup.group_events(
+            "goosesentinel", [ev(1, 2, 0), ev(2, 4, 0), ev(3, 2, 1), ev(4, 1, 2), ev(5, 0, 1), ev(6, 0, 3)],
+            repeats_db=str(TMP / "ssh-repeats.db"), enable_phase2=False,
+        )
+        self.assertEqual([e["event_id"] for e in kept], ["1", "3", "5"])
 
 
 class BeaconRepeats(unittest.TestCase):
