@@ -194,6 +194,8 @@ class TestHonkSecDedupPhase2(unittest.TestCase):
             # 7. Stale frozen nominal + MEDIUM -> NEVER quieted
             {"event_id": "e7", "ts_ms": now_ms + 6, "severity": "MEDIUM", "risk_code": 2, "src_ip": "192.0.2.147", "event_code": "routine_chatter", "title": "Stale"},
         ]
+        for ev in events:
+            ev["dst_ip"] = "192.0.2.1"  # in the baseline, so each event tests only its own rule
 
         with tempfile.TemporaryDirectory() as td:
             rdb = os.path.join(td, "repeats.db")
@@ -202,8 +204,10 @@ class TestHonkSecDedupPhase2(unittest.TestCase):
             )
             kept_ids = [e["event_id"] for e in kept]
             self.assertEqual(stats["quieted_nominal"], 1)
-            self.assertEqual(stats["kept"], 6)
-            self.assertNotIn("e1", kept_ids)
+            self.assertEqual(stats["kept"], 6)  # events that alert
+            # e1 is still sent, but only as known noise that GooseChain can corroborate
+            e1 = next(e for e in kept if e["event_id"] == "e1")
+            self.assertEqual((e1["known_noise"], e1["noise_reason"], e1["actionable"]), (1, "birdbrain-nominal", 0))
             for must_keep in ("e2", "e3", "e4", "e5", "e6", "e7"):
                 self.assertIn(must_keep, kept_ids)
 
