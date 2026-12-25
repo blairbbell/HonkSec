@@ -1426,7 +1426,7 @@ def enrich_passive_outbound_destinations(
     try:
         rows = con.execute(
             """
-            SELECT src_ip, dst_ip, risk_code, flags_csv, known_noise
+            SELECT src_ip, dst_ip, risk_code, flags_csv, known_noise, noise_reason
             FROM events
             WHERE ts_ms >= ?
               AND source_tool = 'goosebeacon'
@@ -1442,7 +1442,9 @@ def enrich_passive_outbound_destinations(
     suspicious_tlds = (".ru", ".cn", ".tk", ".top", ".xyz", ".pw", ".cc", ".su", ".onion")
     dest_agg: dict[str, dict] = {}
     for r in rows:
-        if int(r["known_noise"] or 0) == 1:
+        # Events quieted only because BirdBrain finds the device nominal
+        # (honksec_dedup.py) still count toward destination reputation.
+        if int(r["known_noise"] or 0) == 1 and r["noise_reason"] != "birdbrain-nominal":
             continue
         dest = str(r["dst_ip"] or "").strip().lower()
         src_ip = str(r["src_ip"] or "").strip()
