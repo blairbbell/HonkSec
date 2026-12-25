@@ -190,7 +190,7 @@ Rejected writes receive `HTTP 403` with a JSON error, and the client IP and reas
 
 ## Web UI
 
-A single self-contained page (inline CSS, SVG, and JavaScript; no CDNs, fonts, or external requests) with a neon synthwave palette, retro horizon grid, and custom goose, pelican, and Godzilla artwork. It offers KPI tiles, status pills for the last sync, scanner, and CrowdSec state, instant FTS5 search, filters for event kind, risk, VLAN, port, and time range, Top Scanners and Top Ports panels, expandable raw event JSON, and one-click suppression rules.
+A single self-contained page (inline CSS, SVG, and JavaScript; no CDNs, fonts, or external requests) with a neon synthwave palette, retro horizon grid, and custom goose, pelican, and Godzilla artwork. A **Needs Attention** panel at the top groups open HIGH and CRITICAL alerts by device. Each card says which tools agree, how the device compares with its BirdBrain baseline (or that the baseline is still being learned), and whether the alert is new or recurring for that device. It only reads existing scores and does not change scoring or suppression. The page also offers KPI tiles, status pills for the last sync, scanner, and CrowdSec state, instant FTS5 search, filters for event kind, risk, VLAN, port, and time range, Top Scanners and Top Ports panels, expandable raw event JSON, and one-click suppression rules.
 
 ### API
 
@@ -198,6 +198,7 @@ A single self-contained page (inline CSS, SVG, and JavaScript; no CDNs, fonts, o
 | --- | --- |
 | `GET /api/summary` | KPI counts, sync status, scanner/CrowdSec state, VLAN list |
 | `GET /api/events` | Search and filter (`q`, `kind`, `risk`, `vlan`, `port`, `range`, `hide_noise`, `crowdsec_only`, `limit`, `offset`) |
+| `GET /api/attention` | Open HIGH/CRITICAL alerts grouped by device, with which tools agree and how the device compares with its normal (`range`, `source_tool`) |
 | `GET /api/scanners` | Top scanning devices and top probed ports |
 | `GET /api/suppressions` | List suppression rules |
 | `POST /api/suppressions` | Create a suppression rule and re-score via Rattle (admin write protection applies) |

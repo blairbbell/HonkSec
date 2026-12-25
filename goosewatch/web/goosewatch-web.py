@@ -21,6 +21,7 @@ Outputs:
   - HTTP server listening strictly on LAN IP (192.0.2.33:8095):
       GET  /                       Self-contained cyberpunk/retrowave SPA
       GET  /api/summary            KPI counts, sync status, Greenbone/CrowdSec pills
+      GET  /api/attention          Open HIGH/CRITICAL alerts by device, compared with its normal
       GET  /api/events             FTS5 full-text search & multi-filter event query
       GET  /api/scanners           Top scanning devices & top probed ports
       GET  /api/suppressions       List user-defined noise suppression rules
@@ -400,6 +401,220 @@ def format_ts_local(ts_ms: int) -> str:
     if not ts_ms:
         return "-"
     return datetime.datetime.fromtimestamp(ts_ms / 1000.0, tz=LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+DAY_MS = 86400 * 1000
+BIRDBRAIN_LEARNING_DAYS = 7
+BIRDBRAIN_STALE_MS = 6 * 3600 * 1000  # same limit as birdbrain_verdict.py
+ATTENTION_MAX_DEVICES = 24
+# These tools rewrite one event row in place, so the archive cannot say when a signal began.
+NO_HISTORY_TOOLS = {"goosechain", "flockwatch"}
+
+
+def _is_external(ip: str, wan_inbound: bool) -> bool:
+    """True for a source outside the LAN, which can never have a BirdBrain baseline."""
+    if wan_inbound:
+        return True
+    try:
+        return ipaddress.ip_address(ip).is_global
+    except ValueError:
+        return False
+
+
+def _source_key(r: sqlite3.Row) -> tuple[str, str]:
+    """Identify an event's source by the first identity it carries."""
+    col = next(
+        (c for c in ("src_ip", "src_mac", "src_device", "src_name", "src_hostname") if r[c]),
+        "source_tool",
+    )
+    return col, r[col]
+
+
+def _baseline_note(profile: dict[str, Any] | None, now_ms: int) -> tuple[bool, str]:
+    """Describe a LAN device's BirdBrain state as (notable, text)."""
+    if profile is None:
+        return False, "BirdBrain has no baseline for this device, so its normal behavior is unknown"
+    if not int(profile.get("baseline_frozen") or 0):
+        day = min(max(1, int(profile.get("days_observed") or 1)), BIRDBRAIN_LEARNING_DAYS)
+        return False, (
+            f"BirdBrain is still learning what is normal here (day {day} of {BIRDBRAIN_LEARNING_DAYS})"
+        )
+    if now_ms - int(profile.get("last_evaluated_ms") or 0) > BIRDBRAIN_STALE_MS:
+        return False, "BirdBrain has not checked this device recently"
+    cls = str(profile.get("live_classification") or "").upper()
+    score = int(profile.get("live_deviation_score") or 0)
+    if cls in ("BEHAVIORAL_ANOMALY", "SEVERE_DEVIATION"):
+        return True, f"Behaving differently from its learned baseline (score {score}/100)"
+    if cls == "MINOR_DRIFT":
+        return False, f"Slightly off its learned baseline (score {score}/100)"
+    if cls == "NOMINAL":
+        return False, "Its overall behavior matches its learned baseline"
+    return False, "BirdBrain has no current verdict for this device"
+
+
+def _agreement_note(chain_json: str | None, tools: set[str]) -> str:
+    """Say which tools back each other up, preferring GooseChain's own correlation."""
+    try:
+        chain = json.loads(chain_json or "{}")
+        verdict = chain.get("verdict") or {}
+        chain_tools = sorted({str(t) for t in chain.get("tools") or []} - {"goosechain"})
+        phases = int(verdict.get("phase_count") or 0)
+    except (ValueError, TypeError, AttributeError):
+        chain_tools, phases = [], 0
+    if len(chain_tools) >= 2:
+        stage = f" across {phases} attack stages" if phases >= 2 else ""
+        return f"{len(chain_tools)} tools linked by GooseChain{stage}: {', '.join(chain_tools)}"
+    others = sorted(tools - {"goosechain"})
+    if len(others) >= 2:
+        return f"Flagged separately by {len(others)} tools: {', '.join(others)}"
+    return ""
+
+
+def build_attention(conn: sqlite3.Connection, cutoff_ms: int, source_tool: str = "all") -> dict[str, Any]:
+    """
+    Group open (actionable, un-suppressed) HIGH/CRITICAL events by device and say how
+    each compares with normal: BirdBrain's baseline when there is one, plus whether the
+    device already had the same kind of HIGH/CRITICAL alert in the last 7 days.
+    Read-only: scoring and suppression are untouched.
+    """
+    now_ms = int(time.time() * 1000)
+    scope = "ts_ms >= ?"
+    params: list[Any] = [cutoff_ms]
+    if source_tool and source_tool != "all":
+        scope += " AND source_tool = ?"
+        params.append(source_tool)
+    # The unary + keeps SQLite on idx_events_risk: HIGH/CRITICAL rows are few, while the
+    # time and actionable indexes would walk most of a large archive.
+    open_sql = "risk_code >= 3 AND +actionable = 1 AND +known_noise = 0 AND +ts_ms >= ?"
+    if len(params) > 1:
+        open_sql += " AND +source_tool = ?"
+    total = conn.execute(f"SELECT COUNT(*) FROM events WHERE {scope}", params).fetchone()[0]
+    counts = conn.execute(
+        f"SELECT COALESCE(SUM(risk_code >= 4), 0), COALESCE(SUM(risk_code = 3), 0) FROM events WHERE {open_sql}",
+        params,
+    ).fetchone()
+    critical, high = int(counts[0]), int(counts[1])
+
+    # Read row by row in index order: only the per-device summaries stay in memory.
+    rows = conn.execute(
+        f"""
+        SELECT ts_ms, source_tool, event_code, title, risk_code, src_ip, src_mac, src_name,
+               src_hostname, src_network, src_device, wan_inbound, crowdsec_blocked,
+               CASE WHEN source_tool = 'goosechain' THEN raw_json END AS chain_json
+        FROM events WHERE {open_sql}
+        ORDER BY risk_code DESC, ts_ms DESC
+        """,
+        params,
+    )
+
+    devices: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in rows:
+        risk = min(4, int(r["risk_code"]))
+        dev = devices.setdefault(_source_key(r), {
+            "name": r["src_name"] or r["src_hostname"] or r["src_device"] or r["src_ip"] or r["src_mac"] or r["source_tool"],
+            "src_ip": r["src_ip"] or "",
+            "network": r["src_network"] or "",
+            # src_device is not in the FTS index, so fall back to the signal code.
+            "search": r["src_ip"] or r["src_mac"] or r["src_name"] or r["src_hostname"] or r["event_code"] or "",
+            "risk_code": risk,
+            "risk_label": "CRITICAL" if risk == 4 else "HIGH",
+            "last_ms": 0,
+            "external": _is_external(r["src_ip"] or "", bool(r["wan_inbound"])),
+            "all_blocked": True,
+            "chain_json": None,
+            "signals": {},
+        })
+        dev["last_ms"] = max(dev["last_ms"], int(r["ts_ms"]))
+        dev["all_blocked"] = dev["all_blocked"] and bool(r["crowdsec_blocked"])
+        dev["chain_json"] = dev["chain_json"] or r["chain_json"]
+        code = r["event_code"] or ""
+        sig = dev["signals"].setdefault((r["source_tool"], code or r["title"]), {
+            "source_tool": r["source_tool"],
+            "event_code": code,
+            "title": r["title"] or code or "Alert",
+            "risk_label": "CRITICAL" if risk == 4 else "HIGH",
+            "count": 0,
+            "history": "",
+        })
+        sig["count"] += 1
+
+    profiles: dict[str, dict[str, Any]] = {}
+    for p in conn.execute(
+        "SELECT host_ip, days_observed, baseline_frozen, last_evaluated_ms, live_classification, live_deviation_score "
+        "FROM birdbrain_profiles"
+    ):
+        profiles[p["host_ip"]] = dict(p)
+    oldest = conn.execute("SELECT MIN(ts_ms) FROM events").fetchone()[0] or now_ms
+    archive_days = max(0, (now_ms - int(oldest)) // DAY_MS)
+
+    # Outside addresses are mostly blocked perimeter traffic and can number in the hundreds.
+    # Rank them after LAN devices of the same severity so they cannot push one off the list.
+    ranked = sorted(
+        devices.items(),
+        key=lambda kv: (-kv[1]["risk_code"], kv[1]["external"], -kv[1]["last_ms"]),
+    )[:ATTENTION_MAX_DEVICES]
+
+    # One bounded pass for every device: which kinds of alert it had, and on which days.
+    week_ago = now_ms - 7 * DAY_MS
+    history: dict[tuple[Any, ...], set[int]] = {}
+    for h in conn.execute(
+        """
+        SELECT DISTINCT src_ip, src_mac, src_device, src_name, src_hostname, source_tool, event_code,
+               (? - ts_ms) / ? AS days_ago
+        FROM events WHERE risk_code >= 3 AND +ts_ms > ?
+        """,
+        (now_ms, DAY_MS, week_ago),
+    ):
+        history.setdefault((*_source_key(h), h["source_tool"], h["event_code"] or ""), set()).add(h["days_ago"])
+
+    out = []
+    for (col, value), dev in ranked:
+        why = []
+        agreement = _agreement_note(dev.pop("chain_json"), {s["source_tool"] for s in dev["signals"].values()})
+        if agreement:
+            why.append({"notable": True, "text": agreement})
+        external = dev["external"]
+        if external:
+            why.append({"notable": False, "text": "Outside address, so there is no baseline to compare with"})
+        elif col == "src_ip":
+            notable, text = _baseline_note(profiles.get(value), now_ms)
+            why.append({"notable": notable, "text": text})
+            drift = [d[0] for d in conn.execute(
+                "SELECT detail FROM birdbrain_drift_candidates WHERE host_ip = ? AND status = 'pending' "
+                "AND detail != '' ORDER BY last_seen_ms DESC LIMIT 2",
+                (value,),
+            ).fetchall()]
+            why.extend({"notable": True, "text": f"Unreviewed change: {t}"} for t in drift)
+
+        new_titles = []
+        for sig in dev["signals"].values():
+            days = history.get((col, value, sig["source_tool"], sig["event_code"]))
+            if not days or not sig["event_code"] or sig["source_tool"] in NO_HISTORY_TOOLS:
+                continue
+            if max(days) > 0:
+                sig["history"] = f"seen on {len(days)} of the last 7 days"
+            else:
+                sig["history"] = "only in the last 24h"
+                if archive_days >= 7 and not external:
+                    new_titles.append(sig["title"])
+        if new_titles:
+            extra = f" (and {len(new_titles) - 1} more)" if len(new_titles) > 1 else ""
+            why.append({"notable": True, "text": f"New for this device: {new_titles[0]}{extra}"})
+        if dev.pop("all_blocked"):
+            why.append({"notable": False, "text": "CrowdSec already blocks this source"})
+        dev["why"] = why
+        dev["signals"] = list(dev["signals"].values())
+        out.append(dev)
+    # Within one severity, corroborated or out-of-character sources come first, then LAN before outside.
+    out.sort(key=lambda d: (-d["risk_code"], not any(w["notable"] for w in d["why"]), d["external"], -d["last_ms"]))
+    return {
+        "now_ms": now_ms,
+        "critical": critical,
+        "high": high,
+        "other_events": max(0, int(total) - critical - high),
+        "device_count": len(devices),
+        "devices": out,
+    }
 
 
 def reclassify_rows_with_rattle(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> int:
@@ -871,6 +1086,43 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .b-CS       { background: rgba(57, 255, 20, 0.16);  color: var(--kaiju-green); border: 1px solid var(--kaiju-green); box-shadow: 0 0 8px rgba(57, 255, 20, 0.3); }
   .b-GB       { background: rgba(157, 78, 221, 0.22); color: #e0b3ff; border: 1px solid var(--purple); }
   .b-KIND     { background: rgba(255, 255, 255, 0.06); color: #e5dcff; border: 1px solid rgba(255, 255, 255, 0.18); }
+
+  /* Event stream: serious un-suppressed alerts stand out, routine rows recede */
+  tr.ev-alert-4 td { background: rgba(255, 42, 133, 0.11); }
+  tr.ev-alert-3 td { background: rgba(255, 107, 53, 0.08); }
+  tr.ev-alert-4 td:first-child { box-shadow: inset 4px 0 0 var(--magenta); }
+  tr.ev-alert-3 td:first-child { box-shadow: inset 4px 0 0 var(--high-orange); }
+  tr.ev-quiet td { opacity: 0.72; }
+  tr.ev-quiet:hover td { opacity: 1; }
+
+  /* Needs Attention panel */
+  .att-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 12px; align-items: start; }
+  .att-card {
+    background: var(--bg-panel-2);
+    border: 1px solid var(--border-neon);
+    border-left: 4px solid var(--high-orange);
+    border-radius: 10px;
+    padding: 12px 14px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .att-card.att-4 { border-left-color: var(--magenta); }
+  .att-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .att-name { font-size: 15px; font-weight: 700; }
+  .att-when { margin-left: auto; white-space: nowrap; }
+  .att-title { margin-top: 8px; font-size: 13px; font-weight: 600; }
+  .att-why { list-style: none; margin: 8px 0 0; padding: 0; font-size: 12px; }
+  .att-why li { padding: 2px 0 2px 16px; position: relative; color: var(--text-dim); }
+  .att-why li::before { content: "\2022"; position: absolute; left: 4px; }
+  .att-why li.notable { color: #ffd166; }
+  .att-why li.notable::before { content: "!"; font-weight: 800; }
+  .att-sigs { margin-top: 8px; border-top: 1px solid rgba(157, 78, 221, 0.25); padding-top: 6px; }
+  .att-sig { display: flex; gap: 8px; align-items: baseline; font-size: 12px; padding: 3px 0; }
+  .att-sig-txt { flex: 1; min-width: 0; }
+  .att-foot { margin-top: 8px; }
+  .att-stale { margin-bottom: 10px; font-size: 12px; color: #ffd166; }
+  .att-clear { font-size: 13px; }
+  .att-clear strong { color: var(--kaiju-green); }
 
   /* Event Detail Drawer */
   .drawer-row td {
@@ -2187,6 +2439,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
 
   <div id="view-security">
+  <!-- NEEDS ATTENTION: un-suppressed HIGH / CRITICAL alerts grouped by device -->
+  <section class="panel" id="attention-panel" aria-labelledby="attention-title">
+    <div class="panel-hdr">
+      <h2 class="panel-title" id="attention-title" style="margin:0;">Needs Attention</h2>
+      <span class="dim" id="attention-sub">Loading...</span>
+    </div>
+    <div id="attention-body"><div class="dim">Loading critical and high alerts...</div></div>
+  </section>
+
   <!-- HONKSEC // COMMANDER MODULE FEEDS -->
 <section class="panel feeds-panel">
   <div class="panel-head">
@@ -2372,7 +2633,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </section>
 
   <!-- EVENT STREAM TABLE -->
-  <section class="panel">
+  <section class="panel" id="event-stream-panel">
     <div class="panel-hdr">
       <div class="panel-title">Security Event Stream</div>
       <span class="dim" id="events-count-lbl">--</span>
@@ -2514,6 +2775,11 @@ document.addEventListener("click", function (e) {
     triggerGreenboneTargetedScan(d.gwIp || "", d.gwDry === "1");
   } else if (action === "cage-triage-refresh") {
     loadCageAndTriage();
+  } else if (action === "attention-events") {
+    showAttentionEvents(d.gwValue || "");
+  } else if (action === "attention-toggle") {
+    attShowAll = !attShowAll;
+    renderAttention();
   }
 });
 
@@ -2841,6 +3107,8 @@ async function loadFeeds() {
   const totalEvents = feeds.reduce((acc, f) => acc + Number(f.event_count || 0), 0);
   const totalAct = feeds.reduce((acc, f) => acc + Number(f.actionable_count || 0), 0);
   const onlineCount = feeds.filter(f => f.status === "ONLINE").length;
+  attStaleFeeds = feeds.filter(f => f.status !== "ONLINE").map(f => f.display_name || f.tool_id);
+  renderAttention();
   const chainFeed = feeds.find(f => f.tool_id === "goosechain");
   const chainSub = document.getElementById("chain-callout-sub");
   if (chainSub) {
@@ -2965,6 +3233,93 @@ async function loadSummary() {
   }
 }
 
+let attData = null;       // last /api/attention response
+let attError = "";        // set when the last load failed (never shown as "all clear")
+let attShowAll = false;
+let attStaleFeeds = [];   // modules not reporting, filled by loadFeeds()
+const ATT_COLLAPSED = 6;
+
+function attAgo(ms, nowMs) {
+  const min = Math.max(0, Math.round((nowMs - ms) / 60000));
+  if (min < 60) return min + "m ago";
+  if (min < 48 * 60) return Math.round(min / 60) + "h ago";
+  return Math.round(min / 1440) + "d ago";
+}
+
+async function loadAttention() {
+  const rng = document.getElementById("f-range").value;
+  try {
+    attData = await apiGet("/api/attention?range=" + encodeURIComponent(rng) + "&source_tool=" + encodeURIComponent(activeTool));
+    attError = "";
+  } catch (err) {
+    attData = null;
+    attError = String(err);
+  }
+  renderAttention();
+}
+
+function renderAttention() {
+  const body = document.getElementById("attention-body");
+  const sub = document.getElementById("attention-sub");
+  if (attError) {
+    sub.textContent = "Unavailable";
+    body.innerHTML = '<div class="dim">Could not load alerts (' + esc(attError) + '). Check the event stream below.</div>';
+    return;
+  }
+  if (!attData) return;
+  const d = attData;
+  const devs = d.devices || [];
+  const rangeSel = document.getElementById("f-range");
+  const rangeTxt = rangeSel.options[rangeSel.selectedIndex].text.toLowerCase();
+  sub.textContent = rangeTxt + " · " + Number(d.critical || 0).toLocaleString() + " critical, "
+    + Number(d.high || 0).toLocaleString() + " high · " + Number(d.other_events || 0).toLocaleString() + " other events";
+  // A silent module can hide an alert, so say it before the cards.
+  const stale = attStaleFeeds.length
+    ? '<div class="att-stale"><strong>Not reporting</strong>, so this list may be incomplete: ' + esc(attStaleFeeds.join(", ")) + '</div>'
+    : '';
+  if (!devs.length) {
+    body.innerHTML = stale + '<div class="att-clear"><strong>No open critical or high alerts</strong> in this window.</div>';
+    return;
+  }
+  const shown = attShowAll ? devs : devs.slice(0, ATT_COLLAPSED);
+  const total = Number(d.device_count || devs.length);
+  let more = "";
+  if (devs.length > ATT_COLLAPSED) {
+    more = '<button type="button" class="secondary" data-gw-action="attention-toggle">'
+      + (attShowAll ? "Show fewer" : "Show " + (devs.length - ATT_COLLAPSED) + " more") + '</button> ';
+  }
+  if (total > devs.length) more += '<span class="dim">' + (total - devs.length) + ' more sources are only in the event stream.</span>';
+  body.innerHTML = stale + '<div class="att-grid">' + shown.map(a => {
+    const sigs = a.signals.slice(0, 4).map(g =>
+      '<div class="att-sig"><span class="badge b-' + esc(g.risk_label) + '">' + esc(g.risk_label) + '</span>'
+      + '<span class="att-sig-txt">' + esc(g.title) + ' <span class="dim">' + esc(g.source_tool)
+      + (g.history ? ' · ' + esc(g.history) : '') + '</span></span>'
+      + '<span class="mono dim">&times;' + Number(g.count).toLocaleString() + '</span></div>').join("");
+    const rest = a.signals.length > 4 ? '<div class="dim">+' + (a.signals.length - 4) + ' more kinds of alert</div>' : '';
+    return '<article class="att-card att-' + Number(a.risk_code) + '">'
+      + '<div class="att-head"><span class="badge b-' + esc(a.risk_label) + '">' + esc(a.risk_label) + '</span>'
+      + '<span class="att-name">' + esc(a.name) + '</span>'
+      + '<span class="dim mono">' + esc([a.src_ip !== a.name ? a.src_ip : "", a.network].filter(Boolean).join(" · ")) + '</span>'
+      + '<span class="dim att-when">' + esc(attAgo(a.last_ms, d.now_ms)) + '</span></div>'
+      + '<ul class="att-why">' + a.why.map(w => '<li class="' + (w.notable ? 'notable' : '') + '">' + esc(w.text) + '</li>').join("") + '</ul>'
+      + '<div class="att-sigs">' + sigs + rest + '</div>'
+      + '<div class="att-foot"><button type="button" class="secondary" data-gw-action="attention-events" data-gw-value="' + esc(a.search) + '">Show events</button></div>'
+      + '</article>';
+  }).join("") + '</div>' + (more ? '<div style="margin-top:10px;">' + more + '</div>' : '');
+}
+
+/** Filter the event stream to one source and bring it on screen. */
+async function showAttentionEvents(term) {
+  for (const id of ["f-kind", "f-risk", "f-vlan"]) document.getElementById(id).value = "all";
+  document.getElementById("f-port").value = "";
+  document.getElementById("f-cs-only").checked = false;
+  document.getElementById("f-q").value = term;
+  await loadEvents(0);
+  const nav = document.getElementById("gw-topnav");
+  const y = document.getElementById("event-stream-panel").getBoundingClientRect().top + window.scrollY;
+  window.scrollTo({ top: Math.max(0, y - (nav ? nav.getBoundingClientRect().height + 12 : 0)), behavior: "auto" });
+}
+
 async function loadScanners() {
   const rng = document.getElementById("f-range").value;
   const hideNoise = document.getElementById("f-hide-noise").checked ? "1" : "0";
@@ -3052,7 +3407,10 @@ async function loadEvents(offset) {
       badges += '<span class="dim mono">' + esc(ev.flags_csv) + '</span>';
     }
 
-    html += '<tr class="clickable" data-gw-action="toggle-drawer" data-gw-value="' + esc(ev.event_id) + '">'
+    const risk = Number(ev.risk_code || 0);
+    const rowCls = (risk >= 3 && ev.actionable && !ev.known_noise) ? " ev-alert-" + risk
+      : ((risk <= 1 || ev.known_noise) ? " ev-quiet" : "");
+    html += '<tr class="clickable' + rowCls + '" data-gw-action="toggle-drawer" data-gw-value="' + esc(ev.event_id) + '">'
       + '<td class="mono" style="white-space:nowrap">' + esc(ev.ts_local) + '</td>'
       + '<td><span class="badge b-' + esc(ev.risk_label) + '">' + esc(ev.risk_label) + '</span></td>'
       + '<td>' + toolBadgeHtml(ev.source_tool) + ' <span class="badge b-KIND">' + esc(ev.kind) + '</span></td>'
@@ -3273,7 +3631,7 @@ async function loadFlockWatch() {
 }
 
 async function loadAll() {
-  await Promise.all([loadFeeds(), loadFlockWatch(), loadSummary(), loadScanners(), loadEvents(0), loadRules()]);
+  await Promise.all([loadFeeds(), loadFlockWatch(), loadSummary(), loadAttention(), loadScanners(), loadEvents(0), loadRules()]);
 }
 
 loadAll();
@@ -4368,6 +4726,8 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                 self.handle_brief_detail_get(path[len("/api/briefs/"):])
             elif path == "/api/summary":
                 self.handle_summary(qs)
+            elif path == "/api/attention":
+                self.handle_attention(qs)
             elif path == "/api/events":
                 self.handle_events(qs)
             elif path == "/api/scanners":
@@ -6222,6 +6582,16 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+
+    def handle_attention(self, qs: dict[str, list[str]]) -> None:
+        """GET /api/attention: open HIGH/CRITICAL alerts grouped by device, compared with its normal."""
+        rng = (qs.get("range") or ["7d"])[0].strip().lower()
+        source_tool = (qs.get("source_tool") or ["all"])[0].strip().lower()
+        conn = get_db()
+        try:
+            self.send_json(build_attention(conn, range_to_cutoff_ms(rng), source_tool))
+        finally:
+            conn.close()
 
     def handle_entity_get(self, qs: dict[str, list[str]]) -> None:
         """GET /api/entity?q=<ip|mac|container|share|user> — Unified 16-plugin entity view."""
