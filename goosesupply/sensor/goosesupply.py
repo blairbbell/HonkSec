@@ -132,6 +132,20 @@ def save_state(state_path: Path, state: dict[str, Any]) -> None:
     os.replace(tmp_path, state_path)
 
 
+def save_baseline(
+    state_path: Path, state: dict[str, Any], containers: dict[str, dict[str, Any]], now_ms: int
+) -> None:
+    """Save the container baseline that the next run compares against."""
+    save_state(
+        state_path,
+        {
+            "initialized_at_ms": state.get("initialized_at_ms") or now_ms,
+            "updated_at_ms": now_ms,
+            "containers": containers,
+        },
+    )
+
+
 def is_known_update_window(override_flag: str = "") -> bool:
     """Return True if an explicit maintenance/updater window override is active."""
     val = (override_flag or os.environ.get("GOOSESUPPLY_UPDATE_WINDOW", "")).strip().lower()
@@ -584,7 +598,7 @@ def parse_args() -> argparse.Namespace:
         ),
         help="Path to local baseline JSON state file",
     )
-    ap.add_argument("--dry-run", action="store_true", help="Classify and print summary without POSTing")
+    ap.add_argument("--dry-run", action="store_true", help="Classify and print summary without POSTing or updating the baseline")
     return ap.parse_args()
 
 
@@ -614,6 +628,10 @@ def main() -> int:
             prev_containers, curr_containers, now_ms, update_win, args.host_ip, trusted
         )
     )
+
+    # The first run only records the baseline, so save it before anything can fail.
+    if first_run and not args.dry_run:
+        save_baseline(state_path, state, curr_containers, now_ms)
 
     verdicts = classify_via_rattle(candidates, args.rattle_bin, args.docker_ssh) if candidates else {}
     ingest_events: list[dict[str, Any]] = []
@@ -650,15 +668,6 @@ def main() -> int:
             }
         )
 
-    save_state(
-        state_path,
-        {
-            "initialized_at_ms": state.get("initialized_at_ms") or now_ms,
-            "updated_at_ms": now_ms,
-            "containers": curr_containers,
-        },
-    )
-
     total = len(curr_containers)
     running = sum(1 for c in curr_containers.values() if c["running"])
     unpinned_cnt = sum(1 for c in curr_containers.values() if c["unpinned_latest"])
@@ -679,6 +688,15 @@ def main() -> int:
         return 0
 
     resp = push_to_goosewatch(args.ingest_url, ingest_events, metadata)
+    # Save the new baseline only now that GooseWatch has the alerts, so a run that could not
+    # send them reports the same drift again. A container without a verdict was not reported,
+    # so it keeps its old baseline too.
+    unreported = {
+        c["details"]["container"] for c in candidates if "container" in c["details"] and c["id"] not in verdicts
+    }
+    baseline = {name: c for name, c in curr_containers.items() if name not in unreported}
+    baseline.update((name, prev_containers[name]) for name in unreported if name in prev_containers)
+    save_baseline(state_path, state, baseline, now_ms)
     print(
         f"[goosesupply] ok: containers={total} (running={running}, stopped={total - running}, "
         f"unpinned_latest={unpinned_cnt}) first_run={first_run} events={len(ingest_events)} resp={resp}"
