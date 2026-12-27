@@ -23,7 +23,7 @@
 2. **Passive Sensor (`goosetrap/sensor/goosetrap.py`):**
    - Zero third-party Python dependencies (pure stdlib).
    - Places clearly synthetic decoy honey-files (`.env.prod.bak`, `id_ed25519_backup.key`, `cloud_credentials.ini`) in dedicated non-repo directories.
-   - Polls decoys with `stat()` **only** (never reading file contents on routine checks), guaranteeing polling itself never bumps `atime`.
+   - Polls decoys with `stat()` **only** (never reading file contents on routine checks), guaranteeing polling itself never bumps `atime`. A decoy whose metadata changed is hashed once, and the access time left by that read becomes the new baseline, so it never counts as an access.
    - Passively inspects rolling 15-minute SSH and optional Docker container auth failure logs without capturing passwords or tokens.
    - Classifies every candidate through `goosetrap-audit --classify` and posts heartbeats + verdicts to GooseWatch Commander (`POST /api/ingest`).
    - Keeps a tripped decoy's old baseline until GooseWatch accepts the alert, so an alert that could not be classified or sent is raised again on the next run.
