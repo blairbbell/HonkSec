@@ -178,6 +178,17 @@ def save_state(state: dict[str, Any]) -> None:
     tmp.replace(STATE_FILE)
 
 
+def save_baseline(state: dict[str, Any], decoys: dict[str, dict[str, Any]], now_ms: int) -> None:
+    """Save the decoy baseline that the next run compares against."""
+    save_state(
+        {
+            "initialized_at_ms": state.get("initialized_at_ms") or now_ms,
+            "updated_at_ms": now_ms,
+            "decoys": decoys,
+        }
+    )
+
+
 # ---------------------------------------------------------------------------
 # Local Decoy Management & Stat-Only Monitoring
 # ---------------------------------------------------------------------------
@@ -987,6 +998,15 @@ def main() -> int:
     }
 
     candidates = build_candidates(prev_decoys, curr_decoys, auth_buckets, is_first_run, now_ms)
+
+    # A tripped decoy keeps its old baseline until GooseWatch has accepted the alert, so a
+    # run that cannot classify or send it raises the alert again next time. Every other
+    # decoy is saved now, including the first run, which arms the decoys.
+    tripped = {c["id"]: c["details"]["decoy_key"] for c in candidates if "decoy_key" in c["details"]}
+    baseline = dict(prev_decoys)
+    baseline.update((key, decoy) for key, decoy in curr_decoys.items() if key not in tripped.values())
+    save_baseline(state, baseline, now_ms)
+
     verdicts = classify_via_rattle(candidates) if candidates else {}
 
     ingest_events: list[dict[str, Any]] = []
@@ -1023,16 +1043,6 @@ def main() -> int:
             }
         )
 
-    merged_decoys = dict(prev_decoys)
-    merged_decoys.update(curr_decoys)
-    save_state(
-        {
-            "initialized_at_ms": state.get("initialized_at_ms") or now_ms,
-            "updated_at_ms": now_ms,
-            "decoys": merged_decoys,
-        }
-    )
-
     metadata = {
         "rattle_core": "goosetrap-audit",
         "window_minutes": WINDOW_MINUTES,
@@ -1057,6 +1067,11 @@ def main() -> int:
     }
 
     resp = push_to_goosewatch(ingest_events, metadata)
+    # The alerts are in GooseWatch: adopt the tripped decoys' new state so they alert once.
+    delivered = {tripped[e["id"]] for e in ingest_events if e["id"] in tripped}
+    if delivered:
+        baseline.update((key, curr_decoys[key]) for key in delivered)
+        save_baseline(state, baseline, now_ms)
     print(
         f"[goosetrap] ok: local_decoys={metadata['local_decoys_armed']} "
         f"server_decoys={metadata['server_decoys_armed']} "

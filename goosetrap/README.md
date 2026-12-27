@@ -26,6 +26,7 @@
    - Polls decoys with `stat()` **only** (never reading file contents on routine checks), guaranteeing polling itself never bumps `atime`.
    - Passively inspects rolling 15-minute SSH and optional Docker container auth failure logs without capturing passwords or tokens.
    - Classifies every candidate through `goosetrap-audit --classify` and posts heartbeats + verdicts to GooseWatch Commander (`POST /api/ingest`).
+   - Keeps a tripped decoy's old baseline until GooseWatch accepts the alert, so an alert that could not be classified or sent is raised again on the next run.
 
 ## Building `goosetrap-audit`
 
