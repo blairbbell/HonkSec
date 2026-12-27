@@ -45,6 +45,15 @@ snapshot, and then checks:
 | APIs | `/api/feeds`, `/api/summary`, `/api/events` (including FTS5 search), `/api/briefs`, `/api/intel/dossiers` |
 | BirdBrain | profiles + summary endpoints, and the drift **Approve as Nominal** / **Dismiss** round-trip, verifying that approval promotes the value into the frozen baseline while dismissal leaves it unchanged (anti-poisoning) |
 | Greenbone | `/api/greenbone/snapshot` serves the synthetic weekly snapshot |
+| Plugin tests | Every `<plugin>/tests/test_*.py` file, one check per file. New files are picked up automatically |
+
+Three plugin test files need a compiled Rattle scorer, which the image does not include. They are
+reported as `[SKIP]`. To run them, use the suite outside the container with the scorer paths set:
+
+```bash
+BB_RATTLE_BIN=/path/to/birdbrain-audit GOOSECHAIN_LOCAL_RATTLE_BIN=/path/to/goosechain-audit \
+  python3 flightschool/run_honksec_tests.py
+```
 
 The suite prints one `[PASS]`/`[FAIL]` line per check and a final `N/N checks passed` summary;
 the exit status is `0` only when every check passes.
