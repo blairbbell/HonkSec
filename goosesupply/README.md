@@ -5,7 +5,7 @@
 ## Architecture
 
 - **`rattle/` (`goosesupply-audit` v1.0.0):** Formally verified `#![total]` Rattle core (`//core:goosesupply_audit_core`) + AnTT mathematical specs (`core/specs/Lib.antt`) and zero-axiom proofs (`core/proofs/Lib.antt`), wrapped in a panic-free `-O3` CLI (`//:goosesupply_audit`).
-- **`sensor/goosesupply.py`:** Zero-dependency Python sensor that inspects Docker containers (running + stopped) locally or over SSH using plain POSIX bash + `docker inspect` (no Python needed on the container host), never reads or logs environment variable **values** (ONLY sorted key names and their SHA256 digest), classifies drift via `goosesupply-audit --classify`, and posts events + heartbeats to GooseWatch Commander.
+- **`sensor/goosesupply.py`:** Zero-dependency Python sensor that inspects Docker containers (running + stopped) locally or over SSH using plain POSIX bash + `docker inspect` (no Python needed on the container host), never reads or logs environment variable **values** (ONLY sorted key names and their SHA256 digest), classifies drift via `goosesupply-audit --classify`, and posts events + heartbeats to GooseWatch Commander. The baseline moves on only after GooseWatch accepts the events, so drift found while GooseWatch is down is reported on a later run. `--dry-run` never changes the baseline.
 
 ## Verified Invariants (`core/src/lib.rt`)
 
