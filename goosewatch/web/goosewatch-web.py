@@ -668,6 +668,45 @@ def reclassify_rows_with_rattle(conn: sqlite3.Connection, rows: list[sqlite3.Row
     return updated
 
 
+def try_reclassify(conn: sqlite3.Connection, rows: list[Any]) -> tuple[int, str]:
+    """
+    Best-effort re-score after a suppression rule change that is already saved.
+
+    Only GooseWatch's own ("unifi") events go to honeypot-audit. Plugin events were
+    scored by their plugin's own Rattle core, so they keep that score.
+    Returns (events re-scored, warning text or "").
+    """
+    native = [r for r in rows if r["source_tool"] == "unifi"]
+    try:
+        return reclassify_rows_with_rattle(conn, native), ""
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError, sqlite3.Error) as exc:
+        print(f"suppression re-score skipped: {exc}", file=sys.stderr, flush=True)
+        return 0, "The rule change was saved, but re-scoring failed; existing risk scores were kept."
+
+
+# ---------------------------------------------------------------------------
+# User suppression rules
+# ---------------------------------------------------------------------------
+def suppression_reason(rule: dict[str, Any]) -> str:
+    """Return the noise_reason tag for a rule: "rule:<id>" or "rule:<id> (<note>)", as the collector writes it."""
+    return f"rule:{rule['id']}" + (f" ({rule['note']})" if rule.get("note") else "")
+
+
+def rule_matches_event(rule: dict[str, Any], ev: Any) -> bool:
+    """Check a stored event against a rule, with the same match fields as handle_create_suppression."""
+    if rule.get("src_mac") and rule["src_mac"].lower() != (ev["src_mac"] or "").lower():
+        return False
+    if rule.get("src_ip") and rule["src_ip"] != (ev["src_ip"] or ""):
+        return False
+    if rule.get("kind") and rule["kind"].lower() != (ev["kind"] or "").lower():
+        return False
+    if rule.get("dst_port") is not None and int(rule["dst_port"]) != int(ev["dst_port"] or 0):
+        return False
+    if rule.get("policy_name") and rule["policy_name"].lower() not in (ev["policy_name"] or "").lower():
+        return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Self-Contained Cyberpunk / Retrowave HTML + CSS + SVG + JS Application
 # ---------------------------------------------------------------------------
@@ -3468,6 +3507,8 @@ async function suppressEvent(e, srcMac, srcIp, kind, dstPort, policyName) {
     alert("Failed to create suppression rule: HTTP " + r.status);
     return;
   }
+  const saved = await r.json();
+  if (saved.warning) alert(saved.warning);
   await loadAll();
 }
 
@@ -3495,6 +3536,8 @@ async function deleteRule(id) {
     alert("Delete failed: HTTP " + r.status);
     return;
   }
+  const deleted = await r.json();
+  if (deleted.warning) alert(deleted.warning);
   await loadAll();
 }
 
@@ -6393,7 +6436,7 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                             if rule.get("policy_name") and rule["policy_name"] != event_key:
                                 continue
                             known_noise = 1
-                            noise_reason = f"user-rule:{rule.get('note') or rule['id']}"
+                            noise_reason = suppression_reason(rule)
                             suppressed += 1
                             break
 
@@ -6949,9 +6992,31 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
             self.send_json({"error": "at least one match field is required"}, HTTPStatus.BAD_REQUEST)
             return
 
+        # Match existing events that are not noise yet. Events already tagged as noise
+        # (greenbone-scan, another rule, a plugin's own reason) keep that tag, so
+        # deleting this rule later cannot un-hide them.
+        where = ["known_noise = 0"]
+        params: list[object] = []
+        if src_mac:
+            where.append("LOWER(src_mac) = ?")
+            params.append(src_mac)
+        if src_ip:
+            where.append("src_ip = ?")
+            params.append(src_ip)
+        if kind:
+            where.append("LOWER(kind) = ?")
+            params.append(kind)
+        if dst_port is not None:
+            where.append("dst_port = ?")
+            params.append(dst_port)
+        if policy_name:
+            where.append("LOWER(policy_name) LIKE ?")
+            params.append(f"%{policy_name.lower()}%")
+
         now_s = int(time.time())
         conn = get_db()
         try:
+            # One transaction: the rule and its effect on existing events are saved together.
             with conn:
                 cur = conn.execute(
                     """
@@ -6961,63 +7026,49 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                     (now_s, src_mac, src_ip, kind, dst_port, policy_name, note),
                 )
                 rule_id = cur.lastrowid
-
-            # Apply rule immediately to matching existing events & re-score via Rattle.
-            where = ["1=1"]
-            params: list[object] = []
-            if src_mac:
-                where.append("LOWER(src_mac) = ?")
-                params.append(src_mac)
-            if src_ip:
-                where.append("src_ip = ?")
-                params.append(src_ip)
-            if kind:
-                where.append("LOWER(kind) = ?")
-                params.append(kind)
-            if dst_port is not None:
-                where.append("dst_port = ?")
-                params.append(dst_port)
-            if policy_name:
-                where.append("LOWER(policy_name) LIKE ?")
-                params.append(f"%{policy_name.lower()}%")
-
-            reason = f"rule:{rule_id}" + (f" ({note})" if note else "")
-            with conn:
+                reason = suppression_reason({"id": rule_id, "note": note})
                 conn.execute(
                     f"UPDATE events SET known_noise = 1, noise_reason = ? WHERE {' AND '.join(where)}",
                     [reason] + params,
                 )
-            affected = conn.execute(f"SELECT * FROM events WHERE {' AND '.join(where)}", params).fetchall()
-            rescored = reclassify_rows_with_rattle(conn, affected) if affected else 0
-            self.send_json({"id": rule_id, "rescored": rescored}, HTTPStatus.CREATED)
+            affected = conn.execute("SELECT * FROM events WHERE noise_reason = ?", (reason,)).fetchall()
+            rescored, warning = try_reclassify(conn, affected)
+            self.send_json({"id": rule_id, "rescored": rescored, "warning": warning}, HTTPStatus.CREATED)
         finally:
             conn.close()
 
     def handle_delete_suppression(self, rule_id: int) -> None:
+        """Delete a rule and un-hide its events, except those another remaining rule still matches."""
         conn = get_db()
         try:
             with conn:
+                rule = conn.execute("SELECT * FROM suppression_rules WHERE id = ?", (rule_id,)).fetchone()
                 conn.execute("DELETE FROM suppression_rules WHERE id = ?", (rule_id,))
-                affected = conn.execute(
-                    "SELECT * FROM events WHERE noise_reason LIKE ?",
-                    (f"rule:{rule_id}%",),
-                ).fetchall()
-                conn.execute(
-                    "UPDATE events SET known_noise = 0, noise_reason = '' WHERE noise_reason LIKE ?",
-                    (f"rule:{rule_id}%",),
+                remaining = [dict(r) for r in conn.execute("SELECT * FROM suppression_rules ORDER BY id")]
+
+                # Match the id exactly: a bare "rule:1%" would also match rule 10, 11, ...
+                where = "noise_reason = ? OR noise_reason LIKE ?"
+                params: list[object] = [f"rule:{rule_id}", f"rule:{rule_id} (%"]
+                if rule is not None:
+                    # Older versions tagged plugin events "user-rule:<note or id>". Rules can
+                    # share a note; the re-check below keeps the other rules' events hidden.
+                    where += " OR noise_reason = ?"
+                    params.append(f"user-rule:{rule['note'] or rule_id}")
+
+                affected = []
+                for row in conn.execute(f"SELECT * FROM events WHERE {where}", params).fetchall():
+                    ev = dict(row)
+                    other = next((r for r in remaining if rule_matches_event(r, ev)), None)
+                    ev["known_noise"] = 1 if other else 0
+                    ev["noise_reason"] = suppression_reason(other) if other else ""
+                    affected.append(ev)
+                conn.executemany(
+                    "UPDATE events SET known_noise = ?, noise_reason = ? WHERE event_id = ?",
+                    [(ev["known_noise"], ev["noise_reason"], ev["event_id"]) for ev in affected],
                 )
-            # Re-fetch updated rows and re-score via Rattle so risk returns accurately.
-            if affected:
-                ids = [r["event_id"] for r in affected]
-                placeholders = ",".join("?" for _ in ids)
-                refreshed = conn.execute(
-                    f"SELECT * FROM events WHERE event_id IN ({placeholders})",
-                    ids,
-                ).fetchall()
-                rescored = reclassify_rows_with_rattle(conn, refreshed)
-            else:
-                rescored = 0
-            self.send_json({"deleted": rule_id, "rescored": rescored})
+            # Re-score so risk returns accurately for the events that are visible again.
+            rescored, warning = try_reclassify(conn, [ev for ev in affected if not ev["known_noise"]])
+            self.send_json({"deleted": rule_id, "rescored": rescored, "warning": warning})
         finally:
             conn.close()
 

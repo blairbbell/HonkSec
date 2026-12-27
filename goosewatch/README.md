@@ -81,7 +81,7 @@ printf 'e1\thoneypot\t10\t1\t22\t0\t1\t0\t0\t0\n' | honeypot-audit --classify --
 
 Evaluated in this order for each event:
 
-1. **User suppression rules** created from the web UI (match on source MAC/IP, kind, destination port, policy name).
+1. **User suppression rules** created from the web UI (match on source MAC/IP, kind, destination port, policy name). Hidden events are tagged `rule:<id> (<note>)`. A new rule leaves events that are already known noise alone. Deleting a rule un-hides only the events it hid, unless another rule still matches them.
 2. **Scanner awareness:** IPS events sourced from `SCANNER_IPS` / `SCANNER_MACS` are tagged `greenbone-scan` (known noise) **only** inside `SCANNER_WINDOW` or while `SCANNER_RUNNING_CMD` reports a scan running. The same scanner host probing outside its window stays un-suppressed.
 3. **IoT isolation blocks:** firewall/flow blocks sourced from a VLAN in `IOT_VLANS` that match an isolation policy name and target a non-lateral port are tagged `iot-isolation-block`.
 4. **Blocked Internet sweeps:** an inbound port sweep from a public address that the gateway blocked is tagged `blocked-wan-sweep`. Honeypot hits, IPS events, and sweeps from LAN devices are never tagged by this rule.
@@ -202,8 +202,8 @@ A single self-contained page (inline CSS, SVG, and JavaScript; no CDNs, fonts, o
 | `GET /api/attention` | Open HIGH/CRITICAL alerts grouped by device, with which tools agree and how the device compares with its normal (`range`, `source_tool`) |
 | `GET /api/scanners` | Top scanning devices and top probed ports |
 | `GET /api/suppressions` | List suppression rules |
-| `POST /api/suppressions` | Create a suppression rule and re-score via Rattle (admin write protection applies) |
-| `DELETE /api/suppressions/:id` | Delete a suppression rule and re-score via Rattle (admin write protection applies) |
+| `POST /api/suppressions` | Create a suppression rule and re-score GooseWatch's own events via Rattle; plugin events keep their plugin's score. If re-scoring fails, the rule is still saved and the response has a `warning` (admin write protection applies) |
+| `DELETE /api/suppressions/:id` | Delete a suppression rule, with the same re-scoring and `warning` (admin write protection applies) |
 
 ## Security notes
 
