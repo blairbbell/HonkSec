@@ -19,6 +19,8 @@
 #     /api/feeds, /api/summary, /api/events (incl. FTS search), BirdBrain profiles/summary,
 #     the BirdBrain drift approve/dismiss round-trip (incl. the anti-poisoning baseline check),
 #     /api/greenbone/snapshot, /api/briefs and /api/intel/dossiers.
+#   - every plugin test file (<plugin>/tests/test_*.py), one check per file. Files that need a
+#     compiled Rattle scorer are reported as [SKIP] when that scorer is not available.
 #
 # Usage (inside the container, or on any host with python3 + node):
 #   python3 run_honksec_tests.py [--repo /path/to/HonkSec]
@@ -50,6 +52,16 @@ SCHEMA = ASSETS / "schema.sql"
 WORK = Path(os.environ.get("FLIGHTSCHOOL_WORK", "/tmp/flightschool"))
 
 RESULTS: list[tuple[str, bool, str]] = []
+SKIPPED: list[str] = []
+
+# Plugin test files that cannot run without a compiled Rattle scorer:
+# file -> (environment variable with the scorer's path, default path used by the test).
+NEEDS_SCORER = {
+    "birdbrain/tests/test_birdbrain_admin_probe.py": ("BB_RATTLE_BIN", "/usr/local/bin/birdbrain-audit"),
+    "birdbrain/tests/test_birdbrain_false_alarms.py": ("BB_RATTLE_BIN", "/usr/local/bin/birdbrain-audit"),
+    "goosechain/tests/test_goosechain_routine_linking.py": ("GOOSECHAIN_LOCAL_RATTLE_BIN", ""),
+}
+PLUGIN_TEST_TIMEOUT_S = 180
 
 
 def check(name: str, ok: bool, detail: str = "") -> bool:
@@ -57,6 +69,33 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
     RESULTS.append((name, bool(ok), detail))
     print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f" - {detail}" if detail else ""), flush=True)
     return bool(ok)
+
+
+# --------------------------------------------------------------------------------------------------
+# Plugin test files
+# --------------------------------------------------------------------------------------------------
+def run_plugin_tests(repo: Path) -> None:
+    """Run each <plugin>/tests/test_*.py in its own process; exit status 0 is a pass."""
+    files = sorted(repo.glob("*/tests/test_*.py"))
+    check("plugin test files found", bool(files))
+    for path in files:
+        rel = path.relative_to(repo).as_posix()
+        if rel in NEEDS_SCORER:
+            var, default = NEEDS_SCORER[rel]
+            scorer = os.environ.get(var, default)
+            if not scorer or not Path(scorer).is_file():
+                SKIPPED.append(rel)
+                print(f"  [SKIP] {rel} - needs a compiled scorer ({var})", flush=True)
+                continue
+        try:
+            proc = subprocess.run([sys.executable, str(path)], cwd=repo, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                  errors="replace", timeout=PLUGIN_TEST_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            check(rel, False, f"timed out after {PLUGIN_TEST_TIMEOUT_S} s")
+            continue
+        if not check(rel, proc.returncode == 0, "" if proc.returncode == 0 else f"exit={proc.returncode}"):
+            print(proc.stdout[-4000:], flush=True)  # the file's own output shows which test failed
 
 
 # --------------------------------------------------------------------------------------------------
@@ -339,6 +378,7 @@ def run_tests(repo: Path) -> None:
     if not check("goosewatch/web/goosewatch-web.py present", web.is_file()):
         return
     node_check_inline_js(web)
+    run_plugin_tests(work_repo)
 
     # Fresh synthetic database + Greenbone snapshot in the scratch directory.
     db = WORK / "db" / "goosewatch.db"
@@ -594,7 +634,8 @@ def main() -> int:
         traceback.print_exc()
         check("test suite completed without unexpected exceptions", False, repr(exc))
     failed = [r for r in RESULTS if not r[1]]
-    print(f"FlightSchool: {len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed", flush=True)
+    print(f"FlightSchool: {len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed"
+          + (f", {len(SKIPPED)} plugin test file(s) skipped" if SKIPPED else ""), flush=True)
     return 1 if failed or not RESULTS else 0
 
 
