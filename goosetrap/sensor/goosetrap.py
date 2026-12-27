@@ -227,8 +227,7 @@ def ensure_and_stat_local_decoys(
         # On first run (or if no prior sha256 exists), hash once FIRST, then
         # stat() AFTER hashing so the recorded baseline atime already includes
         # the initial hash read and run #2 produces zero false alarms.
-        rehashed = False
-        pre_hash_atime = 0
+        observed_atime = None
         if prev is None or not prev.get("sha256"):
             digest = sha256_file_local(path)
             st = os.stat(path)
@@ -242,12 +241,12 @@ def ensure_and_stat_local_decoys(
             # atime observed BEFORE any re-hash read. Hashing opens the file and
             # bumps atime, so using the post-hash atime would look like a decoy
             # access (for example after a ctime-only mover touch).
-            pre_hash_atime = int(st.st_atime)
-            rehashed = False
+            # The post-hash atime is still saved as the new baseline, so the next run
+            # does not mistake GooseTrap's own read for an access.
+            observed_atime = int(st.st_atime)
             if meta_changed:
                 digest = sha256_file_local(path)
                 st = os.stat(path)
-                rehashed = True
             else:
                 digest = str(prev.get("sha256", ""))
 
@@ -258,7 +257,8 @@ def ensure_and_stat_local_decoys(
             "filename": filename,
             "exists": True,
             "size": st.st_size,
-            "atime": pre_hash_atime if rehashed else int(st.st_atime),
+            "atime": int(st.st_atime),
+            "observed_atime": int(st.st_atime) if observed_atime is None else observed_atime,
             "mtime": int(st.st_mtime),
             "ctime": int(st.st_ctime),
             "sha256": digest,
@@ -411,15 +411,16 @@ done
                 "exists": True,
                 "size": size,
                 "atime": atime,
+                "observed_atime": atime,
                 "mtime": mtime,
                 "ctime": ctime,
                 "sha256": digest,
             }
 
     # Re-hash ONLY files whose size/mtime/ctime actually drifted.
-    # Remember the atime from the stat-only poll: sha256sum opens the file and
-    # bumps atime, so the post-hash atime must not be used for access checks.
-    pre_hash_atime_by_fn = {fn: results[f"server:{fn}"]["atime"] for fn in need_rehash if f"server:{fn}" in results}
+    # sha256sum opens the file and bumps atime, so access checks use observed_atime
+    # from the stat-only poll above. The post-hash atime becomes the saved baseline,
+    # so the next run does not mistake GooseTrap's own read for an access.
     if need_rehash:
         rehash_quoted = " ".join(f"'{fn}'" for fn in need_rehash)
         rehash_script = f"""
@@ -450,7 +451,7 @@ done
                         sf = parts[2].split()
                         if key in results and len(sf) == 4:
                             results[key]["size"] = int(sf[0])
-                            results[key]["atime"] = int(pre_hash_atime_by_fn.get(fn, sf[1]))
+                            results[key]["atime"] = int(sf[1])
                             results[key]["mtime"] = int(sf[2])
                             results[key]["ctime"] = int(sf[3])
                             results[key]["sha256"] = parts[3]
@@ -768,10 +769,12 @@ def build_candidates(
                     # ctime-only drift: no candidate is raised. The baseline
                     # adopts the new ctime when state is saved at run end.
                     ctime_only_refreshed.append(key)
-                if curr["atime"] > int(prev.get("atime", 0)):
+                # observed_atime was read before any re-hash by GooseTrap itself.
+                observed_atime = int(curr.get("observed_atime", curr["atime"]))
+                if observed_atime > int(prev.get("atime", 0)):
                     canary_accessed = True
                     reasons.append(
-                        f"decoy accessed (atime {prev.get('atime')}->{curr['atime']})"
+                        f"decoy accessed (atime {prev.get('atime')}->{observed_atime})"
                     )
 
             if canary_deleted or canary_modified or canary_accessed:
