@@ -1240,7 +1240,7 @@ def main() -> int:
         # listeners / Funnel / Serve routes re-alert as "new" next run.
         prev_listeners_state: dict[str, Any] = state.get("listeners") or {}
         prev_ts_state: dict[str, Any] = state.get("tailscale_endpoints") or {}
-        prev_remote_listeners = sum(1 for k in prev_listeners_state if not str(k).startswith("local:"))
+        prev_remote_listeners = sum(1 for k in prev_listeners_state if str(k).startswith("remote:"))
         listeners_collection_ok = not (
             remote_data["reachable"] and not remote_data["listeners"] and prev_remote_listeners > 0
         )
