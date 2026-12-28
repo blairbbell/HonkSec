@@ -28,9 +28,10 @@ UniFi's built-in security log is hard to search, and its retention is short (sys
 
 | Component | Language | Role |
 | --- | --- | --- |
-| `rattle/` | Rattle + AnTT | Formally verified `honeypot-audit` classifier CLI. Reads 10-column event TSV, writes 6-column verdict TSV. |
+| `rattle/` | Rattle + AnTT | Formally verified `honeypot-audit` classifier CLI. Reads 10-column event TSV, writes 6-column verdict TSV. Also explains stored verdicts and scores groups of events. |
 | `collector/goosewatch-collector.py` | Python 3.9+ (stdlib only) | Polls UniFi, enriches, detects sweeps, applies noise logic, classifies via Rattle, archives to SQLite + FTS5. |
 | `web/goosewatch-web.py` | Python 3.9+ (stdlib only) | Serves the SPA and JSON API; manages suppression rules and re-scores affected events via Rattle. |
+| `web/goosewatch_explain.py` | Python 3.9+ (stdlib only) | Runs the scorer's explain and rollup modes one batch at a time, with a Python fallback when the scorer is missing. |
 
 ### Event kinds
 
@@ -52,6 +53,15 @@ UniFi's built-in security log is hard to search, and its retention is short (sys
 | `compute_flags(...)` | Result equals the exact 8-bit `specs.flags_mask`, and `result <= 255`. |
 | `evaluate_risk(...)` | Result equals `specs.risk_level`, and `result <= 4` (always a valid risk level). |
 | `is_actionable(risk)` | Result equals `specs.actionable`, and is true **iff** `risk >= 3` (HIGH or CRITICAL). |
+| `service_category(port)` | Result equals `specs.service_code`, and `result <= 8`. |
+| `verdict_consistent(...)` | True only if the stored risk is the one that the stored flags give, and the flags match the event's kind, VLANs and port. |
+| `primary_reason(...)` | `result <= 13`. A HIGH or CRITICAL event always gets a honeypot, severe IPS, sweep or cross-VLAN lateral reason, or `unexplained_verdict`. "Routine" and "known noise" are only given for INFO and LOW. |
+| `contributing_mask(...)` | Fits in 12 bits, lists only reasons that apply, and never repeats the primary one. |
+| `suggested_action(...)` | `result <= 7`. `urgent_containment` is given **iff** risk is CRITICAL, and MEDIUM or higher never gets "no action" or "ignore". |
+| `incident_pattern(...)` | Result equals `specs.pattern`, and `result <= 5`. |
+| `incident_priority(...)` | `result <= 4`, never below the group's highest risk, at most one step above it, and never raised for INFO or LOW groups. |
+
+`compute_flags` is also proved to lose nothing: decoding its mask gives back the same risk level, so explain mode can work from a stored mask.
 
 Flag bits: `1` honeypot hit, `2` cross-VLAN, `4` lateral-movement port, `8` WAN inbound, `16` unknown device, `32` port sweep, `64` high-severity IPS, `128` known noise.
 
@@ -76,6 +86,50 @@ event_id  risk_code  risk_label  flags_mask  flags_csv  actionable
 ```bash
 printf 'e1\thoneypot\t10\t1\t22\t0\t1\t0\t0\t0\n' | honeypot-audit --classify --summary
 ```
+
+### Explain and rollup modes
+
+`honeypot-audit --explain` says why a stored verdict was given and what to check. It is for GooseWatch's own events (`source_tool = 'unifi'`), because plugins keep bits with other meanings in `flags_mask`.
+
+```
+input:   event_id  kind  src_vlan  dst_vlan  dst_port  flags_mask  risk_code  repeat_count_24h  distinct_ports_24h
+output:  event_id  service_code  service_category  primary_reason_code  primary_reason  contributing_mask  contributing_reasons  action_code  suggested_action  verdict_consistent
+```
+
+| Code | Service | Reason | Action |
+| --- | --- | --- | --- |
+| 0 | `other` | `routine_activity` | `no_action` |
+| 1 | `remote_admin` | `known_noise` | `ignore_known_noise` |
+| 2 | `file_sharing` | `honeypot_touch` | `verify_device_owner` |
+| 3 | `database` | `ips_high_severity` | `check_vlan_firewall` |
+| 4 | `web` | `ips_alert` | `investigate_lateral_probe` |
+| 5 | `dns` | `port_sweep` | `urgent_containment` |
+| 6 | `iot_messaging` | `cross_vlan_lateral` | `check_wan_exposure` |
+| 7 | `container_api` | `cross_vlan` | `review_ips_alert` |
+| 8 | `no_port` | `sensitive_port` | |
+| 9 | | `wan_inbound` | |
+| 10 | | `unknown_device` | |
+| 11 | | `repeated_activity` (10 or more in 24 hours) | |
+| 12 | | `many_ports` (5 or more in 24 hours) | |
+| 13 | | `unexplained_verdict` (stored risk and flags disagree) | |
+
+Bit `n - 1` of `contributing_mask` stands for reason `n`, from 1 to 12.
+
+`honeypot-audit --rollup` gives a group of related events one priority (on the risk scale above) and one pattern. `needs_attention` is 1 for priority 3 and 4.
+
+```
+input:   group_id  hit_count  distinct_ports  distinct_targets  max_risk_code  any_cross_vlan  any_lateral_port  any_unknown_device  span_minutes  any_wan_inbound
+output:  group_id  incident_priority  priority_label  pattern_code  pattern  needs_attention
+```
+
+Patterns: `0` single_hit, `1` repeated_probe, `2` port_sweep (5 or more ports), `3` cross_vlan_lateral, `4` wan_scanner_burst (from the internet with 5 or more ports or targets, or 20 or more hits within 60 minutes), `5` host_sweep (5 or more targets).
+
+```bash
+printf 'e1\thoneypot\t2\t3\t22\t23\t4\t12\t1\n' | honeypot-audit --explain
+printf 'g1\t9\t6\t1\t2\t0\t0\t0\t5\t0\n' | honeypot-audit --rollup
+```
+
+`web/goosewatch_explain.py` runs both modes from Python with one scorer process per batch. If the scorer is missing, too old or fails, it answers in Python instead and says so.
 
 ## Noise logic and integrations
 
@@ -123,6 +177,7 @@ Every setting can be given as an environment variable or a CLI flag (flag wins).
 | `HONEYPOT_WEB_HOST` | `--bind` | `192.0.2.33` (a placeholder) | Listen address. Always set it: `127.0.0.1` for this machine only, or a LAN address. The UI has no authentication, so only bind to a LAN address on a trusted network. |
 | `HONEYPOT_WEB_PORT` | `--port` | `8095` | Listen port |
 | `GOOSEWATCH_DB_PATH` | `--db` | `/var/lib/honksec/honeypot-audit/events.db` | SQLite archive written by the collector |
+| `GOOSEWATCH_RATTLE_BIN` | – | `/usr/local/bin/honeypot-audit` | Local scorer used by `web/goosewatch_explain.py`. Set it to nothing to always use the Python fallback. |
 | `TZ` | – | system local | IANA time zone for displayed timestamps |
 | `INGEST_ALLOWED_IPS` | – | `127.0.0.1,::1,192.0.2.33` | Comma-separated IPs allowed to post sensor events (exact addresses, no CIDRs) |
 | `GOOSEWATCH_ADMIN_ALLOWED_IPS` | – | `127.0.0.1,::1` | Comma-separated IPs/CIDRs allowed to change suppression rules and BirdBrain triage state (IPv4, IPv6, IPv4-mapped IPv6) |
