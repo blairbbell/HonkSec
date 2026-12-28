@@ -30,6 +30,7 @@ UniFi's built-in security log is hard to search, and its retention is short (sys
 | --- | --- | --- |
 | `rattle/` | Rattle + AnTT | Formally verified `honeypot-audit` classifier CLI. Reads 10-column event TSV, writes 6-column verdict TSV. Also explains stored verdicts and scores groups of events. |
 | `collector/goosewatch-collector.py` | Python 3.9+ (stdlib only) | Polls UniFi, enriches, detects sweeps, applies noise logic, classifies via Rattle, archives to SQLite + FTS5. |
+| `web/goosewatch_plain_english.py` | Python 3.9+ (stdlib only) | Wording for the explanations the web UI shows. |
 | `web/goosewatch-web.py` | Python 3.9+ (stdlib only) | Serves the SPA and JSON API; manages suppression rules and re-scores affected events via Rattle. |
 | `web/goosewatch_explain.py` | Python 3.9+ (stdlib only) | Runs the scorer's explain and rollup modes one batch at a time, with a Python fallback when the scorer is missing. |
 
@@ -250,13 +251,27 @@ For containers or Unraid, use the [Docker and Unraid quickstart](../quickstart/R
 
 A single self-contained page (inline CSS, SVG, and JavaScript; no CDNs, fonts, or external requests) with a neon synthwave palette, retro horizon grid, and custom goose, pelican, and Godzilla artwork. A **Needs Attention** panel at the top groups open HIGH and CRITICAL alerts by device. Each card says which tools agree, how the device compares with its BirdBrain baseline (or that the baseline is still being learned), and whether the alert is new or recurring for that device. It only reads existing scores and does not change scoring or suppression. The page also offers KPI tiles, status pills for the last sync, scanner, and CrowdSec state, instant FTS5 search, filters for event kind, risk, VLAN, port, and time range, Top Scanners and Top Ports panels, expandable raw event JSON, and one-click suppression rules.
 
+### Plain-English explanations
+
+Each of GooseWatch's own events has a sentence that says what happened. Click a row, or press `Enter`, to open a drawer with:
+
+- why it was flagged, one line per reason, and what to check next;
+- what the target port is for;
+- the source's first and last sighting, events in 24 hours and 7 days, top ports, and suppression rules;
+- buttons to show events from the same source, to the same target and port, or between the same two VLANs, and to create a suppression rule that is already filled in. Inbound internet events are keyed by the remote IP, because the MAC on that traffic belongs to the gateway;
+- the raw fields and log entry, under **Raw details**.
+
+The reasons, service category, and suggested action come from `honeypot-audit --explain`, so they cannot disagree with the risk level. `web/goosewatch_plain_english.py` only holds the wording. Plugin events keep their plugin's own description and flag names. A badge above the events says whether the verified scorer or the Python fallback is answering.
+
+Install `goosewatch_explain.py` and `goosewatch_plain_english.py` in the same folder as `goosewatch-web.py`. Without them the dashboard still works, and shows the raw fields.
+
 ### Triage controls
 
 The event stream has a strip above it with actionable and total events for 24 hours and 7 days, a 7-day trend, the busiest sources and ports (click one to filter), and the age of the last collector poll. Below that:
 
 - **One-click filters:** Actionable, Honeypot, Cross-VLAN, Lateral Ports, Unknown Device, WAN Inbound, Port Sweep, and Suppressed. An event must match every filter that is on.
 - **Compact:** one line per event. The browser remembers the choice.
-- **Keyboard:** `/` search, `j` and `k` move, `Enter` opens or closes the event, `Esc` closes it, then clears the selection.
+- **Keyboard:** `/` search, `j` and `k` move, `Enter` opens or closes the event, `Esc` closes it, then clears the selection. While the drawer is open, `j` and `k` move through the events in it.
 - **Bookmarks:** the search, filters, and row density are kept in the address, so a reload or a saved link opens the same view.
 
 ### API
@@ -265,7 +280,8 @@ The event stream has a strip above it with actionable and total events for 24 ho
 | --- | --- |
 | `GET /api/summary` | KPI counts, sync status, scanner/CrowdSec state, VLAN list |
 | `GET /api/telemetry` | Numbers for the strip above the event stream (`source_tool`) |
-| `GET /api/events` | Search and filter (`q`, `kind`, `risk`, `vlan`, `port`, `range`, `hide_noise`, `crowdsec_only`, `only`, `rollup`, `limit`, `offset`). `only` is a comma-separated list of `actionable`, `honeypot`, `cross_vlan`, `lateral_port`, `unknown_device`, `wan_inbound`, `port_sweep`, and `suppressed`; an event must match all of them. `rollup=1` folds alerts into the GooseChain incident that lists them, if that incident matches the same filters and is at least as severe; `folded_count` says how many |
+| `GET /api/events` | Search and filter (`q`, `kind`, `risk`, `vlan`, `port`, `range`, `hide_noise`, `crowdsec_only`, `only`, `rollup`, `limit`, `offset`). `only` is a comma-separated list of `actionable`, `honeypot`, `cross_vlan`, `lateral_port`, `unknown_device`, `wan_inbound`, `port_sweep`, and `suppressed`; an event must match all of them. `src` (MAC or IP), `dst` (IP), and `dst_vlan` match exactly. `explain=1` adds an `explain` object with the plain-English text to each event (`null` for plugin events). `rollup=1` folds alerts into the GooseChain incident that lists them, if that incident matches the same filters and is at least as severe; `folded_count` says how many |
+| `GET /api/event?id=` | One event with its explanation, and its source's history and suppression rules |
 | `GET /api/attention` | Open HIGH/CRITICAL alerts grouped by device, with which tools agree and how the device compares with its normal (`range`, `source_tool`) |
 | `GET /api/scanners` | Top scanning devices and top probed ports |
 | `GET /api/suppressions` | List suppression rules |

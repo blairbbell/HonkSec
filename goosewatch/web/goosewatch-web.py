@@ -24,6 +24,7 @@ Outputs:
       GET  /api/attention          Open HIGH/CRITICAL alerts by device, compared with its normal
       GET  /api/telemetry          Compact 24h/7d counts, busiest sources & ports, last collector poll
       GET  /api/events             FTS5 full-text search & multi-filter event query
+      GET  /api/event?id=          One event, explained, with its source's history and rules
       GET  /api/scanners           Top scanning devices & top probed ports
       GET  /api/suppressions       List user-defined noise suppression rules
       POST /api/suppressions       Create suppression rule & re-score via Rattle
@@ -41,6 +42,7 @@ Security & Safety Invariants:
 
 from __future__ import annotations
 
+import bisect
 import datetime
 import hmac
 import ipaddress
@@ -57,6 +59,17 @@ import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
+
+# The plain-English layer lives in two files next to this one: goosewatch_explain.py asks the
+# verified scorer, goosewatch_plain_english.py holds the wording. Without them the dashboard
+# still works and shows the raw fields.
+sys.path.append(str(Path(__file__).resolve().parent))
+try:
+    import goosewatch_explain
+    import goosewatch_plain_english
+except ImportError as _exc:
+    goosewatch_explain = goosewatch_plain_english = None  # type: ignore[assignment]
+    print(f"[goosewatch] plain-English explanations are off: {_exc}", file=sys.stderr, flush=True)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -325,6 +338,10 @@ PORT_NAMES = {
     1883: "MQTT", 1900: "SSDP", 2375: "Docker", 3306: "MySQL", 3389: "RDP",
     5353: "mDNS", 5432: "Postgres", 5900: "VNC", 6379: "Redis", 8080: "HTTP-Alt",
     8443: "HTTPS-Alt", 8883: "MQTTS",
+    138: "NetBIOS-DGM", 853: "DNS over TLS", 873: "rsync", 1521: "Oracle DB", 2049: "NFS",
+    2376: "Docker TLS", 5060: "SIP", 5683: "CoAP", 5985: "WinRM", 5986: "WinRM TLS",
+    6443: "Kubernetes API", 8000: "HTTP-Alt", 8888: "HTTP-Alt", 9200: "Elasticsearch",
+    10250: "Kubelet", 27017: "MongoDB",
 }
 
 
@@ -466,6 +483,18 @@ def event_filters(qs: dict[str, list[str]]) -> tuple[str, str, list[object]]:
         if value.isdigit():
             where.append(f"{column} = ?")
             params.append(int(value))
+    # Exact source (MAC or IP), target address, and target VLAN, set by the detail drawer.
+    src = arg("src", "")
+    if src:
+        is_mac = src.count(":") == 5
+        where.append("e.src_mac = ?" if is_mac else "e.src_ip = ?")
+        params.append(src.lower() if is_mac else src)
+    if arg("dst", ""):
+        where.append("e.dst_ip = ?")
+        params.append(arg("dst", ""))
+    if arg("dst_vlan", "").isdigit():
+        where.append("e.dst_vlan = ?")
+        params.append(int(arg("dst_vlan", "")))
     # Every selected chip must match. Unknown names are ignored.
     chips = [c for c in EVENT_CHIP_SQL if c in arg("only", "").lower().split(",")]
     where += [EVENT_CHIP_SQL[c] for c in chips]
@@ -716,6 +745,137 @@ def build_attention(conn: sqlite3.Connection, cutoff_ms: int, source_tool: str =
     }
 
 
+def event_source_key(ev: Any) -> tuple[str, str]:
+    """
+    Return (column, value) naming an event's source: its MAC, else its IP, else ("", "").
+    Internet sources go by IP, because a MAC seen on that side belongs to network gear.
+    """
+    if ev["src_mac"] and not (ev["wan_inbound"] and ev["src_ip"]):
+        return "src_mac", ev["src_mac"]
+    return ("src_ip", ev["src_ip"]) if ev["src_ip"] else ("", "")
+
+
+def source_activity(conn: sqlite3.Connection, events: list[dict[str, Any]]) -> dict[str, tuple[int, int]]:
+    """
+    For each event, count its source's events and distinct ports in the 24 hours up to it.
+    Returns {event_id: (events, distinct ports)}.
+
+    Overlapping 24-hour windows are merged, and each merged window is read once from the
+    covering idx_events_port_scan index, so a page costs a few range scans, not one per row.
+    """
+    windows: list[tuple[int, int, list[dict[str, Any]]]] = []  # (start, end, events), newest first
+    for ev in sorted(events, key=lambda e: -int(e["ts_ms"])):
+        ts = int(ev["ts_ms"])
+        if windows and ts >= windows[-1][0]:
+            windows[-1] = (ts - DAY_MS, windows[-1][1], windows[-1][2] + [ev])
+        else:
+            windows.append((ts - DAY_MS, ts, [ev]))
+
+    out: dict[str, tuple[int, int]] = {}
+    for start, end, members in windows:
+        keys = sorted({event_source_key(ev)[1] for ev in members} - {""})
+        history: dict[str, list[tuple[int, int]]] = {key: [] for key in keys}
+        for ts, port, mac, ip in conn.execute(
+            """
+            SELECT ts_ms, dst_port, src_mac, src_ip FROM events
+            WHERE known_noise IN (0, 1) AND ts_ms > ? AND ts_ms <= ?
+              AND (src_mac IN (SELECT value FROM json_each(?)) OR src_ip IN (SELECT value FROM json_each(?)))
+            ORDER BY ts_ms
+            """,
+            (start, end, json.dumps(keys), json.dumps(keys)),
+        ):
+            for key in {mac, ip}:
+                if key in history:
+                    history[key].append((ts, port))
+        for ev in members:
+            seen = history.get(event_source_key(ev)[1], [])
+            ts = int(ev["ts_ms"])
+            recent = seen[bisect.bisect_right(seen, (ts - DAY_MS, 1 << 32)):bisect.bisect_right(seen, (ts, 1 << 32))]
+            out[ev["event_id"]] = (len(recent), len({port for _, port in recent if port}))
+    return out
+
+
+def explain_rows(conn: sqlite3.Connection, events: list[dict[str, Any]]) -> str:
+    """
+    Add ev["explain"] (text for the page, or None) to each event with one scorer call.
+    Only GooseWatch's own ("unifi") events are explained: in plugin events, flags_mask
+    holds the bits of that plugin's scorer. Returns the engine that answered, or "".
+    """
+    for ev in events:
+        ev["explain"] = None
+    native = [ev for ev in events if ev["source_tool"] == "unifi"]
+    if goosewatch_explain is None or not native:
+        return ""
+    activity = source_activity(conn, native)
+    batch = goosewatch_explain.explain_events([
+        {
+            "event_id": ev["event_id"],
+            "kind": ev["kind"],
+            "src_vlan": int(ev["src_vlan"] or 0),
+            "dst_vlan": int(ev["dst_vlan"] or 0),
+            "dst_port": int(ev["dst_port"] or 0),
+            "flags_mask": int(ev["flags_mask"] or 0),
+            "risk_code": int(ev["risk_code"] or 0),
+            "repeat_count_24h": activity[ev["event_id"]][0],
+            "distinct_ports_24h": activity[ev["event_id"]][1],
+        }
+        for ev in native
+    ])
+    for ev, result in zip(native, batch.results):
+        if result is not None:
+            ev["explain"] = goosewatch_plain_english.describe(ev, result, PORT_NAMES)
+    return batch.engine
+
+
+def source_context(conn: sqlite3.Connection, ev: dict[str, Any]) -> dict[str, Any] | None:
+    """Summarize what the archive knows about an event's source, or None if it has no address."""
+    column, value = event_source_key(ev)
+    if not value:
+        return None
+    now_ms = int(time.time() * 1000)
+    ports = conn.execute(
+        f"""
+        SELECT dst_port, COUNT(*) AS hits, MIN(ts_ms) AS first_ms, MAX(ts_ms) AS last_ms,
+               SUM(ts_ms > ?) AS hits_24h, SUM(ts_ms > ?) AS hits_7d
+        FROM events WHERE {column} = ? GROUP BY dst_port ORDER BY hits DESC, dst_port
+        """,
+        (now_ms - DAY_MS, now_ms - 7 * DAY_MS, value),
+    ).fetchall()
+    rules = []
+    for row in conn.execute("SELECT * FROM suppression_rules ORDER BY id"):
+        rule = dict(row)
+        matches = rule_matches_event(rule, ev)
+        same_source = (rule["src_mac"] or "").lower() == ev["src_mac"] != "" or rule["src_ip"] == ev["src_ip"] != ""
+        if matches or same_source:
+            rules.append({**rule, "matches_event": matches})
+    return {
+        "key": value,
+        "first_seen_ms": min((r["first_ms"] for r in ports), default=0),
+        "last_seen_ms": max((r["last_ms"] for r in ports), default=0),
+        "hits_24h": sum(r["hits_24h"] for r in ports),
+        "hits_7d": sum(r["hits_7d"] for r in ports),
+        "hits_total": sum(r["hits"] for r in ports),
+        "top_ports": [
+            {"dst_port": r["dst_port"], "service": PORT_NAMES.get(r["dst_port"], ""), "hits": r["hits"]}
+            for r in ports if r["dst_port"]
+        ][:5],
+        "rules": rules,
+    }
+
+
+_ENGINE_CACHE: dict[str, Any] = {"checked": 0.0, "status": None}
+
+
+def explain_engine_status() -> dict[str, Any]:
+    """Say which engine explains events. Checked at most once a minute, since it runs the scorer."""
+    if goosewatch_explain is None:
+        return {"engine": "off", "verified": False, "detail": "goosewatch_explain.py is not installed next to the web server"}
+    if _ENGINE_CACHE["status"] is None or time.monotonic() - _ENGINE_CACHE["checked"] > 60:
+        _ENGINE_CACHE["status"] = goosewatch_explain.engine_status()
+        _ENGINE_CACHE["checked"] = time.monotonic()
+    return _ENGINE_CACHE["status"]
+
+
 TELEMETRY_BUCKET_MS = 6 * 3600 * 1000
 TELEMETRY_BUCKETS = 28  # 28 x 6 hours = 7 days; the newest 4 are the last 24 hours
 
@@ -795,6 +955,7 @@ def build_telemetry(conn: sqlite3.Connection, source_tool: str = "all") -> dict[
         "top_ports": ports,
         "last_poll_ms": last_poll_ms,
         "poll_stale": now_ms - last_poll_ms > FEED_ONLINE_WINDOW_MS,
+        "engine": explain_engine_status(),
     }
 
 
@@ -1399,21 +1560,51 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .att-clear { font-size: 13px; }
   .att-clear strong { color: var(--kaiju-green); }
 
-  /* Event Detail Drawer */
-  .drawer-row td {
+  /* Event detail drawer: slides over the right side; the table stays usable */
+  .ev-drawer {
+    position: fixed;
+    inset: 0 0 0 auto;
+    z-index: 70;
+    width: min(480px, 100vw);
+    display: flex;
+    flex-direction: column;
     background: #0d0620;
-    border-bottom: 1px solid var(--border-cyan);
-    padding: 14px 16px;
+    border-left: 1px solid var(--border-cyan);
+    box-shadow: -14px 0 40px rgba(0, 0, 0, 0.6);
+    transform: translateX(105%);
+    visibility: hidden;
+    transition: transform 0.16s ease-out, visibility 0.16s;
   }
-
-  .drawer-grid {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 12px;
-    margin-bottom: 12px;
-  }
-
-  @media (max-width: 900px) { .drawer-grid { grid-template-columns: 1fr; } }
+  .ev-drawer.open { transform: none; visibility: visible; transition: transform 0.16s ease-out; }
+  @media (prefers-reduced-motion: reduce) { .ev-drawer, .ev-drawer.open { transition: none; } }
+  .ev-drawer-head { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--border-neon); }
+  .ev-drawer-head h2 { margin: 0; font-size: 14px; outline: none; }
+  .ev-drawer-head button { margin-left: auto; min-width: 36px; min-height: 36px; font-size: 16px; }
+  .ev-drawer-body { overflow-y: auto; padding: 14px 16px 28px; font-size: 13px; overflow-wrap: anywhere; }
+  .ev-drawer-body h3 { margin: 18px 0 6px; font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--cyan); }
+  .ev-drawer-body ul { margin: 0; padding-left: 18px; }
+  .ev-drawer-body li { margin: 4px 0; }
+  .ev-story { font-size: 15px; line-height: 1.5; margin: 10px 0 0; }
+  .ev-reasons { list-style: none; padding: 0 !important; }
+  .ev-check { padding: 10px 14px; border: 1px solid var(--border-cyan); border-left-width: 4px; border-radius: 8px; background: rgba(0, 240, 255, 0.07); }
+  .ev-check strong { display: block; margin-bottom: 4px; }
+  .ev-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .ev-facts { display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; margin: 0; }
+  .ev-facts dt { color: var(--text-dim); }
+  .ev-facts dd { margin: 0; }
+  .ev-rule-form { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border-neon); border-radius: 8px; }
+  .ev-rule-form label { display: flex; gap: 8px; align-items: center; margin: 5px 0; }
+  .ev-rule-form input[type="text"] { flex: 1; min-width: 0; }
+  .ev-drawer-body details { margin-top: 18px; }
+  .ev-drawer-body summary { cursor: pointer; color: var(--cyan); font-family: var(--mono); font-size: 12px; }
+  .flag { cursor: help; margin: 1px 0; }
+  .t-danger { background: rgba(255, 42, 133, 0.16); color: #ff8bc0; border: 1px solid rgba(255, 42, 133, 0.6); }
+  .t-warn { background: rgba(255, 183, 3, 0.14); color: #ffd166; border: 1px solid rgba(255, 183, 3, 0.55); }
+  .t-info { background: rgba(0, 240, 255, 0.1); color: #8ff3ff; border: 1px solid rgba(0, 240, 255, 0.4); }
+  .t-ok { background: rgba(57, 255, 20, 0.1); color: #9dff8a; border: 1px solid rgba(57, 255, 20, 0.4); }
+  .ev-say { max-width: 46ch; line-height: 1.4; }
+  .ev-compact tr.clickable td > div.ev-say { display: none; }
+  .ev-compact tr.clickable td > div.ev-raw { display: inline; color: inherit; font-size: inherit; }
 
   .kv { font-size: 12px; }
   .kv strong { color: var(--cyan); font-family: var(--mono); font-size: 11px; display: block; text-transform: uppercase; }
@@ -2924,6 +3115,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <button type="button" class="chip" data-chip="wan_inbound" title="Came in from the internet">WAN Inbound</button>
       <button type="button" class="chip" data-chip="port_sweep" title="One source tried at least 5 ports within 10 minutes">Port Sweep</button>
       <button type="button" class="chip" data-chip="suppressed" title="Only events hidden as known noise or by a rule">Suppressed</button>
+      <span id="pin-row" style="display:contents"></span>
       <span class="chip-gap"></span>
       <span class="dim kbd-hint"><kbd>/</kbd> search <kbd>j</kbd> <kbd>k</kbd> move <kbd>Enter</kbd> open <kbd>Esc</kbd> close</span>
       <button type="button" class="chip" id="btn-density" title="One line per event">Compact</button>
@@ -2937,8 +3129,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <th>Kind</th>
             <th>Source Device</th>
             <th>Target</th>
-            <th>Policy / Signal</th>
-            <th>Flags &amp; Context</th>
+            <th>What Happened</th>
+            <th>Why It Was Flagged</th>
           </tr>
         </thead>
         <tbody id="tbl-events">
@@ -2990,6 +3182,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
 </div>
 
 
+<!-- EVENT DETAIL DRAWER -->
+<aside class="ev-drawer" id="ev-drawer" aria-labelledby="ev-drawer-title">
+  <div class="ev-drawer-head">
+    <h2 id="ev-drawer-title" tabindex="-1">Event</h2>
+    <button type="button" class="secondary" aria-label="Close details" data-gw-action="close-event">&times;</button>
+  </div>
+  <div class="ev-drawer-body" id="ev-drawer-body"></div>
+</aside>
+
 <!-- GOOSEINTEL EXTERNAL ATTACKER DOSSIER DRAWER -->
 <div id="dossier-backdrop" class="dossier-backdrop" role="dialog" aria-modal="true" aria-labelledby="dossier-title" onclick="if(event.target===this) closeDossierDrawer()">
   <div class="dossier-drawer">
@@ -3040,6 +3241,9 @@ function esc(s) {
 // View state: one-click filters, row density, and the URL that remembers them
 // ---------------------------------------------------------------------------
 const activeChips = new Set();
+// Exact filters set from the detail drawer: a source (MAC or IP), a target address, a target VLAN.
+const pins = { src: "", dst: "", dst_vlan: "" };
+const PIN_LABELS = { src: "Source", dst: "Target", dst_vlan: "To VLAN" };
 let compactRows = false;
 let selectedEventId = null;   // row picked with j/k or a click
 let eventsRequest = 0;        // drops answers that arrive after a newer request
@@ -3064,6 +3268,7 @@ function saveViewToUrl() {
     if (on !== dflt) p.set(name, on ? "1" : "0");
   }
   if (activeChips.size) p.set("only", [...activeChips].join(","));
+  for (const name in pins) if (pins[name]) p.set(name, pins[name]);
   if (compactRows) p.set("density", "compact");
   const qs = p.toString().replace(/%2C/g, ",");
   try {
@@ -3090,6 +3295,7 @@ function readViewFromUrl() {
   }
   const known = [...document.querySelectorAll("[data-chip]")].map(b => b.dataset.chip);
   (p.get("only") || "").split(",").filter(c => known.includes(c)).forEach(c => activeChips.add(c));
+  for (const name in pins) pins[name] = (p.get(name) || "").slice(0, 64);
   let saved = "";
   try { saved = localStorage.getItem("gw-density") || ""; } catch (e) { /* storage may be blocked */ }
   compactRows = (p.get("density") || saved) === "compact";
@@ -3100,6 +3306,9 @@ function showChipState() {
   document.querySelectorAll("[data-chip]").forEach(b => b.setAttribute("aria-pressed", String(activeChips.has(b.dataset.chip))));
   document.getElementById("btn-density").setAttribute("aria-pressed", String(compactRows));
   document.getElementById("events-table").classList.toggle("ev-compact", compactRows);
+  document.getElementById("pin-row").innerHTML = Object.keys(pins).filter(n => pins[n]).map(n =>
+    '<button type="button" class="chip" aria-pressed="true" title="Remove this filter" data-gw-action="unpin" data-gw-value="' + n + '">'
+    + PIN_LABELS[n] + ": " + esc(pins[n]) + ' &times;</button>').join("");
   // "Suppressed" shows exactly what this checkbox hides.
   document.getElementById("f-hide-noise").disabled = activeChips.has("suppressed");
 }
@@ -3117,7 +3326,15 @@ function toggleChip(name) {
 
 function clearChips() {
   activeChips.clear();
+  for (const name in pins) pins[name] = "";
   showChipState();
+}
+
+/** Set exact filters, for example {src: "192.0.2.7"}, and reload the events. */
+function pinFilters(values) {
+  Object.assign(pins, values);
+  showChipState();
+  return loadEvents(0);
 }
 
 function toggleDensity() {
@@ -3152,6 +3369,7 @@ function moveSelection(step) {
   const at = rows.findIndex(r => r.dataset.gwValue === selectedEventId);
   const next = at < 0 ? 0 : Math.min(rows.length - 1, Math.max(0, at + step));
   selectEventRow(rows[next].dataset.gwValue, true);
+  if (expandedEventId) openEventDrawer(selectedEventId);  // an open drawer follows the selection
 }
 
 // Keyboard triage: "/" search, j/k move, Enter open or close, Esc close, then clear.
@@ -3162,7 +3380,7 @@ document.addEventListener("keydown", function (e) {
   const typing = t.matches && t.matches("input:not([type=checkbox]), select, textarea");
   if (e.key === "Escape") {
     if (typing) t.blur();
-    else if (expandedEventId) toggleDrawer(expandedEventId);
+    else if (expandedEventId) closeEventDrawer();
     else { selectEventRow(null); if (document.activeElement) document.activeElement.blur(); }
   } else if (typing) {
     return;
@@ -3188,6 +3406,8 @@ async function loadTelemetry() {
     el.innerHTML = '<span class="dim">Counts are unavailable: ' + esc(String(err)) + '</span>';
     return;
   }
+  const engine = d.engine || {};
+  const engineText = engine.engine === "rattle" ? "Verified scorer active" : engine.engine === "python" ? "Python fallback in use" : "Explanations off";
   const num = v => Number(v || 0).toLocaleString();
   const trend = d.actionable_trend || [];
   const top = Math.max(1, ...trend);
@@ -3205,6 +3425,7 @@ async function loadTelemetry() {
     + '<svg width="' + trend.length * 4 + '" height="18" role="img" aria-label="' + label + '"><title>' + label + '</title>' + bars + '</svg></span>'
     + '<span class="tel-item"><span class="dim">Busiest sources, 24h</span>' + (sources || none) + '</span>'
     + '<span class="tel-item"><span class="dim">Busiest ports, 24h</span>' + (ports || none) + '</span>'
+    + '<span class="tel-item" title="' + esc(engine.detail || "Explanations come from the formally verified Rattle scorer") + '"><span class="badge ' + (engine.engine === "rattle" ? "t-ok" : "t-warn") + '">' + engineText + '</span></span>'
     + '<span class="tel-item tel-poll dim' + (d.poll_stale ? " stale" : "") + '">'
     + (d.last_poll_ms ? "Last poll " + attAgo(d.last_poll_ms, d.now_ms) + (d.poll_stale ? ", later than expected" : "") : "The collector has not polled yet") + '</span>';
 }
@@ -3222,6 +3443,14 @@ document.addEventListener("click", function (e) {
     else selectTool(d.toolId || "");
   } else if (action === "filter-source") {
     filterBySource(d.gwValue || "");
+  } else if (action === "unpin") {
+    pinFilters({ [d.gwValue]: "" });
+  } else if (action === "close-event") {
+    closeEventDrawer();
+  } else if (action === "pivot") {
+    pivotFromEvent(d.gwValue);
+  } else if (action === "rule-form") {
+    showRuleForm();
   } else if (action === "filter-port") {
     filterByPort(Number(d.gwValue || 0));
   } else if (action === "toggle-drawer") {
@@ -3230,8 +3459,6 @@ document.addEventListener("click", function (e) {
     openDossierDrawer(d.gwValue || "");
   } else if (action === "entity-view") {
     openEntityView(d.gwValue || "");
-  } else if (action === "suppress") {
-    suppressEvent(e, d.gwMac || "", d.gwIp || "", d.gwKind || "", Number(d.gwPort || 0), d.gwPolicy || "");
   } else if (action === "pelicancase-capture") {
     capturePelicanCase(d.gwIp || "", d.gwMac || "", d.gwEventId || "");
   } else if (action === "goosecage-quarantine") {
@@ -3655,9 +3882,9 @@ function resetFilters() {
   loadAll();
 }
 
+/** Show one source's events. Exact, so 192.0.2.5 does not also find 192.0.2.52. */
 function filterBySource(term) {
-  document.getElementById("f-q").value = term;
-  loadEvents(0);
+  pinFilters({ src: term });
 }
 
 function filterByPort(port) {
@@ -3852,6 +4079,8 @@ async function loadEvents(offset) {
     crowdsec_only: document.getElementById("f-cs-only").checked ? "1" : "0",
     rollup: fold ? "1" : "0",
     only: [...activeChips].join(","),
+    ...pins,
+    explain: "1",
     limit: String(PAGE_LIMIT),
     offset: String(currentOffset),
   });
@@ -3879,15 +4108,14 @@ async function loadEvents(offset) {
     const srcSub = [ev.src_ip, ev.src_mac, ev.src_vendor].filter(Boolean).join(" · ");
     const dstTxt = (ev.dst_ip || "-") + (ev.dst_port ? (":" + ev.dst_port) : "");
     const protoTxt = [ev.protocol, ev.dst_network || (ev.dst_vlan ? "VLAN " + ev.dst_vlan : "")].filter(Boolean).join(" · ");
-    const policyTxt = ev.policy_name || ev.signature || ev.title || "-";
+    const rawTxt = [ev.policy_name || ev.signature, ev.title].filter((t, i, all) => t && all.indexOf(t) === i).join(" · ") || "-";
+    const say = ev.explain ? ev.explain.summary : "";
 
     let badges = "";
     if (ev.crowdsec_blocked) badges += '<span class="badge b-CS" title="' + esc(ev.crowdsec_reason) + '">Blocked by CrowdSec</span> ';
     if (ev.noise_reason === "greenbone-scan") badges += '<span class="badge b-GB">Greenbone Scan</span> ';
     else if (ev.noise_reason) badges += '<span class="badge b-INFO">' + esc(ev.noise_reason) + '</span> ';
-    if (ev.flags_csv && ev.flags_csv !== "none") {
-      badges += '<span class="dim mono">' + esc(ev.flags_csv) + '</span>';
-    }
+    badges += flagBadges(ev);
 
     const risk = Number(ev.risk_code || 0);
     const rowCls = (risk >= 3 && ev.actionable && !ev.known_noise) ? " ev-alert-" + risk
@@ -3898,33 +4126,203 @@ async function loadEvents(offset) {
       + '<td>' + toolBadgeHtml(ev.source_tool) + ' <span class="badge b-KIND">' + esc(ev.kind) + '</span></td>'
       + '<td><div class="mono">' + esc(srcLabel) + (ev.src_ip && gwDossierIps.has(ev.src_ip) ? '<button type="button" class="dossier-chip" data-gw-action="dossier" data-gw-stop="1" data-gw-value="' + esc(ev.src_ip) + '">DOSSIER</button>' : '') + '</div><div class="dim">' + esc(srcSub) + '</div></td>'
       + '<td><div class="mono">' + esc(dstTxt) + '</div><div class="dim">' + esc(protoTxt) + '</div></td>'
-      + '<td><div>' + esc(policyTxt) + '</div><div class="dim">' + esc(ev.title) + '</div></td>'
+      + '<td>' + (say ? '<div class="ev-say">' + esc(say) + '</div><div class="dim ev-raw">' : '<div>') + esc(rawTxt) + '</div></td>'
       + '<td>' + badges + '</td>'
       + '</tr>';
-
-    if (expandedEventId === ev.event_id) {
-      let prettyRaw = ev.raw_json || "{}";
-      try { prettyRaw = JSON.stringify(JSON.parse(prettyRaw), null, 2); } catch (_) {}
-      html += '<tr class="drawer-row"><td colspan="7">'
-        + '<div class="drawer-grid">'
-        + '<div class="kv"><strong>Source Identity</strong>' + esc(srcLabel) + '<br><span class="dim mono">IP: ' + esc(ev.src_ip || "-") + ' | MAC: ' + esc(ev.src_mac || "-") + ' | VLAN: ' + esc(ev.src_vlan) + ' (' + esc(ev.src_network || "-") + ')</span></div>'
-        + '<div class="kv"><strong>Rattle Verified Verdict</strong><span class="badge b-' + esc(ev.risk_label) + '">' + esc(ev.risk_label) + ' (' + ev.risk_code + ')</span> &nbsp;<span class="mono">mask=' + ev.flags_mask + '</span><br><span class="dim mono">flags: ' + esc(ev.flags_csv) + ' | actionable=' + ev.actionable + '</span></div>'
-        + '<div class="kv"><strong>Actions &amp; Triage</strong><button data-gw-action="suppress" data-gw-mac="' + esc(ev.src_mac) + '" data-gw-ip="' + esc(ev.src_ip) + '" data-gw-kind="' + esc(ev.kind) + '" data-gw-port="' + Number(ev.dst_port || 0) + '" data-gw-policy="' + esc(ev.policy_name) + '">Suppress Pattern</button>' + (ev.src_ip && gwDossierIps.has(ev.src_ip) ? ' <button data-gw-action="dossier" data-gw-stop="1" data-gw-value="' + esc(ev.src_ip) + '">Open Attacker Dossier</button>' : '') + ' <button data-gw-action="pelicancase-capture" data-gw-stop="1" data-gw-ip="' + esc(ev.src_ip || "") + '" data-gw-mac="' + esc(ev.src_mac || "") + '" data-gw-event-id="' + esc(ev.event_id || "") + '">PelicanCase Triage</button>' + ((ev.src_mac || ev.src_ip) ? ' <button data-gw-action="goosecage-quarantine" data-gw-stop="1" data-gw-ip="' + esc(ev.src_ip || "") + '" data-gw-mac="' + esc(ev.src_mac || "") + '">GooseCage Quarantine</button>' : '') + '</div>'
-        + '</div>'
-        + '<div class="kv"><strong>Message</strong>' + esc(ev.message || ev.title || "-") + '</div>'
-        + '<pre class="raw-json">' + esc(prettyRaw) + '</pre>'
-        + '</td></tr>';
-    }
   }
   const hadFocus = tbody.contains(document.activeElement);
   tbody.innerHTML = html;
   selectEventRow(selectedEventId, hadFocus);
 }
 
+// Flags of GooseWatch's own events: [label, colour, what it means]. Text for the tooltips.
+const FLAG_INFO = {
+  honeypot_hit: ["Honeypot", "danger", "It contacted a honeypot, a decoy nothing should normally use. Always raises the score."],
+  cross_vlan: ["Crossed VLANs", "warn", "Source and target are on different VLANs. Raises the score, more so on a sensitive port."],
+  lateral_port: ["Sensitive port", "warn", "The port is used for remote access, file sharing, databases or containers."],
+  wan_inbound: ["From internet", "info", "It came from outside your network. For context only: it does not raise the score."],
+  unknown_device: ["Unknown device", "warn", "The source is not in the client list. Raises honeypot hits to critical."],
+  port_sweep: ["Port sweep", "danger", "The source tried at least 5 ports within 10 minutes. Raises the score."],
+  ips_high_sev: ["Serious intrusion alert", "danger", "Intrusion detection rated it high severity. Raises the score."],
+  known_noise: ["Known noise", "ok", "It matches something marked as expected. Lowers the score."],
+};
+
+/** Readable badges for an event's flags. Plugin events keep the plugin's own flag names. */
+function flagBadges(ev) {
+  const native = ev.source_tool === "unifi";
+  return String(ev.flags_csv || "").split(",").map(f => f.trim()).filter(f => f && f !== "none").map(f => {
+    const [label, tone, text] = (native && FLAG_INFO[f]) || [f.replace(/[_-]+/g, " "), "info", "Flag set by " + ev.source_tool];
+    return '<span class="badge flag t-' + tone + '" title="' + esc(text) + '">' + esc(label) + '</span>';
+  }).join(" ");
+}
+
+// ---------------------------------------------------------------------------
+// Event detail drawer
+// ---------------------------------------------------------------------------
+let drawerEvent = null;   // event shown in the drawer, used by its buttons
+
 function toggleDrawer(eventId) {
-  selectedEventId = eventId;
-  expandedEventId = (expandedEventId === eventId) ? null : eventId;
-  loadEvents(currentOffset);
+  if (expandedEventId === eventId) { closeEventDrawer(); return; }
+  selectEventRow(eventId, false);
+  openEventDrawer(eventId).then(() => {
+    if (expandedEventId === eventId) document.getElementById("ev-drawer-title").focus({ preventScroll: true });
+  });
+}
+
+function closeEventDrawer() {
+  if (!expandedEventId) return;
+  expandedEventId = null;
+  drawerEvent = null;
+  document.getElementById("ev-drawer").classList.remove("open");
+  if (selectedEventId) selectEventRow(selectedEventId, true);
+}
+
+async function openEventDrawer(eventId) {
+  expandedEventId = eventId;
+  const body = document.getElementById("ev-drawer-body");
+  document.getElementById("ev-drawer").classList.add("open");
+  let d;
+  try {
+    d = await apiGet("/api/event?id=" + encodeURIComponent(eventId));
+  } catch (err) {
+    if (expandedEventId !== eventId) return;
+    drawerEvent = null;
+    body.innerHTML = '<p>Could not load this event: ' + esc(String(err)) + '</p>';
+    return;
+  }
+  if (expandedEventId !== eventId) return;  // another event was opened meanwhile
+  drawerEvent = d.event;
+  body.innerHTML = eventDetailHtml(d);
+  body.scrollTop = 0;
+}
+
+function eventDetailHtml(d) {
+  const ev = d.event, x = ev.explain, src = d.source;
+  const button = (value, text) => '<button type="button" class="secondary" data-gw-action="pivot" data-gw-value="' + value + '">' + text + '</button>';
+  const flags = flagBadges(ev);
+  let html = '<div>' + toolBadgeHtml(ev.source_tool) + ' <span class="badge b-' + esc(ev.risk_label) + '">' + esc(ev.risk_label) + '</span> <span class="dim">' + esc(ev.ts_local) + '</span></div>'
+    + '<p class="ev-story">' + esc(x ? x.summary : (ev.title || ev.message || "No description.")) + '</p>';
+  if (ev.known_noise) html += '<p class="dim">Suppressed as known noise' + (ev.noise_reason ? ': ' + esc(ev.noise_reason) : '') + '</p>';
+
+  html += '<h3>Why this was flagged</h3>';
+  if (x) {
+    html += '<ul class="ev-reasons">' + x.reasons.map(r => '<li><span class="badge t-' + esc(r.tone) + '">' + esc(r.label) + '</span> ' + esc(r.text) + '</li>').join("") + '</ul>'
+      + '<h3>What to check</h3><div class="ev-check"><strong>' + esc(x.action.title) + '</strong><ul>' + x.action.steps.map(t => '<li>' + esc(t) + '</li>').join("") + '</ul></div>';
+    if (x.service.label) html += '<h3>About the target port</h3><div><strong>' + esc(x.service.label) + '.</strong> ' + esc(x.service.note) + '</div>';
+  } else {
+    html += (flags || '<span class="dim">No flags recorded.</span>')
+      + (ev.source_tool !== "unifi" ? '<p class="dim">Scored by ' + esc(ev.source_tool) + ', which wrote the description above.</p>' : '');
+  }
+
+  html += '<h3>Source</h3>';
+  if (src) {
+    html += '<dl class="ev-facts">'
+      + '<dt>Name</dt><dd>' + esc(ev.src_name || ev.src_hostname || "not named") + '</dd>'
+      + '<dt>First seen</dt><dd>' + attAgo(src.first_seen_ms, d.now_ms) + '</dd>'
+      + '<dt>Last seen</dt><dd>' + attAgo(src.last_seen_ms, d.now_ms) + '</dd>'
+      + '<dt>Events</dt><dd>' + src.hits_24h.toLocaleString() + ' in 24h, ' + src.hits_7d.toLocaleString() + ' in 7 days, ' + src.hits_total.toLocaleString() + ' in the archive</dd>'
+      + '<dt>Top ports</dt><dd>' + (src.top_ports.map(p => esc((p.service ? p.service + " " : "") + p.dst_port) + ' <span class="dim">×' + p.hits.toLocaleString() + '</span>').join(", ") || "none recorded") + '</dd>'
+      + '<dt>Rules</dt><dd>' + (src.rules.map(r => '#' + Number(r.id) + ' ' + esc(r.note || "no note") + ' <span class="dim">(' + (r.matches_event ? "covers this event" : "same source, other events") + ')</span>').join("<br>") || "no suppression rules") + '</dd>'
+      + '</dl>';
+  } else {
+    html += '<div class="dim">' + (ev.src_device ? esc(ev.src_device) : 'No network address was recorded.') + '</div>';
+  }
+
+  const pivots = (src ? button("source", "Filter by this source") : "")
+    + (ev.dst_ip || ev.dst_port ? button("target", "Filter by this target" + (ev.dst_port ? "/port" : "")) : "")
+    + (ev.src_vlan && ev.dst_vlan ? button("vlans", "Filter by this VLAN pair") : "");
+  html += (pivots ? '<h3>Show similar events</h3><div class="ev-actions">' + pivots + '</div>' : "")
+    + '<h3>Act</h3><div class="ev-actions">'
+    + '<button type="button" data-gw-action="rule-form">Create suppression rule</button>'
+    + (ev.src_ip && gwDossierIps.has(ev.src_ip) ? '<button type="button" class="secondary" data-gw-action="dossier" data-gw-value="' + esc(ev.src_ip) + '">Open attacker dossier</button>' : '')
+    + '<button type="button" class="secondary" data-gw-action="pelicancase-capture" data-gw-ip="' + esc(ev.src_ip) + '" data-gw-mac="' + esc(ev.src_mac) + '" data-gw-event-id="' + esc(ev.event_id) + '">PelicanCase triage</button>'
+    + (ev.src_mac || ev.src_ip ? '<button type="button" class="danger" data-gw-action="goosecage-quarantine" data-gw-ip="' + esc(ev.src_ip) + '" data-gw-mac="' + esc(ev.src_mac) + '">GooseCage quarantine</button>' : '')
+    + '</div><div id="ev-rule-slot"></div>';
+
+  let raw = ev.raw_json || "{}";
+  try { raw = JSON.stringify(JSON.parse(raw), null, 2); } catch (_) {}
+  const facts = [["Event ID", ev.event_id], ["Source", [ev.src_ip, ev.src_mac, ev.src_vendor].filter(Boolean).join(" · ")],
+    ["Source VLAN", ev.src_vlan + (ev.src_network ? " (" + ev.src_network + ")" : "")], ["Target", [ev.dst_ip, ev.dst_name].filter(Boolean).join(" · ")],
+    ["Target VLAN", ev.dst_vlan + (ev.dst_network ? " (" + ev.dst_network + ")" : "")], ["Port", ev.dst_port], ["Protocol", ev.protocol],
+    ["Kind", ev.kind], ["Policy", ev.policy_name], ["Signature", ev.signature], ["Message", ev.message],
+    ["Risk", ev.risk_code + " " + ev.risk_label], ["flags_mask", ev.flags_mask], ["flags_csv", ev.flags_csv], ["actionable", ev.actionable]];
+  return html + '<details><summary>Raw details</summary><dl class="ev-facts mono" style="font-size:11px;margin-top:8px">'
+    + facts.map(f => '<dt>' + f[0] + '</dt><dd>' + esc(f[1] === "" || f[1] == null ? "-" : f[1]) + '</dd>').join("")
+    + '</dl><pre class="raw-json">' + esc(raw) + '</pre></details>';
+}
+
+/** Drawer buttons that filter the event stream to events like the open one. */
+function pivotFromEvent(what) {
+  const ev = drawerEvent;
+  if (!ev) return;
+  for (const id of ["f-kind", "f-risk", "f-vlan"]) document.getElementById(id).value = "all";
+  document.getElementById("f-q").value = "";
+  document.getElementById("f-port").value = "";
+  clearChips();
+  // A suppressed event would otherwise vanish from its own results.
+  if (ev.known_noise) document.getElementById("f-hide-noise").checked = false;
+  if (what === "source") {
+    pinFilters({ src: eventSourceKey(ev)[1] });
+  } else if (what === "target") {
+    document.getElementById("f-port").value = ev.dst_port || "";
+    pinFilters({ dst: ev.dst_ip });
+  } else {
+    document.getElementById("f-vlan").value = String(ev.src_vlan);
+    pinFilters({ dst_vlan: String(ev.dst_vlan) });
+  }
+}
+
+/**
+ * Source field for filters and suppression prefill: [column, value].
+ * Inbound WAN traffic is keyed by IP. A MAC seen on that side belongs to the
+ * gateway, so a rule on src_mac would hide unrelated internet sources.
+ * LAN events keep the MAC when one was recorded.
+ */
+function eventSourceKey(ev) {
+  if (ev && ev.wan_inbound && ev.src_ip) return ["src_ip", ev.src_ip];
+  if (ev && ev.src_mac) return ["src_mac", ev.src_mac];
+  if (ev && ev.src_ip) return ["src_ip", ev.src_ip];
+  return ["", ""];
+}
+
+/** Suppression rule form, filled in from the open event. Unticked fields match anything. */
+function showRuleForm() {
+  const ev = drawerEvent, slot = document.getElementById("ev-rule-slot");
+  if (!ev || slot.firstChild) return;
+  const field = (name, value, label) => value ? '<label><input type="checkbox" name="' + name + '" checked> ' + label + ' <span class="mono">' + esc(value) + '</span></label>' : '';
+  const src = eventSourceKey(ev);
+  slot.innerHTML = '<form class="ev-rule-form"><strong>Hide events that match all of these</strong>'
+    + field(src[0], src[1], "Source")
+    + field("kind", ev.kind, "Kind") + field("dst_port", ev.dst_port, "Target port") + field("policy_name", ev.policy_name, "Policy")
+    + '<label><span>Note</span> <input type="text" name="note" maxlength="200" placeholder="Why this is expected"></label>'
+    + '<div class="dim" role="status" style="margin:6px 0"></div>'
+    + '<button type="submit">Save rule</button></form>';
+  const form = slot.firstChild;
+  form.addEventListener("submit", e => { e.preventDefault(); saveRule(form, ev); });
+  form.elements.note.focus();
+}
+
+async function saveRule(form, ev) {
+  const status = form.querySelector("[role=status]");
+  const rule = { note: form.elements.note.value.trim() };
+  for (const box of form.querySelectorAll("input[type=checkbox]:checked")) rule[box.name] = ev[box.name];
+  if (Object.keys(rule).length < 2) {
+    status.textContent = "Tick at least one field, or the rule would hide everything.";
+    return;
+  }
+  const btn = form.querySelector("button");
+  btn.disabled = true;
+  status.textContent = "Saving...";
+  try {
+    const r = await fetch("/api/suppressions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(rule) });
+    const reply = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(reply.error || "HTTP " + r.status);
+    form.innerHTML = '<div role="status">Rule #' + Number(reply.id) + ' saved. Matching events are now hidden.' + (reply.warning ? ' ' + esc(reply.warning) : '') + '</div>';
+    await loadAll();
+  } catch (err) {
+    btn.disabled = false;
+    status.textContent = "The rule was not saved: " + err.message;
+  }
 }
 
 function pageStep(dir) {
@@ -3932,37 +4330,11 @@ function pageStep(dir) {
   if (next >= 0 && next < lastTotalMatched) loadEvents(next);
 }
 
-async function suppressEvent(e, srcMac, srcIp, kind, dstPort, policyName) {
-  e.stopPropagation();
-  const note = prompt("Optional note for this suppression rule (e.g. 'Expected IoT multicast'):", "User suppressed via UI");
-  if (note === null) return;
-  const payload = {
-    src_mac: srcMac || "",
-    src_ip: srcMac ? "" : (srcIp || ""),
-    kind: kind || "",
-    dst_port: dstPort > 0 ? dstPort : null,
-    policy_name: policyName || "",
-    note: note.trim(),
-  };
-  const r = await fetch("/api/suppressions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!r.ok) {
-    alert("Failed to create suppression rule: HTTP " + r.status);
-    return;
-  }
-  const saved = await r.json();
-  if (saved.warning) alert(saved.warning);
-  await loadAll();
-}
-
 async function loadRules() {
   const d = await apiGet("/api/suppressions");
   const tbody = document.getElementById("tbl-rules");
   if (!d.rules || d.rules.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="7" class="dim">No custom suppression rules yet. Click any event row and choose "Suppress Pattern".</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" class="dim">No custom suppression rules yet. Open an event and choose "Create suppression rule".</td></tr>';
     return;
   }
   tbody.innerHTML = d.rules.map(r => '<tr>'
@@ -5224,6 +5596,8 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                 self.handle_telemetry(qs)
             elif path == "/api/events":
                 self.handle_events(qs)
+            elif path == "/api/event":
+                self.handle_event_detail(qs)
             elif path == "/api/scanners":
                 self.handle_scanners(qs)
             elif path == "/api/suppressions":
@@ -7297,7 +7671,30 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                 d = dict(r)
                 d["ts_local"] = format_ts_local(int(d["ts_ms"] or 0))
                 events.append(d)
-            self.send_json({"total": total, "folded_count": folded, "events": events})
+            reply = {"total": total, "folded_count": folded, "events": events}
+            if (qs.get("explain") or ["0"])[0] == "1":
+                reply["explain_engine"] = explain_rows(conn, events)
+            self.send_json(reply)
+        finally:
+            conn.close()
+
+    def handle_event_detail(self, qs: dict[str, list[str]]) -> None:
+        """GET /api/event?id=...: one event, its explanation, and what is known about its source."""
+        conn = get_db()
+        try:
+            row = conn.execute("SELECT * FROM events WHERE event_id = ?", ((qs.get("id") or [""])[0],)).fetchone()
+            if row is None:
+                self.send_json({"error": "no such event"}, HTTPStatus.NOT_FOUND)
+                return
+            ev = dict(row)
+            ev["ts_local"] = format_ts_local(int(ev["ts_ms"] or 0))
+            engine = explain_rows(conn, [ev])
+            self.send_json({
+                "event": ev,
+                "explain_engine": engine,
+                "now_ms": int(time.time() * 1000),
+                "source": source_context(conn, ev),
+            })
         finally:
             conn.close()
 
