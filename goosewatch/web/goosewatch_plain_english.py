@@ -12,7 +12,7 @@ Purpose:
   is decided by the verified scorer (honeypot-audit --explain, reached through
   goosewatch_explain.py), so the text cannot disagree with the risk level.
 
-Inputs:  an event row and its explain_events() result.
+Inputs:  an event row and its explain_events() result, or a rollup pattern name.
 Outputs: plain dicts and strings. The page escapes them before display.
 
 Standard library only; no network, file, or database access.
@@ -101,6 +101,16 @@ URGENT_WAN = ("Act on this now", [
     "Check that the target can't be reached from the internet: look for a port forward or UPnP rule to it.",
     "Use \"Filter by this source\" to see what else this address tried.",
     "Block the address at the gateway if it keeps coming back."])
+
+# incident pattern name (honeypot-audit --rollup) -> (label, what it means)
+PATTERN_TEXT = {
+    "single_hit": ("Single event", "One event, with nothing else from this source around it."),
+    "repeated_probe": ("Repeated tries", "The same source kept trying a few ports or targets."),
+    "port_sweep": ("Port sweep", "One source tried 5 or more ports, looking for a way in."),
+    "host_sweep": ("Host sweep", "One source tried 5 or more targets, looking for a way in."),
+    "cross_vlan_lateral": ("Crossed VLANs to a sensitive port", "A device reached for another VLAN on a port that can give control or data."),
+    "wan_scanner_burst": ("Internet scan", "An internet address tried many ports or targets, or the same one many times within an hour."),
+}
 
 
 def port_label(port: int, protocol: str, names: dict[int, str]) -> str:

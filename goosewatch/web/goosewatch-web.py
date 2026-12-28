@@ -24,6 +24,7 @@ Outputs:
       GET  /api/attention          Open HIGH/CRITICAL alerts by device, compared with its normal
       GET  /api/telemetry          Compact 24h/7d counts, busiest sources & ports, last collector poll
       GET  /api/events             FTS5 full-text search & multi-filter event query
+      GET  /api/incidents          Matching events grouped into bursts per source, highest priority first
       GET  /api/event?id=          One event, explained, with its source's history and rules
       GET  /api/scanners           Top scanning devices & top probed ports
       GET  /api/suppressions       List user-defined noise suppression rules
@@ -456,6 +457,15 @@ EVENT_CHIP_SQL = {
 }
 
 
+# SQL for each kind of incident_group() key, so that opening an incident lists exactly its events.
+INCIDENT_GROUP_SQL = {
+    "src_mac": "e.src_mac = ? AND NOT (e.wan_inbound = 1 AND e.src_ip <> '')",
+    "src_ip": "e.src_ip = ? AND (e.src_mac = '' OR e.wan_inbound = 1)",
+    "src_device": "e.src_mac = '' AND e.src_ip = '' AND e.src_device = ?",
+    "source_tool": "e.src_mac = '' AND e.src_ip = '' AND COALESCE(e.src_device, '') = '' AND e.source_tool = ?",
+}
+
+
 def event_filters(qs: dict[str, list[str]]) -> tuple[str, str, list[object]]:
     """
     Turn the event stream's query parameters into SQL.
@@ -495,6 +505,15 @@ def event_filters(qs: dict[str, list[str]]) -> tuple[str, str, list[object]]:
     if arg("dst_vlan", "").isdigit():
         where.append("e.dst_vlan = ?")
         params.append(int(arg("dst_vlan", "")))
+    # One incident's events: its source group and the times of its first and last event.
+    column, _, value = arg("group", "").partition("=")
+    if column in INCIDENT_GROUP_SQL:
+        where.append(INCIDENT_GROUP_SQL[column])
+        params.append(value)
+    for name, op in (("since", ">="), ("until", "<=")):
+        if arg(name, "").isdigit():
+            where.append(f"e.ts_ms {op} ?")
+            params.append(int(arg(name, "")))
     # Every selected chip must match. Unknown names are ignored.
     chips = [c for c in EVENT_CHIP_SQL if c in arg("only", "").lower().split(",")]
     where += [EVENT_CHIP_SQL[c] for c in chips]
@@ -860,6 +879,155 @@ def source_context(conn: sqlite3.Connection, ev: dict[str, Any]) -> dict[str, An
             for r in ports if r["dst_port"]
         ][:5],
         "rules": rules,
+    }
+
+
+INCIDENT_GAP_MS = 30 * 60 * 1000  # a source quiet for longer than this starts a new incident
+INCIDENT_MAX_EVENTS = 50000       # newest matching events read per request; the reply says when it stops here
+
+
+def incident_group(ev: Any) -> tuple[str, str]:
+    """Return the (column, value) an event is grouped by: its address, else its container or tool."""
+    column, value = event_source_key(ev)
+    if value:
+        return column, value
+    return ("src_device", ev["src_device"]) if ev["src_device"] else ("source_tool", ev["source_tool"])
+
+
+def collect_incidents(rows: Any) -> list[dict[str, Any]]:
+    """
+    Group events, given newest first, into bursts: same source, with no gap over
+    INCIDENT_GAP_MS. Rows are read one by one, so only the groups stay in memory.
+    """
+    groups: list[dict[str, Any]] = []
+    current: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in rows:
+        ts, risk = int(r["ts_ms"]), int(r["risk_code"])
+        key = incident_group(r)
+        g = current.get(key)
+        if g is None or g["first_ms"] - ts > INCIDENT_GAP_MS:
+            g = current[key] = {
+                "group": "=".join(key), "first_ms": ts, "last_ms": ts, "hits": 0, "max_risk": -1, "flags": 0,
+                "title": "", "name": "", "src_ip": "", "src_vlan": 0, "wan": False,
+                "ports": set(), "targets": set(), "tools": set(),
+            }
+            groups.append(g)
+        g["first_ms"] = ts
+        g["hits"] += 1
+        g["tools"].add(r["source_tool"])
+        if risk > g["max_risk"]:
+            g["max_risk"], g["title"] = risk, r["title"] or ""
+        # Plugins store their own scorer's bits in flags_mask, so only GooseWatch's own events count.
+        if r["source_tool"] == "unifi":
+            g["flags"] |= int(r["flags_mask"])
+        g["wan"] = g["wan"] or bool(r["wan_inbound"])
+        g["name"] = g["name"] or r["src_name"] or r["src_hostname"] or r["src_device"] or ""
+        g["src_ip"] = g["src_ip"] or r["src_ip"]
+        g["src_vlan"] = g["src_vlan"] or int(r["src_vlan"] or 0)
+        if r["dst_port"]:
+            g["ports"].add(int(r["dst_port"]))
+        if r["dst_ip"]:
+            g["targets"].add(r["dst_ip"])
+    return groups
+
+
+def rate_incidents(groups: list[dict[str, Any]]) -> str:
+    """
+    Add priority, pattern, and needs_attention to each group with one scorer call.
+    Without the scorer files, a group keeps its highest event risk and no pattern.
+    Returns the engine that answered, or "".
+    """
+    for g in groups:
+        g.update(priority=g["max_risk"], pattern="", needs_attention=g["max_risk"] >= 3)
+    if goosewatch_explain is None or not groups:
+        return ""
+    batch = goosewatch_explain.rollup_groups([
+        {
+            "group_id": str(i),
+            "hit_count": g["hits"],
+            "distinct_ports": len(g["ports"]),
+            "distinct_targets": len(g["targets"]),
+            "max_risk_code": g["max_risk"],
+            "any_cross_vlan": int(bool(g["flags"] & 2)),
+            "any_lateral_port": int(bool(g["flags"] & 4)),
+            "any_unknown_device": int(bool(g["flags"] & 16)),
+            "span_minutes": (g["last_ms"] - g["first_ms"]) // 60000,
+            "any_wan_inbound": int(bool(g["flags"] & 8)),
+        }
+        for i, g in enumerate(groups)
+    ])
+    for g, result in zip(groups, batch.results):
+        if result is not None:
+            g.update(priority=result["incident_priority"], pattern=result["pattern"],
+                     needs_attention=bool(result["needs_attention"]))
+    return batch.engine
+
+
+def build_incidents(conn: sqlite3.Connection, qs: dict[str, list[str]], limit: int, offset: int) -> dict[str, Any]:
+    """Group the events that match the event stream's filters, highest priority first, then newest."""
+    join_sql, where_sql, params = event_filters(qs)
+    if (qs.get("rollup") or ["0"])[0] == "1":
+        fold_sql, fold_params = incident_fold_filter(conn, join_sql, where_sql, params)
+        where_sql += fold_sql
+        params += fold_params
+    groups = collect_incidents(conn.execute(
+        f"""
+        SELECT e.ts_ms, e.source_tool, e.title, e.src_mac, e.src_ip, e.src_name, e.src_hostname, e.src_device,
+               e.src_vlan, e.wan_inbound, e.dst_ip, e.dst_port, e.risk_code, e.flags_mask
+        FROM events e {join_sql} WHERE {where_sql}
+        ORDER BY e.ts_ms DESC LIMIT ?
+        """,
+        params + [INCIDENT_MAX_EVENTS],
+    ))
+    covered = sum(g["hits"] for g in groups)
+    matching = covered
+    if covered >= INCIDENT_MAX_EVENTS:
+        matching = conn.execute(f"SELECT COUNT(*) FROM events e {join_sql} WHERE {where_sql}", params).fetchone()[0]
+    engine = rate_incidents(groups)
+    groups.sort(key=lambda g: (-g["priority"], -g["last_ms"], g["group"]))
+
+    labels = ("INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL")
+    incidents = []
+    for g in groups[offset:offset + limit]:
+        ports = sorted(g["ports"])
+        pattern_label, pattern_text = (
+            goosewatch_plain_english.PATTERN_TEXT[g["pattern"]] if g["pattern"] else ("", ""))
+        incidents.append({
+            "group": g["group"],
+            "source": g["name"] or g["src_ip"] or g["group"].partition("=")[2],
+            "src_ip": g["src_ip"],
+            "src_vlan": g["src_vlan"],
+            "wan_inbound": g["wan"],
+            "first_ms": g["first_ms"],
+            "last_ms": g["last_ms"],
+            "last_local": format_ts_local(g["last_ms"]),
+            "hits": g["hits"],
+            "distinct_ports": len(ports),
+            "ports": [{"dst_port": p, "service": PORT_NAMES.get(p, "")} for p in ports[:3]],
+            "port_min": ports[0] if ports else 0,
+            "port_max": ports[-1] if ports else 0,
+            "distinct_targets": len(g["targets"]),
+            "target": next(iter(g["targets"])) if len(g["targets"]) == 1 else "",
+            "tools": sorted(g["tools"]),
+            "title": g["title"],
+            "max_risk": g["max_risk"],
+            "max_risk_label": labels[g["max_risk"]],
+            "priority": g["priority"],
+            "priority_label": labels[g["priority"]],
+            "pattern": g["pattern"],
+            "pattern_label": pattern_label,
+            "pattern_text": pattern_text,
+            "needs_attention": g["needs_attention"],
+        })
+    return {
+        "total": len(groups),
+        "needs_attention": sum(g["needs_attention"] for g in groups),
+        "events_covered": covered,
+        "events_matching": matching,
+        "oldest_ms": min((g["first_ms"] for g in groups), default=0),
+        "gap_minutes": INCIDENT_GAP_MS // 60000,
+        "engine": engine,
+        "incidents": incidents,
     }
 
 
@@ -1518,8 +1686,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
   @media (hover: none) { .kbd-hint { display: none; } }
   @media (max-width: 720px) { .chip { padding: 8px 12px; } .tel-poll { margin-left: 0; } }
-  #tbl-events tr.ev-sel td { background: var(--bg-hover); opacity: 1; }
-  #tbl-events tr.ev-sel { outline: 1px solid var(--cyan); outline-offset: -1px; }
+  .view-toggle { display: inline-flex; margin-right: 6px; }
+  .view-toggle .chip:first-child { border-radius: 999px 0 0 999px; }
+  .view-toggle .chip:last-child { border-radius: 0 999px 999px 0; border-left: 0; }
+  #events-table[hidden], #incidents-table[hidden] { display: none; }
+  .inc-events > td { padding: 0 0 8px 18px; background: #0d0620; }
+  .inc-events td:nth-child(4) { display: none; }  /* the source is the same on every row */
+  .inc-num { font-family: var(--mono); white-space: nowrap; }
+  #event-stream-panel tr.ev-sel > td { background: var(--bg-hover); opacity: 1; }
+  #event-stream-panel tr.ev-sel { outline: 1px solid var(--cyan); outline-offset: -1px; }
   /* Compact: one line per event. Details stay one click (or Enter) away. */
   .ev-compact tr.clickable td {
     padding: 3px 8px;
@@ -3106,7 +3281,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <span class="dim" id="events-count-lbl">--</span>
     </div>
     <div class="tel-strip" id="tel-strip"><span class="dim">Loading...</span></div>
-    <div class="chip-row" role="group" aria-label="One-click filters">
+    <div class="chip-row" role="group" aria-label="View and one-click filters">
+      <span class="view-toggle">
+        <button type="button" class="chip" data-stream-view="events" title="One row per event, newest first">All events</button>
+        <button type="button" class="chip" data-stream-view="incidents" title="One row per burst: events from one source with no gap over 30 minutes, highest priority first">Incidents</button>
+      </span>
       <button type="button" class="chip" data-chip="actionable" title="HIGH or CRITICAL, and not suppressed">Actionable</button>
       <button type="button" class="chip" data-chip="honeypot" title="Something touched a honeypot address">Honeypot</button>
       <button type="button" class="chip" data-chip="cross_vlan" title="Source and target are on different VLANs">Cross-VLAN</button>
@@ -3136,6 +3315,21 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <tbody id="tbl-events">
           <tr><td colspan="7" class="dim">Loading...</td></tr>
         </tbody>
+      </table>
+      <table id="incidents-table" hidden>
+        <thead>
+          <tr>
+            <th>Priority</th>
+            <th>Source</th>
+            <th>What Happened</th>
+            <th>Events</th>
+            <th>Ports</th>
+            <th>Targets</th>
+            <th>Duration</th>
+            <th>Last Seen</th>
+          </tr>
+        </thead>
+        <tbody id="tbl-incidents"></tbody>
       </table>
     </div>
     <div class="pager">
@@ -3245,6 +3439,8 @@ const activeChips = new Set();
 const pins = { src: "", dst: "", dst_vlan: "" };
 const PIN_LABELS = { src: "Source", dst: "Target", dst_vlan: "To VLAN" };
 let compactRows = false;
+let incidentView = false;     // events grouped into bursts instead of one row per event
+let openIncident = null;      // group and times of the incident whose events are listed
 let selectedEventId = null;   // row picked with j/k or a click
 let eventsRequest = 0;        // drops answers that arrive after a newer request
 
@@ -3269,6 +3465,7 @@ function saveViewToUrl() {
   }
   if (activeChips.size) p.set("only", [...activeChips].join(","));
   for (const name in pins) if (pins[name]) p.set(name, pins[name]);
+  if (incidentView) p.set("view", "incidents");
   if (compactRows) p.set("density", "compact");
   const qs = p.toString().replace(/%2C/g, ",");
   try {
@@ -3296,6 +3493,7 @@ function readViewFromUrl() {
   const known = [...document.querySelectorAll("[data-chip]")].map(b => b.dataset.chip);
   (p.get("only") || "").split(",").filter(c => known.includes(c)).forEach(c => activeChips.add(c));
   for (const name in pins) pins[name] = (p.get(name) || "").slice(0, 64);
+  incidentView = p.get("view") === "incidents";
   let saved = "";
   try { saved = localStorage.getItem("gw-density") || ""; } catch (e) { /* storage may be blocked */ }
   compactRows = (p.get("density") || saved) === "compact";
@@ -3305,7 +3503,8 @@ function readViewFromUrl() {
 function showChipState() {
   document.querySelectorAll("[data-chip]").forEach(b => b.setAttribute("aria-pressed", String(activeChips.has(b.dataset.chip))));
   document.getElementById("btn-density").setAttribute("aria-pressed", String(compactRows));
-  document.getElementById("events-table").classList.toggle("ev-compact", compactRows);
+  document.querySelectorAll("[data-stream-view]").forEach(b => b.setAttribute("aria-pressed", String((b.dataset.streamView === "incidents") === incidentView)));
+  for (const id of ["events-table", "incidents-table"]) document.getElementById(id).classList.toggle("ev-compact", compactRows);
   document.getElementById("pin-row").innerHTML = Object.keys(pins).filter(n => pins[n]).map(n =>
     '<button type="button" class="chip" aria-pressed="true" title="Remove this filter" data-gw-action="unpin" data-gw-value="' + n + '">'
     + PIN_LABELS[n] + ": " + esc(pins[n]) + ' &times;</button>').join("");
@@ -3345,12 +3544,23 @@ function toggleDensity() {
 }
 
 document.querySelectorAll("[data-chip]").forEach(b => b.addEventListener("click", () => toggleChip(b.dataset.chip)));
+document.querySelectorAll("[data-stream-view]").forEach(b => b.addEventListener("click", () => {
+  incidentView = b.dataset.streamView === "incidents";
+  openIncident = null;
+  showChipState();
+  loadEvents(0);
+}));
 document.getElementById("btn-density").addEventListener("click", toggleDensity);
+
+/** Selectable rows on screen: events, or incidents and the events of the open one. */
+function streamRows() {
+  return document.querySelectorAll(incidentView ? "#tbl-incidents tr.clickable" : "#tbl-events tr.clickable");
+}
 
 /** Highlight one event row; with focus, also bring it on screen for keyboard and screen readers. */
 function selectEventRow(eventId, focus) {
   selectedEventId = eventId;
-  for (const row of document.querySelectorAll("#tbl-events tr.clickable")) {
+  for (const row of streamRows()) {
     const on = row.dataset.gwValue === eventId;
     row.classList.toggle("ev-sel", on);
     row.tabIndex = on ? 0 : -1;
@@ -3364,12 +3574,12 @@ function selectEventRow(eventId, focus) {
 }
 
 function moveSelection(step) {
-  const rows = [...document.querySelectorAll("#tbl-events tr.clickable")];
+  const rows = [...streamRows()];
   if (!rows.length) return;
   const at = rows.findIndex(r => r.dataset.gwValue === selectedEventId);
   const next = at < 0 ? 0 : Math.min(rows.length - 1, Math.max(0, at + step));
   selectEventRow(rows[next].dataset.gwValue, true);
-  if (expandedEventId) openEventDrawer(selectedEventId);  // an open drawer follows the selection
+  if (expandedEventId && rows[next].dataset.gwAction === "toggle-drawer") openEventDrawer(selectedEventId);  // an open drawer follows the selection
 }
 
 // Keyboard triage: "/" search, j/k move, Enter open or close, Esc close, then clear.
@@ -3392,7 +3602,8 @@ document.addEventListener("keydown", function (e) {
     moveSelection(e.key === "j" ? 1 : -1);
   } else if (e.key === "Enter" && selectedEventId && !t.closest("button, a, summary")) {
     e.preventDefault();
-    toggleDrawer(selectedEventId);
+    const row = [...streamRows()].find(r => r.dataset.gwValue === selectedEventId);
+    if (row) row.click();
   }
 });
 
@@ -3443,6 +3654,10 @@ document.addEventListener("click", function (e) {
     else selectTool(d.toolId || "");
   } else if (action === "filter-source") {
     filterBySource(d.gwValue || "");
+  } else if (action === "toggle-incident") {
+    toggleIncident(el);
+  } else if (action === "incident-more") {
+    loadIncidentEvents(el);
   } else if (action === "unpin") {
     pinFilters({ [d.gwValue]: "" });
   } else if (action === "close-event") {
@@ -4062,6 +4277,35 @@ async function loadScanners() {
   }
 }
 
+/** One event as a table row, used by the event list and inside an open incident. */
+function eventRowHtml(ev) {
+  const srcLabel = ev.src_name || ev.src_hostname || ev.src_ip || "unknown";
+  const srcSub = [ev.src_ip, ev.src_mac, ev.src_vendor].filter(Boolean).join(" · ");
+  const dstTxt = (ev.dst_ip || "-") + (ev.dst_port ? (":" + ev.dst_port) : "");
+  const protoTxt = [ev.protocol, ev.dst_network || (ev.dst_vlan ? "VLAN " + ev.dst_vlan : "")].filter(Boolean).join(" · ");
+  const rawTxt = [ev.policy_name || ev.signature, ev.title].filter((t, i, all) => t && all.indexOf(t) === i).join(" · ") || "-";
+  const say = ev.explain ? ev.explain.summary : "";
+
+  let badges = "";
+  if (ev.crowdsec_blocked) badges += '<span class="badge b-CS" title="' + esc(ev.crowdsec_reason) + '">Blocked by CrowdSec</span> ';
+  if (ev.noise_reason === "greenbone-scan") badges += '<span class="badge b-GB">Greenbone Scan</span> ';
+  else if (ev.noise_reason) badges += '<span class="badge b-INFO">' + esc(ev.noise_reason) + '</span> ';
+  badges += flagBadges(ev);
+
+  const risk = Number(ev.risk_code || 0);
+  const rowCls = (risk >= 3 && ev.actionable && !ev.known_noise) ? " ev-alert-" + risk
+    : ((risk <= 1 || ev.known_noise) ? " ev-quiet" : "");
+  return '<tr class="clickable' + rowCls + '" data-gw-action="toggle-drawer" data-gw-value="' + esc(ev.event_id) + '">'
+    + '<td class="mono" style="white-space:nowrap">' + esc(ev.ts_local) + '</td>'
+    + '<td><span class="badge b-' + esc(ev.risk_label) + '">' + esc(ev.risk_label) + '</span></td>'
+    + '<td>' + toolBadgeHtml(ev.source_tool) + ' <span class="badge b-KIND">' + esc(ev.kind) + '</span></td>'
+    + '<td><div class="mono">' + esc(srcLabel) + (ev.src_ip && gwDossierIps.has(ev.src_ip) ? '<button type="button" class="dossier-chip" data-gw-action="dossier" data-gw-stop="1" data-gw-value="' + esc(ev.src_ip) + '">DOSSIER</button>' : '') + '</div><div class="dim">' + esc(srcSub) + '</div></td>'
+    + '<td><div class="mono">' + esc(dstTxt) + '</div><div class="dim">' + esc(protoTxt) + '</div></td>'
+    + '<td>' + (say ? '<div class="ev-say">' + esc(say) + '</div><div class="dim ev-raw">' : '<div>') + esc(rawTxt) + '</div></td>'
+    + '<td>' + badges + '</td>'
+    + '</tr>';
+}
+
 async function loadEvents(offset) {
   currentOffset = Math.max(0, offset);
   saveViewToUrl();
@@ -4085,8 +4329,12 @@ async function loadEvents(offset) {
     offset: String(currentOffset),
   });
 
+  if (incidentView) return loadIncidents(params, request);
+
   const d = await apiGet("/api/events?" + params.toString());
   if (request !== eventsRequest) return;
+  document.getElementById("events-table").hidden = false;
+  document.getElementById("incidents-table").hidden = true;
   lastTotalMatched = Number(d.total || 0);
   document.getElementById("events-count-lbl").textContent = lastTotalMatched.toLocaleString() + " matching events"
     + (fold ? " · " + Number(d.folded_count || 0).toLocaleString() + " folded into incidents" : "");
@@ -4102,34 +4350,7 @@ async function loadEvents(offset) {
     return;
   }
 
-  let html = "";
-  for (const ev of d.events) {
-    const srcLabel = ev.src_name || ev.src_hostname || ev.src_ip || "unknown";
-    const srcSub = [ev.src_ip, ev.src_mac, ev.src_vendor].filter(Boolean).join(" · ");
-    const dstTxt = (ev.dst_ip || "-") + (ev.dst_port ? (":" + ev.dst_port) : "");
-    const protoTxt = [ev.protocol, ev.dst_network || (ev.dst_vlan ? "VLAN " + ev.dst_vlan : "")].filter(Boolean).join(" · ");
-    const rawTxt = [ev.policy_name || ev.signature, ev.title].filter((t, i, all) => t && all.indexOf(t) === i).join(" · ") || "-";
-    const say = ev.explain ? ev.explain.summary : "";
-
-    let badges = "";
-    if (ev.crowdsec_blocked) badges += '<span class="badge b-CS" title="' + esc(ev.crowdsec_reason) + '">Blocked by CrowdSec</span> ';
-    if (ev.noise_reason === "greenbone-scan") badges += '<span class="badge b-GB">Greenbone Scan</span> ';
-    else if (ev.noise_reason) badges += '<span class="badge b-INFO">' + esc(ev.noise_reason) + '</span> ';
-    badges += flagBadges(ev);
-
-    const risk = Number(ev.risk_code || 0);
-    const rowCls = (risk >= 3 && ev.actionable && !ev.known_noise) ? " ev-alert-" + risk
-      : ((risk <= 1 || ev.known_noise) ? " ev-quiet" : "");
-    html += '<tr class="clickable' + rowCls + '" data-gw-action="toggle-drawer" data-gw-value="' + esc(ev.event_id) + '">'
-      + '<td class="mono" style="white-space:nowrap">' + esc(ev.ts_local) + '</td>'
-      + '<td><span class="badge b-' + esc(ev.risk_label) + '">' + esc(ev.risk_label) + '</span></td>'
-      + '<td>' + toolBadgeHtml(ev.source_tool) + ' <span class="badge b-KIND">' + esc(ev.kind) + '</span></td>'
-      + '<td><div class="mono">' + esc(srcLabel) + (ev.src_ip && gwDossierIps.has(ev.src_ip) ? '<button type="button" class="dossier-chip" data-gw-action="dossier" data-gw-stop="1" data-gw-value="' + esc(ev.src_ip) + '">DOSSIER</button>' : '') + '</div><div class="dim">' + esc(srcSub) + '</div></td>'
-      + '<td><div class="mono">' + esc(dstTxt) + '</div><div class="dim">' + esc(protoTxt) + '</div></td>'
-      + '<td>' + (say ? '<div class="ev-say">' + esc(say) + '</div><div class="dim ev-raw">' : '<div>') + esc(rawTxt) + '</div></td>'
-      + '<td>' + badges + '</td>'
-      + '</tr>';
-  }
+  const html = d.events.map(eventRowHtml).join("");
   const hadFocus = tbody.contains(document.activeElement);
   tbody.innerHTML = html;
   selectEventRow(selectedEventId, hadFocus);
@@ -4154,6 +4375,111 @@ function flagBadges(ev) {
     const [label, tone, text] = (native && FLAG_INFO[f]) || [f.replace(/[_-]+/g, " "), "info", "Flag set by " + ev.source_tool];
     return '<span class="badge flag t-' + tone + '" title="' + esc(text) + '">' + esc(label) + '</span>';
   }).join(" ");
+}
+
+// ---------------------------------------------------------------------------
+// Incidents: bursts of events from one source
+// ---------------------------------------------------------------------------
+let incidentQuery = "";   // filters behind the incidents on screen, reused to list their events
+
+function durationText(ms) {
+  const min = Math.round(ms / 60000);
+  if (min < 1) return "under 1m";
+  if (min < 60) return min + "m";
+  if (min < 48 * 60) return Math.floor(min / 60) + "h " + (min % 60) + "m";
+  return Math.round(min / 1440) + " days";
+}
+
+/** Fill the table with incidents. Called by loadEvents() with the same filters. */
+async function loadIncidents(params, request) {
+  const d = await apiGet("/api/incidents?" + params.toString());
+  if (request !== eventsRequest) return;
+  params.delete("offset");
+  params.delete("limit");
+  incidentQuery = params.toString();
+  document.getElementById("events-table").hidden = true;
+  document.getElementById("incidents-table").hidden = false;
+  document.getElementById("tbl-events").innerHTML = "";
+  const list = d.incidents || [];
+  const num = v => Number(v).toLocaleString();
+  lastTotalMatched = Number(d.total || 0);
+  // Say so when only the newest events were grouped, so nothing older looks clear.
+  document.getElementById("events-count-lbl").textContent = num(d.total) + " incidents, " + num(d.needs_attention) + " need attention · from "
+    + (d.events_covered < d.events_matching
+      ? "the newest " + num(d.events_covered) + " of " + num(d.events_matching) + " events (last " + durationText(Date.now() - d.oldest_ms) + ")"
+      : num(d.events_covered) + " events");
+  document.getElementById("pager-info").textContent = "Showing " + (list.length ? currentOffset + 1 : 0) + " - " + (currentOffset + list.length) + " of " + num(d.total);
+  document.getElementById("btn-prev").disabled = currentOffset <= 0;
+  document.getElementById("btn-next").disabled = currentOffset + PAGE_LIMIT >= lastTotalMatched;
+
+  const tbody = document.getElementById("tbl-incidents");
+  const hadFocus = tbody.contains(document.activeElement);
+  tbody.innerHTML = list.map(incidentRowHtml).join("")
+    || '<tr><td colspan="8" class="dim">No matching incidents. Try a longer time range or fewer filters.</td></tr>';
+  const again = openIncident && [...streamRows()].find(r => r.dataset.gwValue === openIncident);
+  openIncident = null;
+  if (again) toggleIncident(again);
+  selectEventRow(selectedEventId, hadFocus);
+}
+
+function incidentRowHtml(i) {
+  const where = i.wan_inbound ? "Internet" : (i.src_vlan ? "VLAN " + Number(i.src_vlan) : "");
+  const ports = i.distinct_ports > 3
+    ? Number(i.distinct_ports) + ' <span class="dim">(' + Number(i.port_min) + " to " + Number(i.port_max) + ")</span>"
+    : i.ports.map(p => esc((p.service ? p.service + " " : "") + p.dst_port)).join(", ") || "-";
+  const cls = i.needs_attention ? " ev-alert-" + Number(i.priority) : (i.priority <= 1 ? " ev-quiet" : "");
+  return '<tr class="clickable' + cls + '" aria-expanded="false" data-gw-action="toggle-incident" data-gw-value="' + esc(i.group + "@" + i.last_ms) + '"'
+    + ' data-group="' + esc(i.group) + '" data-since="' + Number(i.first_ms) + '" data-until="' + Number(i.last_ms) + '" data-hits="' + Number(i.hits) + '">'
+    + '<td><span class="badge b-' + esc(i.priority_label) + '">' + esc(i.priority_label) + '</span>'
+    + (i.priority !== i.max_risk ? '<div class="dim">highest event: ' + esc(i.max_risk_label) + '</div>' : '') + '</td>'
+    + '<td><div class="mono">' + esc(i.source) + '</div><div class="dim">' + esc([i.src_ip !== i.source ? i.src_ip : "", where].filter(Boolean).join(" · ")) + '</div></td>'
+    + '<td><div title="' + esc(i.pattern_text) + '">' + esc(i.hits > 1 && i.pattern_label || i.title) + '</div><div class="dim">' + esc((i.hits > 1 && i.pattern_label ? i.title + " · " : "") + i.tools.join(", ")) + '</div></td>'
+    + '<td class="inc-num">' + Number(i.hits).toLocaleString() + '</td>'
+    + '<td class="inc-num">' + ports + '</td>'
+    + '<td class="inc-num">' + (i.target ? esc(i.target) : Number(i.distinct_targets) || "-") + '</td>'
+    + '<td class="inc-num">' + durationText(i.last_ms - i.first_ms) + '</td>'
+    + '<td class="inc-num" title="' + esc(i.last_local) + '">' + attAgo(i.last_ms, Date.now()) + '</td></tr>';
+}
+
+/** Open or close an incident's list of events. One is open at a time. */
+function toggleIncident(row) {
+  const wasOpen = row.getAttribute("aria-expanded") === "true";
+  document.querySelectorAll("#tbl-incidents > tr.inc-events").forEach(r => r.remove());
+  document.querySelectorAll("#tbl-incidents > tr[aria-expanded=true]").forEach(r => r.setAttribute("aria-expanded", "false"));
+  selectEventRow(row.dataset.gwValue, false);
+  openIncident = wasOpen ? null : row.dataset.gwValue;
+  if (wasOpen) return;
+  row.setAttribute("aria-expanded", "true");
+  const detail = document.createElement("tr");
+  detail.className = "inc-events";
+  detail.innerHTML = '<td colspan="8"><table class="ev-compact"><tbody></tbody></table>'
+    + '<button type="button" class="secondary" data-gw-action="incident-more">Loading...</button></td>';
+  Object.assign(detail.dataset, { group: row.dataset.group, since: row.dataset.since, until: row.dataset.until, hits: row.dataset.hits });
+  row.after(detail);
+  loadIncidentEvents(detail.querySelector("button"));
+}
+
+/** Append the open incident's next events. */
+async function loadIncidentEvents(btn) {
+  const detail = btn.closest("tr.inc-events");
+  const tbody = detail.querySelector("tbody");
+  const params = new URLSearchParams(incidentQuery);
+  params.set("group", detail.dataset.group);
+  params.set("since", detail.dataset.since);
+  params.set("until", detail.dataset.until);
+  params.set("offset", String(tbody.rows.length));
+  params.set("limit", "25");
+  btn.disabled = true;
+  try {
+    const d = await apiGet("/api/events?" + params.toString());
+    tbody.insertAdjacentHTML("beforeend", d.events.map(eventRowHtml).join(""));
+    const left = d.total - tbody.rows.length;
+    btn.hidden = left <= 0;
+    btn.textContent = "Show more (" + left.toLocaleString() + " left)";
+  } catch (err) {
+    btn.textContent = "Could not load the events. Try again";
+  }
+  btn.disabled = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -5596,6 +5922,8 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                 self.handle_telemetry(qs)
             elif path == "/api/events":
                 self.handle_events(qs)
+            elif path == "/api/incidents":
+                self.handle_incidents(qs)
             elif path == "/api/event":
                 self.handle_event_detail(qs)
             elif path == "/api/scanners":
@@ -7645,7 +7973,9 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
             ).fetchone()[0]
             folded = 0
             if rollup:
-                fold_sql, fold_params = incident_fold_filter(conn, join_sql, where_sql, params)
+                # The events of one opened incident fold exactly as they did in the incident list.
+                outer = {k: v for k, v in qs.items() if k not in ("group", "since", "until")}
+                fold_sql, fold_params = incident_fold_filter(conn, *event_filters(outer))
                 if fold_sql:
                     matched = total
                     where_sql += fold_sql
@@ -7675,6 +8005,16 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
             if (qs.get("explain") or ["0"])[0] == "1":
                 reply["explain_engine"] = explain_rows(conn, events)
             self.send_json(reply)
+        finally:
+            conn.close()
+
+    def handle_incidents(self, qs: dict[str, list[str]]) -> None:
+        """GET /api/incidents: the event stream's matches grouped into bursts per source."""
+        limit = min(200, max(1, int((qs.get("limit") or ["60"])[0])))
+        offset = max(0, int((qs.get("offset") or ["0"])[0]))
+        conn = get_db()
+        try:
+            self.send_json(build_incidents(conn, qs, limit, offset))
         finally:
             conn.close()
 
