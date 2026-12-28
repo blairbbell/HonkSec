@@ -7,13 +7,30 @@
 //!   Command-line interface wrapping the formally verified #![total] Rattle
 //!   core (honeypot_audit_core). Reads tab-separated security event records
 //!   from stdin or --input PATH, classifies every record via the proved core
-//!   functions, and emits tab-separated risk verdicts on stdout.
+//!   functions, and emits tab-separated risk verdicts on stdout. Two further
+//!   modes explain stored verdicts (--explain) and score groups of related
+//!   events (--rollup). Every mode reads a whole batch in one run.
 //!
-//! Input TSV format (10 columns per line; blank lines and # comments skipped):
+//! --classify input (10 columns per line; blank lines and # comments skipped):
 //!   event_id\tkind\tsrc_vlan\tdst_vlan\tdst_port\twan_inbound\tunknown_device\tport_sweep\tips_high_sev\tknown_noise
 //!
-//! Output TSV format (6 columns per line):
+//! --classify output (6 columns per line):
 //!   event_id\trisk_code\trisk_label\tflags_mask\tflags_csv\tactionable
+//!
+//! --explain input (9 columns per line):
+//!   event_id\tkind\tsrc_vlan\tdst_vlan\tdst_port\tflags_mask\trisk_code\trepeat_count_24h\tdistinct_ports_24h
+//!
+//! --explain output (10 columns per line):
+//!   event_id\tservice_code\tservice_category\tprimary_reason_code\tprimary_reason\tcontributing_mask\tcontributing_reasons\taction_code\tsuggested_action\tverdict_consistent
+//!
+//! --rollup input (10 columns per line; the last may be left out and is then 0):
+//!   group_id\thit_count\tdistinct_ports\tdistinct_targets\tmax_risk_code\tany_cross_vlan\tany_lateral_port\tany_unknown_device\tspan_minutes\tany_wan_inbound
+//!
+//! --rollup output (6 columns per line):
+//!   group_id\tincident_priority\tpriority_label\tpattern_code\tpattern\tneeds_attention
+//!
+//! In --explain and --rollup, counts and minutes above the u32 limit are capped
+//! to it, so a very large group is still scored.
 //!
 //! Safety & Security Model:
 //!   - Strictly read-only: performs zero network calls, zero file writes, and
@@ -27,11 +44,19 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::process;
 
-const VERSION: &str = "1.0.0";
+const VERSION: &str = "1.1.0";
+
+/// What to do with the input rows.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Classify,
+    Explain,
+    Rollup,
+}
 
 /// Parsed CLI configuration.
 struct Config {
-    classify: bool,
+    mode: Mode,
     input_path: Option<String>,
     summary: bool,
 }
@@ -69,23 +94,33 @@ fn print_usage() {
     println!();
     println!("USAGE:");
     println!("  honeypot-audit --classify [--input PATH] [--summary]");
+    println!("  honeypot-audit --explain  [--input PATH] [--summary]");
+    println!("  honeypot-audit --rollup   [--input PATH] [--summary]");
     println!("  honeypot-audit --help | --version");
     println!();
     println!("OPTIONS:");
     println!("  --classify        Read 10-column event TSV (stdin or --input) and emit 6-column verdict TSV");
+    println!("  --explain         Read 9-column stored-verdict TSV and emit 10-column reason and action TSV");
+    println!("  --rollup          Read 10-column event-group TSV and emit 6-column incident TSV");
     println!("  --input PATH      Read event TSV from PATH instead of stdin");
-    println!("  --summary         Print aggregate risk counts to stderr after classification");
+    println!("  --summary         Print aggregate counts to stderr when done");
     println!("  -V, --version     Show version");
     println!("  -h, --help        Show this help");
 }
 
+/// Records the chosen mode, refusing two different ones.
+fn choose_mode(current: Option<Mode>, wanted: Mode) -> Result<Option<Mode>, String> {
+    match current {
+        Some(m) if m != wanted => Err("choose only one of --classify, --explain, --rollup".to_string()),
+        _ => Ok(Some(wanted)),
+    }
+}
+
 /// Parses command-line arguments without panicking.
 fn parse_args() -> Result<Config, String> {
-    let mut cfg = Config {
-        classify: false,
-        input_path: None,
-        summary: false,
-    };
+    let mut mode: Option<Mode> = None;
+    let mut input_path: Option<String> = None;
+    let mut summary = false;
     let args: Vec<String> = env::args().collect();
     let mut i = 1usize;
     while i < args.len() {
@@ -99,17 +134,23 @@ fn parse_args() -> Result<Config, String> {
                 process::exit(0);
             }
             "--classify" => {
-                cfg.classify = true;
+                mode = choose_mode(mode, Mode::Classify)?;
+            }
+            "--explain" => {
+                mode = choose_mode(mode, Mode::Explain)?;
+            }
+            "--rollup" => {
+                mode = choose_mode(mode, Mode::Rollup)?;
             }
             "--summary" => {
-                cfg.summary = true;
+                summary = true;
             }
             "--input" => {
                 i += 1;
                 if i >= args.len() {
                     return Err("--input requires a file path".to_string());
                 }
-                cfg.input_path = Some(args[i].clone());
+                input_path = Some(args[i].clone());
             }
             other => {
                 return Err(format!("unknown argument: {}", other));
@@ -117,15 +158,18 @@ fn parse_args() -> Result<Config, String> {
         }
         i += 1;
     }
-    if !cfg.classify {
-        if cfg.input_path.is_some() || cfg.summary {
-            cfg.classify = true;
-        } else {
-            print_usage();
-            process::exit(0);
+    let mode = match mode {
+        Some(m) => m,
+        None => {
+            if input_path.is_some() || summary {
+                Mode::Classify
+            } else {
+                print_usage();
+                process::exit(0);
+            }
         }
-    }
-    Ok(cfg)
+    };
+    Ok(Config { mode, input_path, summary })
 }
 
 /// Parses an event kind field (numeric 0..=4 or lowercase/uppercase label).
@@ -289,6 +333,228 @@ fn process_stream<R: BufRead, W: Write>(
     writer.flush()
 }
 
+/// Name of a verified service category (0..=8).
+fn service_name(code: u8) -> &'static str {
+    match code {
+        honeypot_audit_core::SERVICE_OTHER => "other",
+        honeypot_audit_core::SERVICE_REMOTE_ADMIN => "remote_admin",
+        honeypot_audit_core::SERVICE_FILE_SHARING => "file_sharing",
+        honeypot_audit_core::SERVICE_DATABASE => "database",
+        honeypot_audit_core::SERVICE_WEB => "web",
+        honeypot_audit_core::SERVICE_DNS => "dns",
+        honeypot_audit_core::SERVICE_IOT_MESSAGING => "iot_messaging",
+        honeypot_audit_core::SERVICE_CONTAINER_API => "container_api",
+        honeypot_audit_core::SERVICE_NO_PORT => "no_port",
+        _ => "unknown",
+    }
+}
+
+/// Name of a verified reason code (0..=13).
+fn reason_name(code: u8) -> &'static str {
+    match code {
+        honeypot_audit_core::REASON_ROUTINE_ACTIVITY => "routine_activity",
+        honeypot_audit_core::REASON_KNOWN_NOISE => "known_noise",
+        honeypot_audit_core::REASON_HONEYPOT_TOUCH => "honeypot_touch",
+        honeypot_audit_core::REASON_IPS_HIGH_SEVERITY => "ips_high_severity",
+        honeypot_audit_core::REASON_IPS_ALERT => "ips_alert",
+        honeypot_audit_core::REASON_PORT_SWEEP => "port_sweep",
+        honeypot_audit_core::REASON_CROSS_VLAN_LATERAL => "cross_vlan_lateral",
+        honeypot_audit_core::REASON_CROSS_VLAN => "cross_vlan",
+        honeypot_audit_core::REASON_SENSITIVE_PORT => "sensitive_port",
+        honeypot_audit_core::REASON_WAN_INBOUND => "wan_inbound",
+        honeypot_audit_core::REASON_UNKNOWN_DEVICE => "unknown_device",
+        honeypot_audit_core::REASON_REPEATED_ACTIVITY => "repeated_activity",
+        honeypot_audit_core::REASON_MANY_PORTS => "many_ports",
+        honeypot_audit_core::REASON_UNEXPLAINED_VERDICT => "unexplained_verdict",
+        _ => "unknown",
+    }
+}
+
+/// Name of a verified suggested action (0..=7).
+fn action_name(code: u8) -> &'static str {
+    match code {
+        honeypot_audit_core::ACTION_NONE => "no_action",
+        honeypot_audit_core::ACTION_IGNORE_KNOWN_NOISE => "ignore_known_noise",
+        honeypot_audit_core::ACTION_VERIFY_DEVICE_OWNER => "verify_device_owner",
+        honeypot_audit_core::ACTION_CHECK_VLAN_FIREWALL => "check_vlan_firewall",
+        honeypot_audit_core::ACTION_INVESTIGATE_LATERAL_PROBE => "investigate_lateral_probe",
+        honeypot_audit_core::ACTION_URGENT_CONTAINMENT => "urgent_containment",
+        honeypot_audit_core::ACTION_CHECK_WAN_EXPOSURE => "check_wan_exposure",
+        honeypot_audit_core::ACTION_REVIEW_IPS_ALERT => "review_ips_alert",
+        _ => "unknown",
+    }
+}
+
+/// Name of a verified incident pattern (0..=5).
+fn pattern_name(code: u8) -> &'static str {
+    match code {
+        honeypot_audit_core::PATTERN_SINGLE_HIT => "single_hit",
+        honeypot_audit_core::PATTERN_REPEATED_PROBE => "repeated_probe",
+        honeypot_audit_core::PATTERN_PORT_SWEEP => "port_sweep",
+        honeypot_audit_core::PATTERN_CROSS_VLAN_LATERAL => "cross_vlan_lateral",
+        honeypot_audit_core::PATTERN_WAN_SCANNER_BURST => "wan_scanner_burst",
+        honeypot_audit_core::PATTERN_HOST_SWEEP => "host_sweep",
+        _ => "unknown",
+    }
+}
+
+/// Formats a contributing-reason mask (bit n - 1 is reason n) as names.
+fn format_reasons_csv(mask: u16) -> String {
+    let mut parts: Vec<&'static str> = Vec::with_capacity(12);
+    let mut rest = mask;
+    for code in 1u8..=12u8 {
+        if rest % 2 == 1 {
+            parts.push(reason_name(code));
+        }
+        rest /= 2;
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(",")
+    }
+}
+
+/// Parses an unsigned decimal field. Values above the u32 limit are capped to
+/// it; anything other than digits is rejected.
+fn parse_count(raw: &str) -> Option<u32> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut value: u32 = 0;
+    for b in text.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value.saturating_mul(10).saturating_add((b - b'0') as u32);
+    }
+    Some(value)
+}
+
+/// Parses a risk level, which has to be 0..=4.
+fn parse_risk(raw: &str) -> Option<u8> {
+    match raw.trim().parse::<u8>() {
+        Ok(v) if v <= honeypot_audit_core::RISK_CRITICAL => Some(v),
+        _ => None,
+    }
+}
+
+/// Explains one stored verdict. Returns None if the row is malformed.
+fn explain_row(cols: &[&str]) -> Option<String> {
+    if cols.len() < 9 {
+        return None;
+    }
+    let kind = parse_kind(cols[1])?;
+    let src_vlan = cols[2].trim().parse::<u16>().ok()?;
+    let dst_vlan = cols[3].trim().parse::<u16>().ok()?;
+    let dst_port = cols[4].trim().parse::<u16>().ok()?;
+    let mask = cols[5].trim().parse::<u8>().ok()?;
+    let risk = parse_risk(cols[6])?;
+    let repeats = parse_count(cols[7])?;
+    let ports = parse_count(cols[8])?;
+
+    // Invoke formally verified #![total] Rattle core functions.
+    let service = honeypot_audit_core::service_category(dst_port);
+    let consistent = honeypot_audit_core::verdict_consistent(kind, src_vlan, dst_vlan, dst_port, mask, risk);
+    let primary = honeypot_audit_core::primary_reason(kind, src_vlan, dst_vlan, dst_port, mask, risk);
+    let contributing = honeypot_audit_core::contributing_mask(primary, kind, mask, repeats, ports);
+    let action = honeypot_audit_core::suggested_action(kind, mask, risk);
+
+    Some(format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        cols[0].trim(),
+        service,
+        service_name(service),
+        primary,
+        reason_name(primary),
+        contributing,
+        format_reasons_csv(contributing),
+        action,
+        action_name(action),
+        if consistent { 1 } else { 0 }
+    ))
+}
+
+/// Scores one group of events. Returns None if the row is malformed.
+fn rollup_row(cols: &[&str]) -> Option<String> {
+    if cols.len() < 9 {
+        return None;
+    }
+    let hits = parse_count(cols[1])?;
+    let ports = parse_count(cols[2])?;
+    let targets = parse_count(cols[3])?;
+    let max_risk = parse_risk(cols[4])?;
+    let cross_vlan = parse_bool(cols[5])?;
+    let lateral_port = parse_bool(cols[6])?;
+    let unknown_device = parse_bool(cols[7])?;
+    let span_minutes = parse_count(cols[8])?;
+    let wan_inbound = if cols.len() > 9 { parse_bool(cols[9])? } else { false };
+
+    // Invoke formally verified #![total] Rattle core functions.
+    let priority = honeypot_audit_core::incident_priority(
+        ports, targets, max_risk, cross_vlan, lateral_port, unknown_device, wan_inbound,
+    );
+    let pattern = honeypot_audit_core::incident_pattern(
+        hits, ports, targets, cross_vlan, lateral_port, span_minutes, wan_inbound,
+    );
+    let attention = honeypot_audit_core::is_actionable(priority);
+
+    Some(format!(
+        "{}\t{}\t{}\t{}\t{}\t{}",
+        cols[0].trim(),
+        priority,
+        risk_label(priority),
+        pattern,
+        pattern_name(pattern),
+        if attention { 1 } else { 0 }
+    ))
+}
+
+/// Runs --explain or --rollup over every line. Malformed rows are counted and
+/// skipped with a warning, like in --classify.
+fn process_rows<R: BufRead, W: Write>(
+    mode: Mode,
+    reader: R,
+    writer: &mut W,
+    counts: &mut SummaryCounts,
+) -> io::Result<()> {
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        let row = if mode == Mode::Explain { explain_row(&cols) } else { rollup_row(&cols) };
+        match row {
+            Some(text) => {
+                counts.total += 1;
+                writeln!(writer, "{}", text)?;
+            }
+            None => {
+                counts.malformed += 1;
+                eprintln!("honeypot-audit: warning: line {} malformed, skipped", idx + 1);
+            }
+        }
+    }
+    writer.flush()
+}
+
+/// Sends the input to the chosen mode.
+fn run_mode<R: BufRead, W: Write>(
+    mode: Mode,
+    reader: R,
+    writer: &mut W,
+    counts: &mut SummaryCounts,
+) -> io::Result<()> {
+    if mode == Mode::Classify {
+        process_stream(reader, writer, counts)
+    } else {
+        process_rows(mode, reader, writer, counts)
+    }
+}
+
 fn main() {
     let cfg = match parse_args() {
         Ok(c) => c,
@@ -302,7 +568,7 @@ fn main() {
     let mut counts = SummaryCounts::new();
     let res = match cfg.input_path {
         Some(ref path) => match File::open(path) {
-            Ok(f) => process_stream(BufReader::new(f), &mut writer, &mut counts),
+            Ok(f) => run_mode(cfg.mode, BufReader::new(f), &mut writer, &mut counts),
             Err(e) => {
                 eprintln!("honeypot-audit: error: failed to open {}: {}", path, e);
                 process::exit(2);
@@ -310,14 +576,16 @@ fn main() {
         },
         None => {
             let stdin = io::stdin();
-            process_stream(stdin.lock(), &mut writer, &mut counts)
+            run_mode(cfg.mode, stdin.lock(), &mut writer, &mut counts)
         }
     };
     if let Err(e) = res {
         eprintln!("honeypot-audit: error: I/O failure: {}", e);
         process::exit(2);
     }
-    if cfg.summary {
+    if cfg.summary && cfg.mode != Mode::Classify {
+        eprintln!("SUMMARY total={} malformed={}", counts.total, counts.malformed);
+    } else if cfg.summary {
         eprintln!(
             "SUMMARY total={} critical={} high={} medium={} low={} info={} actionable={} malformed={}",
             counts.total, counts.critical, counts.high, counts.medium, counts.low, counts.info, counts.actionable, counts.malformed

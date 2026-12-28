@@ -5,12 +5,19 @@
 #   Bazel library target for the formally verified #![total] classification core
 #   (//core:honeypot_audit_core). Verifies core/src/lib.rt against the AnTT
 #   mathematical specifications in core/specs/Lib.antt and proofs in
-#   core/proofs/Lib.antt at compile time with zero axioms.
+#   core/proofs/Lib.antt at compile time with zero axioms. Its #[test] functions
+#   run with `bazel test //...`.
 # =============================================================================
 
-load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "honeypot_audit_core",
     visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "honeypot_audit_core_test",
+    size = "small",
+    crate = ":honeypot_audit_core",
 )

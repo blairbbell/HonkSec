@@ -228,6 +228,7 @@ Environment variables read by the tools in this repository.
 - `GOOSEWATCH_GREENBONE_SNAPSHOT`: goosewatch/web/goosewatch-web.py
 - `GOOSEWATCH_ICONS_DIR`: goosewatch/web/goosewatch-web.py
 - `GOOSEWATCH_INGEST_URL`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosesentinel/sensor/goosesentinel.py, goosesupply/sensor/goosesupply.py
+- `GOOSEWATCH_RATTLE_BIN`: goosewatch/web/goosewatch_explain.py
 - `GOOSEWATCH_TZ`: goosewatch/collector/goosewatch-collector.py
 - `GOOSEWATCH_URL`: pelicanbrief/sensor/pelicanbrief.py
 - `GREENBONE_GMP_CMD`: greenbone-snapshot/greenbone-export-snapshot.py, greenbone-snapshot/greenbone_targeted.py
