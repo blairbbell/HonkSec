@@ -22,6 +22,7 @@ Outputs:
       GET  /                       Self-contained cyberpunk/retrowave SPA
       GET  /api/summary            KPI counts, sync status, Greenbone/CrowdSec pills
       GET  /api/attention          Open HIGH/CRITICAL alerts by device, compared with its normal
+      GET  /api/telemetry          Compact 24h/7d counts, busiest sources & ports, last collector poll
       GET  /api/events             FTS5 full-text search & multi-filter event query
       GET  /api/scanners           Top scanning devices & top probed ports
       GET  /api/suppressions       List user-defined noise suppression rules
@@ -424,6 +425,64 @@ def sanitize_fts_query(raw: str) -> str:
     return " AND ".join(cleaned)
 
 
+# One-click filters of the event stream (GET /api/events?only=a,b). They read the columns that
+# the verified scorer reads, not flags_mask: plugins store their own scorer's bits there.
+EVENT_CHIP_SQL = {
+    "actionable": "e.actionable = 1 AND e.known_noise = 0",
+    "honeypot": "e.kind = 'honeypot'",
+    "cross_vlan": "e.src_vlan > 0 AND e.dst_vlan > 0 AND e.src_vlan <> e.dst_vlan",
+    "lateral_port": f"e.dst_port IN ({','.join(str(p) for p in sorted(LATERAL_PORTS))})",
+    "unknown_device": "e.unknown_device = 1",
+    "wan_inbound": "e.wan_inbound = 1",
+    "port_sweep": "e.port_sweep = 1",
+    "suppressed": "e.known_noise = 1",
+}
+
+
+def event_filters(qs: dict[str, list[str]]) -> tuple[str, str, list[object]]:
+    """
+    Turn the event stream's query parameters into SQL.
+    Returns (join_sql, where_sql, params) for a query on "events e".
+    """
+    def arg(name: str, default: str) -> str:
+        return (qs.get(name) or [default])[0].strip()
+
+    where = ["1=1"]
+    params: list[object] = []
+    cutoff = range_to_cutoff_ms(arg("range", "7d"))
+    if cutoff > 0:
+        where.append("e.ts_ms >= ?")
+        params.append(cutoff)
+    source_tool = arg("source_tool", "all").lower()
+    if source_tool != "all":
+        where.append("e.source_tool = ?")
+        params.append(source_tool)
+    kind = arg("kind", "all").lower()
+    if kind != "all":
+        where.append("e.kind = ?")
+        params.append(kind)
+    for name, column in (("risk", "e.risk_code"), ("vlan", "e.src_vlan"), ("port", "e.dst_port")):
+        value = arg(name, "")
+        if value.isdigit():
+            where.append(f"{column} = ?")
+            params.append(int(value))
+    # Every selected chip must match. Unknown names are ignored.
+    chips = [c for c in EVENT_CHIP_SQL if c in arg("only", "").lower().split(",")]
+    where += [EVENT_CHIP_SQL[c] for c in chips]
+    if arg("hide_noise", "1") == "1" and "suppressed" not in chips:
+        where.append("e.known_noise = 0")
+    if arg("crowdsec_only", "0") == "1":
+        where.append("e.crowdsec_blocked = 1")
+
+    join_sql = ""
+    fts_q = sanitize_fts_query(arg("q", ""))
+    if fts_q:
+        join_sql = "JOIN events_fts f ON f.event_id = e.event_id"
+        where.append("events_fts MATCH ?")
+        params.append(fts_q)
+    return join_sql, " AND ".join(where), params
+
+
 def range_to_cutoff_ms(rng: str) -> int:
     """Convert a UI time-range selector (24h, 7d, 30d, all) into an epoch-ms floor."""
     now_ms = int(time.time() * 1000)
@@ -654,6 +713,88 @@ def build_attention(conn: sqlite3.Connection, cutoff_ms: int, source_tool: str =
         "other_events": max(0, int(total) - critical - high),
         "device_count": len(devices),
         "devices": out,
+    }
+
+
+TELEMETRY_BUCKET_MS = 6 * 3600 * 1000
+TELEMETRY_BUCKETS = 28  # 28 x 6 hours = 7 days; the newest 4 are the last 24 hours
+
+
+def build_telemetry(conn: sqlite3.Connection, source_tool: str = "all") -> dict[str, Any]:
+    """
+    Numbers for the strip above the event stream: total and actionable events for 24h and
+    7d, a 7-day trend, the 3 busiest un-suppressed sources and ports of the last 24h, and
+    the age of the last collector poll. Without a tool filter, the counts are read from
+    covering indexes only (never the large raw_json rows).
+    """
+    now_ms = int(time.time() * 1000)
+    tool_sql = ""
+    tool_params: list[Any] = []
+    if source_tool and source_tool != "all":
+        tool_sql = " AND source_tool = ?"
+        tool_params = [source_tool]
+
+    # Without a tool, the unary + keeps SQLite off the plain time index, which would read
+    # every row of the week; the covering index already holds all four columns.
+    totals = [0] * TELEMETRY_BUCKETS
+    actionable = [0] * TELEMETRY_BUCKETS
+    for age, total, act in conn.execute(
+        f"""
+        SELECT MAX(0, ? - ts_ms) / ? AS age, COUNT(*), SUM(actionable = 1 AND known_noise = 0)
+        FROM events WHERE {'+' if not tool_sql else ''}ts_ms > ?{tool_sql}
+        GROUP BY age
+        """,
+        [now_ms, TELEMETRY_BUCKET_MS, now_ms - TELEMETRY_BUCKETS * TELEMETRY_BUCKET_MS] + tool_params,
+    ):
+        slot = TELEMETRY_BUCKETS - 1 - int(age)  # oldest first
+        totals[slot] = int(total)
+        actionable[slot] = int(act or 0)
+
+    recent = f"known_noise = 0 AND ts_ms > ?{tool_sql}"
+    recent_params = [now_ms - DAY_MS] + tool_params
+    sources = []
+    for r in conn.execute(
+        f"""
+        SELECT COALESCE(NULLIF(src_mac, ''), src_ip) AS src_key, MAX(src_ip) AS src_ip, COUNT(*) AS hits
+        FROM events WHERE {recent} AND COALESCE(NULLIF(src_mac, ''), src_ip, '') <> ''
+        GROUP BY src_key ORDER BY hits DESC, src_key LIMIT 3
+        """,
+        recent_params,
+    ).fetchall():
+        name = conn.execute(
+            "SELECT COALESCE(NULLIF(src_name, ''), src_hostname) FROM events "
+            f"WHERE {'src_ip' if r['src_key'] == r['src_ip'] else 'src_mac'} = ? LIMIT 1",
+            (r["src_key"],),
+        ).fetchone()
+        sources.append({
+            "label": (name[0] if name else "") or r["src_ip"] or r["src_key"],
+            "search": r["src_ip"] or r["src_key"],
+            "hits": int(r["hits"]),
+        })
+    ports = [
+        {"dst_port": int(r[0]), "service": PORT_NAMES.get(int(r[0]), ""),
+         "is_lateral": int(r[0]) in LATERAL_PORTS, "hits": int(r[1])}
+        for r in conn.execute(
+            f"SELECT dst_port, COUNT(*) AS hits FROM events WHERE {recent} AND dst_port > 0 "
+            "GROUP BY dst_port ORDER BY hits DESC, dst_port LIMIT 3",
+            recent_params,
+        )
+    ]
+    poll = conn.execute("SELECT value FROM sync_state WHERE key = 'last_sync_epoch'").fetchone()
+    last_poll_ms = int(poll[0]) * 1000 if poll and str(poll[0]).isdigit() else 0
+    day = DAY_MS // TELEMETRY_BUCKET_MS
+    return {
+        "now_ms": now_ms,
+        "total_24h": sum(totals[-day:]),
+        "actionable_24h": sum(actionable[-day:]),
+        "total_7d": sum(totals),
+        "actionable_7d": sum(actionable),
+        "bucket_hours": TELEMETRY_BUCKET_MS // 3600000,
+        "actionable_trend": actionable,
+        "top_sources": sources,
+        "top_ports": ports,
+        "last_poll_ms": last_poll_ms,
+        "poll_stale": now_ms - last_poll_ms > FEED_ONLINE_WINDOW_MS,
     }
 
 
@@ -1173,6 +1314,61 @@ INDEX_HTML = r"""<!DOCTYPE html>
   tr.ev-alert-3 td:first-child { box-shadow: inset 4px 0 0 var(--high-orange); }
   tr.ev-quiet td { opacity: 0.72; }
   tr.ev-quiet:hover td { opacity: 1; }
+
+  /* Telemetry strip, one-click filters, and row density of the event stream */
+  .tel-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 18px;
+    padding: 7px 12px;
+    margin-bottom: 10px;
+    border: 1px solid var(--border-cyan);
+    border-radius: 10px;
+    background: var(--bg-panel-2);
+    font-size: 12px;
+  }
+  .tel-item { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+  .tel-item b { font-family: var(--mono); font-size: 14px; color: #ff7ab6; }
+  .tel-poll { margin-left: auto; }
+  .tel-poll.stale { color: #ffd166; }
+  .chip-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; }
+  .chip {
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    background: rgba(157, 78, 221, 0.12);
+    border-color: var(--border-neon);
+    color: var(--text-main);
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .chip[aria-pressed="true"] { background: rgba(0, 240, 255, 0.2); border-color: var(--cyan); color: var(--cyan); }
+  .chip-gap { flex: 1; }
+  .kbd-hint kbd {
+    font-family: var(--mono);
+    font-size: 10px;
+    padding: 0 5px;
+    border: 1px solid var(--border-neon);
+    border-radius: 4px;
+    color: var(--text-main);
+  }
+  @media (hover: none) { .kbd-hint { display: none; } }
+  @media (max-width: 720px) { .chip { padding: 8px 12px; } .tel-poll { margin-left: 0; } }
+  #tbl-events tr.ev-sel td { background: var(--bg-hover); opacity: 1; }
+  #tbl-events tr.ev-sel { outline: 1px solid var(--cyan); outline-offset: -1px; }
+  /* Compact: one line per event. Details stay one click (or Enter) away. */
+  .ev-compact tr.clickable td {
+    padding: 3px 8px;
+    white-space: nowrap;
+    max-width: 260px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ev-compact tr.clickable td > div { display: inline; }
+  .ev-compact tr.clickable td > div.dim { display: none; }
 
   /* Needs Attention panel */
   .att-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 12px; align-items: start; }
@@ -1703,7 +1899,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     top: 0;
     z-index: 60;
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 8px;
     padding: 8px;
     margin: 0 0 14px 0;
@@ -1754,6 +1950,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     .pb-controls { width: 100%; }
     .pb-controls select { min-width: 0; width: 100%; flex: 1 1 100%; }
     .gw-nav-btn { font-size: 0.82rem; }
+    .gw-topnav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
 
   /* =========================================================================
@@ -2717,8 +2914,22 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="panel-title">Security Event Stream</div>
       <span class="dim" id="events-count-lbl">--</span>
     </div>
+    <div class="tel-strip" id="tel-strip"><span class="dim">Loading...</span></div>
+    <div class="chip-row" role="group" aria-label="One-click filters">
+      <button type="button" class="chip" data-chip="actionable" title="HIGH or CRITICAL, and not suppressed">Actionable</button>
+      <button type="button" class="chip" data-chip="honeypot" title="Something touched a honeypot address">Honeypot</button>
+      <button type="button" class="chip" data-chip="cross_vlan" title="Source and target are on different VLANs">Cross-VLAN</button>
+      <button type="button" class="chip" data-chip="lateral_port" title="Target port is used for remote access, file sharing, databases or containers">Lateral Ports</button>
+      <button type="button" class="chip" data-chip="unknown_device" title="Source is not in the client list">Unknown Device</button>
+      <button type="button" class="chip" data-chip="wan_inbound" title="Came in from the internet">WAN Inbound</button>
+      <button type="button" class="chip" data-chip="port_sweep" title="One source tried at least 5 ports within 10 minutes">Port Sweep</button>
+      <button type="button" class="chip" data-chip="suppressed" title="Only events hidden as known noise or by a rule">Suppressed</button>
+      <span class="chip-gap"></span>
+      <span class="dim kbd-hint"><kbd>/</kbd> search <kbd>j</kbd> <kbd>k</kbd> move <kbd>Enter</kbd> open <kbd>Esc</kbd> close</span>
+      <button type="button" class="chip" id="btn-density" title="One line per event">Compact</button>
+    </div>
     <div class="tbl-wrap">
-      <table>
+      <table id="events-table">
         <thead>
           <tr>
             <th>Time (local)</th>
@@ -2825,6 +3036,179 @@ function esc(s) {
     .replace(/\\/g, "&#92;");
 }
 
+// ---------------------------------------------------------------------------
+// View state: one-click filters, row density, and the URL that remembers them
+// ---------------------------------------------------------------------------
+const activeChips = new Set();
+let compactRows = false;
+let selectedEventId = null;   // row picked with j/k or a click
+let eventsRequest = 0;        // drops answers that arrive after a newer request
+
+// [URL parameter, control id, default]. Only values that differ from the default go in the URL.
+const URL_FIELDS = [
+  ["q", "f-q", ""], ["kind", "f-kind", "all"], ["risk", "f-risk", "all"],
+  ["vlan", "f-vlan", "all"], ["port", "f-port", ""], ["range", "f-range", "7d"],
+];
+const URL_CHECKS = [["hide_noise", "f-hide-noise", true], ["crowdsec_only", "f-cs-only", false], ["rollup", "f-rollup", false]];
+
+/** Write the current filters to the address bar, so a reload or a bookmark brings them back. */
+function saveViewToUrl() {
+  const p = new URLSearchParams();
+  if (activeTool !== "all") p.set("source_tool", activeTool);
+  for (const [name, id, dflt] of URL_FIELDS) {
+    const v = document.getElementById(id).value.trim();
+    if (v !== dflt) p.set(name, v);
+  }
+  for (const [name, id, dflt] of URL_CHECKS) {
+    const on = document.getElementById(id).checked;
+    if (on !== dflt) p.set(name, on ? "1" : "0");
+  }
+  if (activeChips.size) p.set("only", [...activeChips].join(","));
+  if (compactRows) p.set("density", "compact");
+  const qs = p.toString().replace(/%2C/g, ",");
+  try {
+    history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
+  } catch (e) { /* history may be unavailable in some embedded browsers */ }
+}
+
+/** Set the filters from the address bar. Runs once, before the first load. */
+function readViewFromUrl() {
+  const p = new URLSearchParams(location.search);
+  const tool = (p.get("source_tool") || "").toLowerCase();
+  if (/^[a-z0-9][a-z0-9_-]{0,47}$/.test(tool)) activeTool = tool;
+  for (const [name, id, dflt] of URL_FIELDS) {
+    const el = document.getElementById(id);
+    const v = p.get(name);
+    if (v === null) { el.value = dflt; continue; }
+    // The VLAN list arrives later, so add the wanted entry now; loadSummary() names it.
+    if (name === "vlan" && /^\d{1,4}$/.test(v)) el.add(new Option("VLAN " + v, v));
+    el.value = v;
+    if (el.tagName === "SELECT" && el.selectedIndex < 0) el.value = dflt;
+  }
+  for (const [name, id, dflt] of URL_CHECKS) {
+    document.getElementById(id).checked = p.has(name) ? p.get(name) === "1" : dflt;
+  }
+  const known = [...document.querySelectorAll("[data-chip]")].map(b => b.dataset.chip);
+  (p.get("only") || "").split(",").filter(c => known.includes(c)).forEach(c => activeChips.add(c));
+  let saved = "";
+  try { saved = localStorage.getItem("gw-density") || ""; } catch (e) { /* storage may be blocked */ }
+  compactRows = (p.get("density") || saved) === "compact";
+  showChipState();
+}
+
+function showChipState() {
+  document.querySelectorAll("[data-chip]").forEach(b => b.setAttribute("aria-pressed", String(activeChips.has(b.dataset.chip))));
+  document.getElementById("btn-density").setAttribute("aria-pressed", String(compactRows));
+  document.getElementById("events-table").classList.toggle("ev-compact", compactRows);
+  // "Suppressed" shows exactly what this checkbox hides.
+  document.getElementById("f-hide-noise").disabled = activeChips.has("suppressed");
+}
+
+function toggleChip(name) {
+  if (!activeChips.delete(name)) {
+    activeChips.add(name);
+    // Actionable leaves out suppressed events, so the two together would always be empty.
+    if (name === "actionable") activeChips.delete("suppressed");
+    if (name === "suppressed") activeChips.delete("actionable");
+  }
+  showChipState();
+  loadEvents(0);
+}
+
+function clearChips() {
+  activeChips.clear();
+  showChipState();
+}
+
+function toggleDensity() {
+  compactRows = !compactRows;
+  try { localStorage.setItem("gw-density", compactRows ? "compact" : "comfortable"); } catch (e) { /* storage may be blocked */ }
+  showChipState();
+  saveViewToUrl();
+}
+
+document.querySelectorAll("[data-chip]").forEach(b => b.addEventListener("click", () => toggleChip(b.dataset.chip)));
+document.getElementById("btn-density").addEventListener("click", toggleDensity);
+
+/** Highlight one event row; with focus, also bring it on screen for keyboard and screen readers. */
+function selectEventRow(eventId, focus) {
+  selectedEventId = eventId;
+  for (const row of document.querySelectorAll("#tbl-events tr.clickable")) {
+    const on = row.dataset.gwValue === eventId;
+    row.classList.toggle("ev-sel", on);
+    row.tabIndex = on ? 0 : -1;
+    if (on && focus) {
+      // Keep the row clear of the sticky navigation, whose height depends on the window width.
+      row.style.scrollMargin = (document.getElementById("gw-topnav").offsetHeight + 12) + "px 0 24px";
+      row.focus({ preventScroll: true });
+      row.scrollIntoView({ block: "nearest" });
+    }
+  }
+}
+
+function moveSelection(step) {
+  const rows = [...document.querySelectorAll("#tbl-events tr.clickable")];
+  if (!rows.length) return;
+  const at = rows.findIndex(r => r.dataset.gwValue === selectedEventId);
+  const next = at < 0 ? 0 : Math.min(rows.length - 1, Math.max(0, at + step));
+  selectEventRow(rows[next].dataset.gwValue, true);
+}
+
+// Keyboard triage: "/" search, j/k move, Enter open or close, Esc close, then clear.
+document.addEventListener("keydown", function (e) {
+  if (e.ctrlKey || e.metaKey || e.altKey || gwCurrentView !== "security") return;
+  if (document.getElementById("dossier-backdrop").classList.contains("open")) return;
+  const t = e.target;
+  const typing = t.matches && t.matches("input:not([type=checkbox]), select, textarea");
+  if (e.key === "Escape") {
+    if (typing) t.blur();
+    else if (expandedEventId) toggleDrawer(expandedEventId);
+    else { selectEventRow(null); if (document.activeElement) document.activeElement.blur(); }
+  } else if (typing) {
+    return;
+  } else if (e.key === "/") {
+    e.preventDefault();
+    document.getElementById("f-q").focus();
+    document.getElementById("f-q").select();
+  } else if (e.key === "j" || e.key === "k") {
+    moveSelection(e.key === "j" ? 1 : -1);
+  } else if (e.key === "Enter" && selectedEventId && !t.closest("button, a, summary")) {
+    e.preventDefault();
+    toggleDrawer(selectedEventId);
+  }
+});
+
+/** Strip above the event stream: counts, trend, busiest sources and ports, last poll. */
+async function loadTelemetry() {
+  const el = document.getElementById("tel-strip");
+  let d;
+  try {
+    d = await apiGet("/api/telemetry?source_tool=" + encodeURIComponent(activeTool));
+  } catch (err) {
+    el.innerHTML = '<span class="dim">Counts are unavailable: ' + esc(String(err)) + '</span>';
+    return;
+  }
+  const num = v => Number(v || 0).toLocaleString();
+  const trend = d.actionable_trend || [];
+  const top = Math.max(1, ...trend);
+  const bars = trend.map((v, i) => {
+    const h = v ? Math.max(2, Math.round(v / top * 18)) : 1;
+    return '<rect x="' + (i * 4) + '" y="' + (18 - h) + '" width="3" height="' + h + '" fill="' + (v ? "#ff2a85" : "#5b4a85") + '"/>';
+  }).join("");
+  const label = "Actionable events per " + Number(d.bucket_hours) + " hours over 7 days, oldest first. Highest: " + num(Math.max(0, ...trend));
+  const chip = (action, value, title, text) => '<button type="button" class="chip" data-gw-action="' + action + '" data-gw-value="' + esc(value) + '" title="' + esc(title) + '">' + esc(text) + '</button>';
+  const sources = (d.top_sources || []).map(s => chip("filter-source", s.search, "Show events from " + s.search, s.label + " ×" + num(s.hits))).join("");
+  const ports = (d.top_ports || []).map(p => chip("filter-port", p.dst_port, "Show events for port " + p.dst_port, (p.service ? p.service + " " : "") + p.dst_port + " ×" + num(p.hits))).join("");
+  const none = '<span class="dim">none</span>';
+  el.innerHTML = '<span class="tel-item"><span class="dim">24h</span><b>' + num(d.actionable_24h) + '</b> actionable of ' + num(d.total_24h) + '</span>'
+    + '<span class="tel-item"><span class="dim">7d</span><b>' + num(d.actionable_7d) + '</b> actionable of ' + num(d.total_7d)
+    + '<svg width="' + trend.length * 4 + '" height="18" role="img" aria-label="' + label + '"><title>' + label + '</title>' + bars + '</svg></span>'
+    + '<span class="tel-item"><span class="dim">Busiest sources, 24h</span>' + (sources || none) + '</span>'
+    + '<span class="tel-item"><span class="dim">Busiest ports, 24h</span>' + (ports || none) + '</span>'
+    + '<span class="tel-item tel-poll dim' + (d.poll_stale ? " stale" : "") + '">'
+    + (d.last_poll_ms ? "Last poll " + attAgo(d.last_poll_ms, d.now_ms) + (d.poll_stale ? ", later than expected" : "") : "The collector has not polled yet") + '</span>';
+}
+
 // Delegated click handler for dynamically rendered rows/cards/buttons that carry data.
 // Reads values from data-gw-* attributes (never from inline JavaScript source).
 document.addEventListener("click", function (e) {
@@ -2838,6 +3222,8 @@ document.addEventListener("click", function (e) {
     else selectTool(d.toolId || "");
   } else if (action === "filter-source") {
     filterBySource(d.gwValue || "");
+  } else if (action === "filter-port") {
+    filterByPort(Number(d.gwValue || 0));
   } else if (action === "toggle-drawer") {
     toggleDrawer(d.gwValue || "");
   } else if (action === "dossier") {
@@ -3247,6 +3633,7 @@ function filterKillChainIncidents() {
   const fKind = document.getElementById("f-kind");
   if (fTool) fTool.value = "goosechain";
   if (fKind) fKind.value = "chain";
+  clearChips();
   loadEvents(0);
 }
 
@@ -3264,6 +3651,7 @@ function resetFilters() {
   document.getElementById("f-hide-noise").checked = true;
   document.getElementById("f-cs-only").checked = false;
   document.getElementById("f-rollup").checked = false;
+  clearChips();
   loadAll();
 }
 
@@ -3303,13 +3691,18 @@ async function loadSummary() {
 
   // Populate VLAN dropdown once
   const vlanSel = document.getElementById("f-vlan");
-  if (vlanSel.options.length <= 1 && Array.isArray(d.vlans)) {
+  if (!vlanSel.dataset.filled && Array.isArray(d.vlans) && d.vlans.length) {
+    const wanted = vlanSel.value;
+    vlanSel.dataset.filled = "1";
+    vlanSel.length = 1;
+    if (wanted !== "all" && !d.vlans.some(v => String(v.vlan_id) === wanted)) vlanSel.add(new Option("VLAN " + wanted, wanted));
     for (const v of d.vlans) {
       const opt = document.createElement("option");
       opt.value = String(v.vlan_id);
       opt.textContent = v.vlan_id === 0 ? "WAN / External (0)" : ("VLAN " + v.vlan_id + (v.name ? " (" + v.name + ")" : ""));
       vlanSel.appendChild(opt);
     }
+    vlanSel.value = wanted;
   }
 }
 
@@ -3394,6 +3787,7 @@ async function showAttentionEvents(term) {
   document.getElementById("f-port").value = "";
   document.getElementById("f-cs-only").checked = false;
   document.getElementById("f-rollup").checked = false;
+  clearChips();
   document.getElementById("f-q").value = term;
   await loadEvents(0);
   const nav = document.getElementById("gw-topnav");
@@ -3443,6 +3837,8 @@ async function loadScanners() {
 
 async function loadEvents(offset) {
   currentOffset = Math.max(0, offset);
+  saveViewToUrl();
+  const request = ++eventsRequest;
   const fold = document.getElementById("f-rollup").checked;
   const params = new URLSearchParams({
     q: document.getElementById("f-q").value.trim(),
@@ -3455,11 +3851,13 @@ async function loadEvents(offset) {
     hide_noise: document.getElementById("f-hide-noise").checked ? "1" : "0",
     crowdsec_only: document.getElementById("f-cs-only").checked ? "1" : "0",
     rollup: fold ? "1" : "0",
+    only: [...activeChips].join(","),
     limit: String(PAGE_LIMIT),
     offset: String(currentOffset),
   });
 
   const d = await apiGet("/api/events?" + params.toString());
+  if (request !== eventsRequest) return;
   lastTotalMatched = Number(d.total || 0);
   document.getElementById("events-count-lbl").textContent = lastTotalMatched.toLocaleString() + " matching events"
     + (fold ? " · " + Number(d.folded_count || 0).toLocaleString() + " folded into incidents" : "");
@@ -3471,7 +3869,7 @@ async function loadEvents(offset) {
 
   const tbody = document.getElementById("tbl-events");
   if (!d.events || d.events.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="7" class="dim">No matching events. Try expanding the time range or unchecking Hide Known Noise.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" class="dim">No matching events. Try a longer time range, fewer one-click filters, or unchecking Hide suppressed.</td></tr>';
     return;
   }
 
@@ -3518,10 +3916,13 @@ async function loadEvents(offset) {
         + '</td></tr>';
     }
   }
+  const hadFocus = tbody.contains(document.activeElement);
   tbody.innerHTML = html;
+  selectEventRow(selectedEventId, hadFocus);
 }
 
 function toggleDrawer(eventId) {
+  selectedEventId = eventId;
   expandedEventId = (expandedEventId === eventId) ? null : eventId;
   loadEvents(currentOffset);
 }
@@ -3719,9 +4120,10 @@ async function loadFlockWatch() {
 }
 
 async function loadAll() {
-  await Promise.all([loadFeeds(), loadFlockWatch(), loadSummary(), loadAttention(), loadScanners(), loadEvents(0), loadRules()]);
+  await Promise.all([loadFeeds(), loadFlockWatch(), loadSummary(), loadTelemetry(), loadAttention(), loadScanners(), loadEvents(0), loadRules()]);
 }
 
+readViewFromUrl();
 loadAll();
 
 
@@ -4559,6 +4961,7 @@ function viewDossierEventsInSecurityOps(ipArg) {
   if (qEl) qEl.value = ip;
   if (noiseEl) noiseEl.checked = false;
   document.getElementById("f-rollup").checked = false;
+  clearChips();
   if (rangeEl) rangeEl.value = "24h";
   activeTool = "all";
   const toolEl = document.getElementById("f-tool");
@@ -4817,6 +5220,8 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                 self.handle_summary(qs)
             elif path == "/api/attention":
                 self.handle_attention(qs)
+            elif path == "/api/telemetry":
+                self.handle_telemetry(qs)
             elif path == "/api/events":
                 self.handle_events(qs)
             elif path == "/api/scanners":
@@ -6682,6 +7087,14 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def handle_telemetry(self, qs: dict[str, list[str]]) -> None:
+        """GET /api/telemetry: compact numbers for the strip above the event stream."""
+        conn = get_db()
+        try:
+            self.send_json(build_telemetry(conn, (qs.get("source_tool") or ["all"])[0].strip().lower()))
+        finally:
+            conn.close()
+
     def handle_entity_get(self, qs: dict[str, list[str]]) -> None:
         """GET /api/entity?q=<ip|mac|container|share|user> — Unified 16-plugin entity view."""
         q = (qs.get("q") or [""])[0].strip()[:160]
@@ -6846,54 +7259,10 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
         })
 
     def handle_events(self, qs: dict[str, list[str]]) -> None:
-        q = (qs.get("q") or [""])[0].strip()
-        source_tool = (qs.get("source_tool") or ["all"])[0].strip().lower()
-        kind = (qs.get("kind") or ["all"])[0].strip().lower()
-        risk = (qs.get("risk") or ["all"])[0].strip().lower()
-        vlan = (qs.get("vlan") or ["all"])[0].strip().lower()
-        port = (qs.get("port") or [""])[0].strip()
-        rng = (qs.get("range") or ["7d"])[0].strip().lower()
-        hide_noise = (qs.get("hide_noise") or ["1"])[0] == "1"
-        cs_only = (qs.get("crowdsec_only") or ["0"])[0] == "1"
         limit = min(500, max(1, int((qs.get("limit") or ["60"])[0])))
         offset = max(0, int((qs.get("offset") or ["0"])[0]))
-
         rollup = (qs.get("rollup") or ["0"])[0] == "1"
-        where = ["1=1"]
-        params: list[object] = []
-
-        cutoff = range_to_cutoff_ms(rng)
-        if cutoff > 0:
-            where.append("e.ts_ms >= ?")
-            params.append(cutoff)
-        if source_tool != "all":
-            where.append("e.source_tool = ?")
-            params.append(source_tool)
-        if kind != "all":
-            where.append("e.kind = ?")
-            params.append(kind)
-        if risk != "all" and risk.isdigit():
-            where.append("e.risk_code = ?")
-            params.append(int(risk))
-        if vlan != "all" and vlan.isdigit():
-            where.append("e.src_vlan = ?")
-            params.append(int(vlan))
-        if port.isdigit():
-            where.append("e.dst_port = ?")
-            params.append(int(port))
-        if hide_noise:
-            where.append("e.known_noise = 0")
-        if cs_only:
-            where.append("e.crowdsec_blocked = 1")
-
-        join_sql = ""
-        fts_q = sanitize_fts_query(q)
-        if fts_q:
-            join_sql = "JOIN events_fts f ON f.event_id = e.event_id"
-            where.append("events_fts MATCH ?")
-            params.append(fts_q)
-
-        where_sql = " AND ".join(where)
+        join_sql, where_sql, params = event_filters(qs)
         conn = get_db()
         try:
             total = conn.execute(
