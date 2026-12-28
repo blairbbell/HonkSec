@@ -108,7 +108,7 @@ Environment variables read by the tools in this repository.
 - `GOOSEEDGE_REMOTE_SSH`: gooseedge/sensor/gooseedge.py
 - `GOOSEEDGE_SENSOR_IP`: gooseedge/sensor/gooseedge.py
 - `GOOSEEDGE_STATE_DIR`: gooseedge/sensor/gooseedge.py
-- `GOOSEEDGE_STATE_PATH`: greenbone-snapshot/greenbone_exposure.py
+- `GOOSEEDGE_STATE_PATH`: greenbone-snapshot/greenbone_exposure.py, goosesupply-trivy/goosesupply_prioritize.py
 - `GOOSEEDGE_UNIFI_KEY`: gooseedge/sensor/gooseedge.py
 - `GOOSEEDGE_UNIFI_URL`: gooseedge/sensor/gooseedge.py
 - `GOOSEEGGS_DB_PATH`: gooseeggs/sensor/gooseeggs.py
@@ -139,9 +139,13 @@ Environment variables read by the tools in this repository.
 - `GOOSEEYE_STATE_PATH`: gooseeye/sensor/gooseeye.py
 - `GOOSEEYE_TZ`: gooseeye/sensor/gooseeye.py
 - `GOOSEEYE_WINDOW_MIN`: gooseeye/sensor/gooseeye.py
+- `GOOSEINTEL_ABUSEIPDB_KEY`: gooseintel/sensor/gooseintel_osint.py
+- `GOOSEINTEL_ABUSEIPDB_MAX_LOOKUPS`: gooseintel/sensor/gooseintel_osint.py
 - `GOOSEINTEL_DB_PATH`: gooseintel/sensor/gooseintel.py
 - `GOOSEINTEL_FEEDS_DIR`: gooseintel/sensor/gooseintel.py
 - `GOOSEINTEL_GOOSEWATCH_URL`: gooseintel/sensor/gooseintel.py
+- `GOOSEINTEL_GREYNOISE_KEY`: gooseintel/sensor/gooseintel_osint.py
+- `GOOSEINTEL_GREYNOISE_MAX_LOOKUPS`: gooseintel/sensor/gooseintel_osint.py
 - `GOOSEINTEL_LOCK_PATH`: gooseintel/sensor/gooseintel.py
 - `GOOSEINTEL_MAX_NEW_PER_RUN`: gooseintel/sensor/gooseintel.py
 - `GOOSEINTEL_OUTBOUND_PATH`: birdbrain/sensor/birdbrain.py, gooseintel/sensor/gooseintel.py, goosewatch/web/goosewatch-web.py
@@ -181,11 +185,20 @@ Environment variables read by the tools in this repository.
 - `GOOSESENTINEL_UNIFI_BASE`: goosesentinel/sensor/goosesentinel.py
 - `GOOSESENTINEL_UNIFI_KEY_PATH`: goosesentinel/sensor/goosesentinel.py
 - `GOOSESUPPLY_DOCKER_SSH`: goosesupply/sensor/goosesupply.py
-- `GOOSESUPPLY_HOST_IP`: goosesupply/sensor/goosesupply.py
+- `GOOSESUPPLY_EPSS_URLS`: goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_EXPOSED_CONTAINERS`: goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_FEED_CACHE_DIR`: goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_FEED_MAX_AGE_HOURS`: goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_HOST_IP`: goosesupply/sensor/goosesupply.py, goosesupply-trivy/goosesupply_prioritize.py
 - `GOOSESUPPLY_HOST_LABEL`: goosesupply/sensor/goosesupply.py
+- `GOOSESUPPLY_KEV_URLS`: goosesupply-trivy/goosesupply_prioritize.py
 - `GOOSESUPPLY_RATTLE_BIN`: goosesupply/sensor/goosesupply.py
-- `GOOSESUPPLY_STATE_PATH`: goosesupply/sensor/goosesupply.py, greenbone-snapshot/greenbone_exposure.py
+- `GOOSESUPPLY_STATE_PATH`: goosesupply/sensor/goosesupply.py, greenbone-snapshot/greenbone_exposure.py, goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_TRIVY_BIN`: goosesupply-trivy/goosesupply_trivy.py
 - `GOOSESUPPLY_TRIVY_DOCKER_HOST_SSH`: goosesupply-trivy/goosesupply_trivy.py
+- `GOOSESUPPLY_TRIVY_IMAGE`: goosesupply-trivy/goosesupply_trivy.py
+- `GOOSESUPPLY_TRIVY_REPORT_PATHS`: goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_TRIVY_TIMEOUT_SEC`: goosesupply-trivy/goosesupply_trivy.py
 - `GOOSESUPPLY_TRUSTED_REGISTRIES`: goosesupply/sensor/goosesupply.py
 - `GOOSESUPPLY_UPDATE_WINDOW`: goosesupply/sensor/goosesupply.py
 - `GOOSETRAP_GIT_CONTAINERS`: goosetrap/sensor/goosetrap.py
@@ -211,7 +224,7 @@ Environment variables read by the tools in this repository.
 - `GOOSEVERIFY_UNIFI_URL`: gooseverify/sensor/gooseverify.py
 - `GOOSEWATCH_ADMIN_ALLOWED_IPS`: goosewatch/web/goosewatch-web.py
 - `GOOSEWATCH_ADMIN_TOKEN`: goosewatch/web/goosewatch-web.py
-- `GOOSEWATCH_DB_PATH`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosewatch/web/goosewatch-web.py, honksec-archive/honksec_archive.py, pelicanbrief/sensor/honksec-db-prune.py, pelicanbrief/sensor/pelicanbrief.py
+- `GOOSEWATCH_DB_PATH`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosewatch/web/goosewatch-web.py, honksec-archive/honksec_archive.py, honksec-status/honksec_status.py, pelicanbrief/sensor/honksec-db-prune.py, pelicanbrief/sensor/pelicanbrief.py
 - `GOOSEWATCH_GREENBONE_SNAPSHOT`: goosewatch/web/goosewatch-web.py
 - `GOOSEWATCH_ICONS_DIR`: goosewatch/web/goosewatch-web.py
 - `GOOSEWATCH_INGEST_URL`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosesentinel/sensor/goosesentinel.py, goosesupply/sensor/goosesupply.py
@@ -256,6 +269,9 @@ Environment variables read by the tools in this repository.
 - `HONKSEC_MAINT_RECEIPTS`: goosechain/sensor/honksec_maint.py
 - `HONKSEC_REPEATS_DB`: honksec-dedup/sensor/honksec_dedup.py
 - `HONKSEC_SENSITIVE_VLANS`: greenbone-snapshot/greenbone_exposure.py
+- `HONKSEC_STATUS_IGNORE_TOOLS`: honksec-status/honksec_status.py
+- `HONKSEC_STATUS_OUTPUT`: honksec-status/honksec_status.py
+- `HONKSEC_STATUS_WINDOW_HOURS`: honksec-status/honksec_status.py
 - `HONKSEC_TZ`: greenbone-snapshot/greenbone-export-snapshot.py, pelicanbrief/sensor/honksec-db-prune.py, pelicanbrief/sensor/pelicanbrief.py
 - `HONKSEC_WORKSTATION_IPS`: gooseeggs/sensor/honksec_registry.py
 - `INGEST_ALLOWED_IPS`: goosewatch/web/goosewatch-web.py

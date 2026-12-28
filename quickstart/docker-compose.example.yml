@@ -1,0 +1,125 @@
+# =============================================================================
+# File: quickstart/docker-compose.example.yml
+# Project: HonkSec (homelab security toolkit)
+# Purpose:
+#   Runs the GooseWatch collector, the GooseWatch dashboard, and the status
+#   exporter in separate containers. Copy it to your HonkSec data folder as
+#   docker-compose.yml, next to a .env made from config.example.env.
+#   See quickstart/README.md for the full steps.
+#
+# Least privilege:
+#   - No container has the Docker socket, host networking, or root.
+#   - Root file systems are read-only and all Linux capabilities are dropped.
+#   - Only the collector can read the UniFi key.
+#   - The status exporter has no network and mounts the archive read-only.
+#   - Ports listen on 127.0.0.1 unless you set HONKSEC_BIND_IP.
+# =============================================================================
+name: honksec
+
+x-service: &service
+  # Same pinned image as flightschool/Dockerfile. Update the digest deliberately.
+  image: python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
+  user: "${HONKSEC_UID:?set HONKSEC_UID in .env}:${HONKSEC_GID:?set HONKSEC_GID in .env}"
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 128
+  mem_limit: 512m
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: "5m", max-file: "3"}
+
+x-environment: &environment
+  TZ: "${HONKSEC_TZ:-UTC}"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUNBUFFERED: "1"
+
+services:
+  # Reads UniFi every 5 minutes, scores events, and writes the archive.
+  collector:
+    <<: *service
+    environment:
+      <<: *environment
+      HONKSEC_TZ: "${HONKSEC_TZ:-UTC}"
+      DB_PATH: /data/events.db
+      CLASSIFIER_CMD: /usr/local/bin/honeypot-audit --classify --summary
+      UNIFI_URL: "${UNIFI_URL:?set UNIFI_URL in .env}"
+      UNIFI_SITE: "${UNIFI_SITE:-default}"
+      UNIFI_API_KEY_FILE: /run/secrets/unifi-key
+      UNIFI_CERT_SHA256: "${UNIFI_CERT_SHA256:-}"
+      HONEYPOT_IPS: "${HONEYPOT_IPS:-}"
+    command:
+      - sh
+      - -c
+      - while true; do python3 /opt/honksec/goosewatch/collector/goosewatch-collector.py; sleep 300; done
+    volumes:
+      - {type: bind, source: "${HONKSEC_SRC:?set HONKSEC_SRC in .env}", target: /opt/honksec, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./data, target: /data, bind: {create_host_path: false}}
+      - {type: bind, source: ./secrets/unifi-key, target: /run/secrets/unifi-key, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./bin/honeypot-audit, target: /usr/local/bin/honeypot-audit, read_only: true, bind: {create_host_path: false}}
+    healthcheck:
+      # The collector creates the archive on its first run. The dashboard waits for it.
+      test: ["CMD", "test", "-s", "/data/events.db"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # The GooseWatch dashboard and plugin bus. It has no login: see README.md before
+  # changing HONKSEC_BIND_IP.
+  dashboard:
+    <<: *service
+    depends_on:
+      collector: {condition: service_healthy}
+    environment:
+      <<: *environment
+      GOOSEWATCH_DB_PATH: /data/events.db
+      HONEYPOT_WEB_HOST: 0.0.0.0  # inside the container; "ports" below decides who can reach it
+      HONEYPOT_WEB_PORT: "8095"
+      INGEST_ALLOWED_IPS: "${INGEST_ALLOWED_IPS:-127.0.0.1,::1}"
+      GOOSEWATCH_ADMIN_ALLOWED_IPS: "${GOOSEWATCH_ADMIN_ALLOWED_IPS:-127.0.0.1,::1}"
+    command: ["python3", "/opt/honksec/goosewatch/web/goosewatch-web.py"]
+    ports:
+      - "${HONKSEC_BIND_IP:-127.0.0.1}:8095:8095"
+    volumes:
+      - {type: bind, source: "${HONKSEC_SRC:?set HONKSEC_SRC in .env}", target: /opt/honksec, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./data, target: /data, bind: {create_host_path: false}}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/api/feeds', timeout=10)"]
+      interval: 60s
+      timeout: 15s
+      start_period: 30s
+
+  # Writes status/status.json every minute.
+  status:
+    <<: *service
+    network_mode: none
+    depends_on:
+      collector: {condition: service_healthy}
+    environment:
+      <<: *environment
+      GOOSEWATCH_DB_PATH: /data/events.db
+      HONKSEC_STATUS_OUTPUT: /status/status.json
+      HONKSEC_STATUS_WINDOW_HOURS: "${HONKSEC_STATUS_WINDOW_HOURS:-24}"
+      HONKSEC_STATUS_IGNORE_TOOLS: "${HONKSEC_STATUS_IGNORE_TOOLS:-}"
+    command:
+      - sh
+      - -c
+      - while true; do python3 /opt/honksec/honksec-status/honksec_status.py; sleep 60; done
+    volumes:
+      - {type: bind, source: "${HONKSEC_SRC:?set HONKSEC_SRC in .env}", target: /opt/honksec, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./data, target: /data, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./status, target: /status, bind: {create_host_path: false}}
+
+  # Optional: serves the status folder, and nothing else, for Homepage and similar.
+  # Start it with: docker compose --profile status-web up -d
+  status-web:
+    <<: *service
+    profiles: [status-web]
+    environment: *environment
+    command: ["python3", "-m", "http.server", "8096", "--directory", "/status"]
+    ports:
+      - "${HONKSEC_BIND_IP:-127.0.0.1}:8096:8096"
+    volumes:
+      - {type: bind, source: ./status, target: /status, read_only: true, bind: {create_host_path: false}}

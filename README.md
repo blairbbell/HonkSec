@@ -6,6 +6,11 @@
 
 **HonkSec** is a homelab security toolkit built around **formally verified** cores written in [Rattle](https://github.com/anthropics/rattle). **GooseWatch** serves as the **Commander** hub with a standardized plugin bus (`POST /api/ingest`, `GET /api/feeds`) so modular sensors like **GooseEye**, **GooseSentinel**, **GooseBeacon**, **GooseSupply**, **GooseTrap**, **GooseEdge**, **GooseChain**, **FlockWatch**, **GooseIntel**, **PelicanBrief**, and **BirdBrain** plug directly into one unified, searchable dashboard.
 
+## Quickstart
+
+- [Docker and Unraid quickstart](quickstart/README.md): the GooseWatch collector and dashboard in unprivileged containers, with a sample Compose file, settings, and troubleshooting.
+- [HonkSec Status](honksec-status/README.md): a read-only `status.json` for Homepage and similar dashboards.
+
 ## Tools
 
 | Icon | Folder | Tool | Role | What it does |
@@ -28,7 +33,7 @@
 | <img src="assets/icons/cobrachicken.png" width="32" height="32" alt="CobraChicken"> | [`cobrachicken/`](cobrachicken/) | **CobraChicken** | **Plugin #15 (EDR)** | Real-time, strictly **alert-only** eBPF/Tetragon & tracefs process-tree EDR (10 behavioral indicators, benign allowlist, deduplication) scored by the verified `cobrachicken-audit` Rattle core (`#![total]` + AnTT, zero axioms). Never kills processes or containers. |
 | <img src="assets/icons/goosecage.png" width="32" height="32" alt="GooseCage"> | [`goosecage/`](goosecage/) | **GooseCage** | **Containment** | Guarded one-click Quarantine / Release module (gateway MAC block, container pause, CrowdSec IP ban) with hardcoded non-overridable infrastructure & core-container safety blocklists, explicit confirmation, dry-run mode, and SQLite audit trail. |
 | <img src="assets/icons/pelicancase.png" width="32" height="32" alt="PelicanCase"> | [`pelicancase/`](pelicancase/) | **PelicanCase** | **Forensic Triage** | Read-only point-in-time forensic triage bundler (processes, sockets, DNS, GooseWatch events, CrowdSec, Greenbone CVEs) with automatic secret redaction and SHA-256 tamper-evident manifests. |
-| <img src="assets/icons/goosesupply.png" width="32" height="32" alt="GooseSupply Trivy"> | [`goosesupply-trivy/`](goosesupply-trivy/) | **GooseSupply Trivy** | **CVE Add-on** | Optional on-demand Trivy container-image CVE scanner helper that enriches GooseSupply records without restarting containers. |
+| <img src="assets/icons/goosesupply.png" width="32" height="32" alt="GooseSupply Trivy"> | [`goosesupply-trivy/`](goosesupply-trivy/) | **GooseSupply Trivy** | **CVE Add-on** | Optional on-demand Trivy container-image CVE scanner helper that enriches GooseSupply records without restarting containers. Ranks the CVEs it finds by exposure, CISA KEV and EPSS. |
 | <img src="assets/icons/goosewatch.png" width="32" height="32" alt="HonkSec Archive"> | [`honksec-archive/`](honksec-archive/) | **HonkSec Archive** | **Storage** | Copies older GooseWatch events into checksummed, compressed daily files that stay searchable, and confirms every row is archived before the live database is pruned. Never deletes events itself. |
 | <img src="assets/icons/flightschool.png" width="32" height="32" alt="FlightSchool"> | [`flightschool/`](flightschool/) | **FlightSchool** | **Test sandbox** | Disposable Docker test sandbox (`docker run --rm --network none`) that boots GooseWatch against synthetic fixtures and runs static, API, BirdBrain drift approve/dismiss, and Greenbone snapshot checks; uses zero RAM when idle and leaves no containers behind. |
 
