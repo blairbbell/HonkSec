@@ -139,9 +139,13 @@ Environment variables read by the tools in this repository.
 - `GOOSEEYE_STATE_PATH`: gooseeye/sensor/gooseeye.py
 - `GOOSEEYE_TZ`: gooseeye/sensor/gooseeye.py
 - `GOOSEEYE_WINDOW_MIN`: gooseeye/sensor/gooseeye.py
+- `GOOSEINTEL_ABUSEIPDB_KEY`: gooseintel/sensor/gooseintel_osint.py
+- `GOOSEINTEL_ABUSEIPDB_MAX_LOOKUPS`: gooseintel/sensor/gooseintel_osint.py
 - `GOOSEINTEL_DB_PATH`: gooseintel/sensor/gooseintel.py
 - `GOOSEINTEL_FEEDS_DIR`: gooseintel/sensor/gooseintel.py
 - `GOOSEINTEL_GOOSEWATCH_URL`: gooseintel/sensor/gooseintel.py
+- `GOOSEINTEL_GREYNOISE_KEY`: gooseintel/sensor/gooseintel_osint.py
+- `GOOSEINTEL_GREYNOISE_MAX_LOOKUPS`: gooseintel/sensor/gooseintel_osint.py
 - `GOOSEINTEL_LOCK_PATH`: gooseintel/sensor/gooseintel.py
 - `GOOSEINTEL_MAX_NEW_PER_RUN`: gooseintel/sensor/gooseintel.py
 - `GOOSEINTEL_OUTBOUND_PATH`: birdbrain/sensor/birdbrain.py, gooseintel/sensor/gooseintel.py, goosewatch/web/goosewatch-web.py
