@@ -269,10 +269,11 @@ Install `goosewatch_explain.py` and `goosewatch_plain_english.py` in the same fo
 
 The event stream has a strip above it with actionable and total events for 24 hours and 7 days, a 7-day trend, the busiest sources and ports (click one to filter), and the age of the last collector poll. Below that:
 
+- **Incidents:** switches from one row per event to one row per burst, highest priority first. A burst is one source's events with no gap over 30 minutes. Click a row to list its events. All filters apply, and so does "Fold alerts covered by GooseChain incidents". Priority and pattern (such as port sweep, or internet scan) come from `honeypot-audit --rollup`. It groups the newest 50,000 matching events and says so when there are more.
 - **One-click filters:** Actionable, Honeypot, Cross-VLAN, Lateral Ports, Unknown Device, WAN Inbound, Port Sweep, and Suppressed. An event must match every filter that is on.
 - **Compact:** one line per event. The browser remembers the choice.
 - **Keyboard:** `/` search, `j` and `k` move, `Enter` opens or closes the event, `Esc` closes it, then clears the selection. While the drawer is open, `j` and `k` move through the events in it.
-- **Bookmarks:** the search, filters, and row density are kept in the address, so a reload or a saved link opens the same view.
+- **Bookmarks:** the search, filters, view, and row density are kept in the address, so a reload or a saved link opens the same view.
 
 ### API
 
@@ -281,6 +282,7 @@ The event stream has a strip above it with actionable and total events for 24 ho
 | `GET /api/summary` | KPI counts, sync status, scanner/CrowdSec state, VLAN list |
 | `GET /api/telemetry` | Numbers for the strip above the event stream (`source_tool`) |
 | `GET /api/events` | Search and filter (`q`, `kind`, `risk`, `vlan`, `port`, `range`, `hide_noise`, `crowdsec_only`, `only`, `rollup`, `limit`, `offset`). `only` is a comma-separated list of `actionable`, `honeypot`, `cross_vlan`, `lateral_port`, `unknown_device`, `wan_inbound`, `port_sweep`, and `suppressed`; an event must match all of them. `src` (MAC or IP), `dst` (IP), and `dst_vlan` match exactly. `explain=1` adds an `explain` object with the plain-English text to each event (`null` for plugin events). `rollup=1` folds alerts into the GooseChain incident that lists them, if that incident matches the same filters and is at least as severe; `folded_count` says how many |
+| `GET /api/incidents` | Matching events grouped into bursts per source. Takes the filters of `/api/events`, `rollup`, `limit`, and `offset`. To list one incident's events, pass its `group`, `first_ms`, and `last_ms` to `/api/events` as `group`, `since`, and `until` |
 | `GET /api/event?id=` | One event with its explanation, and its source's history and suppression rules |
 | `GET /api/attention` | Open HIGH/CRITICAL alerts grouped by device, with which tools agree and how the device compares with its normal (`range`, `source_tool`) |
 | `GET /api/scanners` | Top scanning devices and top probed ports |
