@@ -45,6 +45,30 @@ cp gooseintel/config.example.env /etc/honksec/gooseintel.env
 */5 * * * * /usr/bin/flock -n /tmp/gooseintel.cron.lock /usr/bin/nice -n 10 /usr/bin/timeout 120 /usr/bin/python3 /opt/honksec/gooseintel/sensor/gooseintel.py
 ```
 
+## On-demand Passive Lookup (`gooseintel_osint.py`)
+
+A deeper look at one IP, run by hand or used as a library. The scheduled sensor does not call it, so it changes no scores and no alerts.
+
+```bash
+python3 gooseintel/sensor/gooseintel_osint.py <public-ip>
+python3 gooseintel/sensor/gooseintel_osint.py <public-ip> --json --proxy-log /path/to/access.log
+python3 gooseintel/sensor/gooseintel_osint.py <public-ip> --offline   # cached answers only
+```
+
+| Source | Key | Limit kept locally | Answers kept |
+|---|---|---|---|
+| GreyNoise Community (IPv4 only) | optional, `GOOSEINTEL_GREYNOISE_KEY` | 25 per 7 days, or 50 per 7 days with a key | 1 day |
+| AbuseIPDB | required, `GOOSEINTEL_ABUSEIPDB_KEY` | 1000 per day | 1 day |
+| crt.sh certificates, for hostnames already on record | none | 5 per minute | 7 days |
+
+- **Passive:** requests go only to those three services. The IP is never contacted, redirects are refused, and private or reserved addresses are never sent out.
+- **Limits:** a source with no key, no quota left or no connection is named in the report, and the rest still works. After a "too many requests" answer the source is left alone for as long as it asks. An expired answer (up to 30 days old) is shown as such. `GOOSEINTEL_GREYNOISE_MAX_LOOKUPS` and `GOOSEINTEL_ABUSEIPDB_MAX_LOOKUPS` change the number of requests per period.
+- **"Not seen" is not "safe":** it only means that GreyNoise has no record of the IP scanning the internet.
+- **OS and client guesses** use only the stored public scan record and the User-Agents in the access log you name. Each has a low, medium or high confidence and its evidence. If sources disagree, all OS guesses drop to low.
+- **Priority advice:** a benign or RIOT answer can lower the suggested priority by one step, never below LOW, and only if every stored event from the IP was blocked. An IP that got past the firewall, reached an internal service or is part of a GooseChain incident keeps its priority. Nothing is ever suppressed.
+
+Answers and request counts are kept in `$GOOSEINTEL_STATE_DIR/osint_cache.sqlite3`. Your lookups are visible to the services you query.
+
 ## Proxy and VPN organization keywords
 
 - `GOOSEINTEL_PROXY_ORG_KEYWORDS`: comma-separated extra organization-name keywords used to classify a host as a proxy or VPN. Matching is case-insensitive. Default: empty. Placeholder example: `example-proxy,example-vpn`.
