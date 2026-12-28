@@ -768,15 +768,17 @@ def backup_health_only(ev: dict[str, Any]) -> bool:
     return bool(reasons) and all(r in BACKUP_HEALTH_REASONS for r in reasons)
 
 
-def _solo_phases(ev: dict[str, Any], entity: str, cobra_index: Any = _UNSET) -> list[str]:
+def _solo_phases(
+    ev: dict[str, Any], entity: str, cobra_index: Any = _UNSET, maint_matches: Any = _UNSET
+) -> list[str]:
     """Tactics one event maps to on its own (for the same entity), as phase names.
-    cobra_index is the process index already loaded by the caller."""
+    cobra_index and maint_matches are the data already loaded by the caller."""
     global _in_solo
     if _in_solo:
         return []
     _in_solo = True
     try:
-        ents = aggregate_entities([ev], set(), {}, _cobra_index=cobra_index)
+        ents = aggregate_entities([ev], set(), {}, _cobra_index=cobra_index, _maint_matches=maint_matches)
     finally:
         _in_solo = False
     rec = ents.get(entity)
@@ -1092,6 +1094,9 @@ def build_tactic_sources_text(rec: dict[str, Any], budget: int = 330) -> str:
     count_txt = "Count by tool: " + (", ".join(chunks) if chunks else "n/a")
     if routine:
         count_txt += f"; {len(routine)} container health check(s) left out"
+    planned = rec.get("maintenance_labeled") or []
+    if planned:
+        count_txt += f"; {len(planned)} planned change(s) left out"
     link = str(rec.get("linkage_note") or "")
     out = text + " | " + count_txt
     if link:
@@ -1138,6 +1143,43 @@ def read_24h_events(window_hours: int) -> list[dict[str, Any]]:
         conn.close()
 
 
+def match_planned_maintenance(events: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """
+    Match GooseSentinel and GooseSupply events to maintenance receipts, oldest
+    first, so each receipt explains only the first change to a file or container.
+    Returns id(event) -> match. Any problem is logged and gives no match, so the
+    events keep counting.
+    """
+    todo = [
+        ev for ev in events
+        if str(ev.get("source_tool") or "").strip().lower() in ("goosesentinel", "goosesupply")
+        and int(ev.get("risk_code") or 0) >= 2
+    ]
+    if not todo:
+        return {}
+    matches: dict[int, dict[str, Any]] = {}
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import honksec_maint
+
+        receipts, ignored = honksec_maint.load_receipts()
+        if ignored:
+            log(f"WARN: ignored {ignored} unusable maintenance receipt line(s)")
+        used: set[tuple[int, str, str]] = set()
+        for ev in sorted(todo, key=lambda e: int(e.get("ts_ms") or 0)):
+            match = honksec_maint.match_maintenance_evidence(ev, receipts, used)
+            if match is not None:
+                matches[id(ev)] = match
+    except Exception as exc:
+        log(f"WARN: maintenance receipts not used ({type(exc).__name__}: {exc}); every change counts")
+        return {}
+    if matches:
+        log(f"{len(matches)} planned change(s) matched a maintenance receipt")
+    return matches
+
+
 def aggregate_entities(
     events: list[dict[str, Any]],
     crowdsec_banned: set[str],
@@ -1146,6 +1188,7 @@ def aggregate_entities(
     backup_health: dict[str, Any] | None = None,
     outbound_intel: dict[str, dict[str, Any]] | None = None,
     _cobra_index: Any = _UNSET,
+    _maint_matches: Any = _UNSET,
 ) -> dict[str, dict[str, Any]]:
     """
     Aggregate 24h GooseWatch events per entity (src_ip, falling back to dst_ip
@@ -1161,6 +1204,7 @@ def aggregate_entities(
     else:
         cobra_index = _cobra_index
     cobra_names, _cobra_forms = load_container_healthchecks()
+    maint_matches = match_planned_maintenance(events) if _maint_matches is _UNSET else _maint_matches
 
     for ev in events:
         risk_code = int(ev.get("risk_code") or 0)
@@ -1300,8 +1344,18 @@ def aggregate_entities(
             reasons[noise_reason] = int(reasons.get(noise_reason, 0)) + 1
             continue
 
+        # Phase 1: Evidence-backed planned maintenance check.
+        # Requires a receipt for the same host, a tight time window and every
+        # changed file/container, so an attacker cannot hide by acting during a
+        # maintenance hour. Checked before the high-signal codes, because every
+        # GooseSentinel persistence change carries one of them.
+        # Underlying GooseSentinel CRITICAL events stay untouched in events.db.
+        maint_match = maint_matches.get(id(ev))
+        if maint_match is not None:
+            rec.setdefault("maintenance_labeled", []).append(maint_match)
+
         # High-signal differentiators emitted by the tuned sensors.
-        if _is_high_signal_code(code_lc):
+        if maint_match is None and _is_high_signal_code(code_lc):
             rec["high_signal"] = True
             rec["contributing_codes"].add(code_lc)
             if code_lc == "auth_brute_force_succeeded":
@@ -1400,25 +1454,7 @@ def aggregate_entities(
             rec["initial_access"] = True
             matched_any_phase = True
 
-        # Phase 1: Evidence-backed planned maintenance check.
-        # Requires a matching receipt (same host + tight time window + matching file/container)
-        # so an attacker cannot hide by acting during a maintenance hour.
-        # Underlying GooseSentinel CRITICAL events stay untouched in events.db.
-        _maint_match = None
-        if tool in ("goosesentinel", "goosesupply"):
-            try:
-                import honksec_maint
-                if "_maint_receipts_cache" not in globals():
-                    globals()["_maint_receipts_cache"] = honksec_maint.load_receipts()
-                _maint_match = honksec_maint.match_maintenance_evidence(
-                    ev, globals()["_maint_receipts_cache"]
-                )
-            except Exception:
-                _maint_match = None
-
-        if _maint_match is not None:
-            rec.setdefault("maintenance_labeled", []).append(_maint_match)
-        else:
+        if maint_match is None:
             # Bit 2: EXECUTION_SUPPLY (TA0002) — GooseSupply image/digest/config/env-key drift
             if tool == "goosesupply" and risk_code >= 2:
                 rec["execution_supply"] = True
@@ -1481,8 +1517,9 @@ def aggregate_entities(
             matched_any_phase = True
 
         # Only count tools and event severity for events that actually contributed a signal
-        # (or had risk_code >= 2).
-        if matched_any_phase or risk_code >= 2:
+        # (or had risk_code >= 2). A planned change counts only when the host has
+        # another reason to be suspected (CrowdSec ban, bad outbound reputation).
+        if matched_any_phase or (risk_code >= 2 and maint_match is None):
             rec["tools"].add(tool)
             if risk_code > rec["max_event_sev"]:
                 rec["max_event_sev"] = min(risk_code, 4)
@@ -1500,7 +1537,7 @@ def aggregate_entities(
             # text. Mapping the event on its own gives the tactics it carries,
             # even when an earlier event already set the same tactic.
             crec = _cobra_record(ev, cobra_index) if tool == "cobrachicken" else None
-            solo = _solo_phases(ev, entity, cobra_index)
+            solo = _solo_phases(ev, entity, cobra_index, maint_matches)
             cid = str((crec or {}).get("container_id") or "")
             rec.setdefault("evidence", []).append({
                 "event_id": ev_id,
@@ -1775,6 +1812,7 @@ def build_incident_event(
             "crowdsec_banned": rec["crowdsec_banned"],
             "greenbone_high_cves": rec["greenbone_high_cves"],
             "source_event_ids": rec["source_event_ids"],
+            "maintenance_labeled": rec.get("maintenance_labeled") or [],
             "suggested_cage_action": (
                 {
                     "target_type": "unifi_mac" if rec["src_mac"] else ("crowdsec_ip" if not is_private_ip(ent) else "review_only"),
