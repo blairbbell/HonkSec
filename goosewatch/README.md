@@ -200,7 +200,7 @@ A single self-contained page (inline CSS, SVG, and JavaScript; no CDNs, fonts, o
 | Method & path | Purpose |
 | --- | --- |
 | `GET /api/summary` | KPI counts, sync status, scanner/CrowdSec state, VLAN list |
-| `GET /api/events` | Search and filter (`q`, `kind`, `risk`, `vlan`, `port`, `range`, `hide_noise`, `crowdsec_only`, `limit`, `offset`) |
+| `GET /api/events` | Search and filter (`q`, `kind`, `risk`, `vlan`, `port`, `range`, `hide_noise`, `crowdsec_only`, `rollup`, `limit`, `offset`). `rollup=1` folds alerts into the GooseChain incident that lists them, if that incident matches the same filters and is at least as severe; `folded_count` says how many |
 | `GET /api/attention` | Open HIGH/CRITICAL alerts grouped by device, with which tools agree and how the device compares with its normal (`range`, `source_tool`) |
 | `GET /api/scanners` | Top scanning devices and top probed ports |
 | `GET /api/suppressions` | List suppression rules |

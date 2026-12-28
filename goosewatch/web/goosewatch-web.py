@@ -367,6 +367,46 @@ def get_db() -> sqlite3.Connection:
     return conn
 
 
+def incident_fold_filter(
+    conn: sqlite3.Connection, join_sql: str, where_sql: str, params: list[object]
+) -> tuple[str, list[object]]:
+    """
+    Build the SQL that folds alerts into the GooseChain incidents that list them.
+
+    An alert is folded only under an incident that matches the same event filters, is not
+    known noise, and is at least as severe, so folding never leaves an alert unrepresented.
+    Returns ("", []) when there is nothing to fold.
+    """
+    ids_by_risk: dict[int, list[str]] = {}
+    for row in conn.execute(
+        f"""
+        SELECT e.risk_code, e.raw_json
+        FROM events e
+        {join_sql}
+        WHERE {where_sql} AND e.source_tool = 'goosechain' AND e.risk_code >= 2 AND e.known_noise = 0
+        ORDER BY e.ts_ms DESC
+        LIMIT 40
+        """,
+        params,
+    ):
+        try:
+            ids = json.loads(row["raw_json"] or "{}").get("source_event_ids")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(ids, list):
+            ids_by_risk.setdefault(int(row["risk_code"]), []).extend(str(i) for i in ids)
+
+    sql = ""
+    fold_params: list[object] = []
+    for risk, ids in ids_by_risk.items():
+        sql += (
+            " AND NOT (e.source_tool <> 'goosechain' AND e.risk_code <= ?"
+            " AND e.event_id IN (SELECT value FROM json_each(?)))"
+        )
+        fold_params += [risk, json.dumps(ids)]
+    return sql, fold_params
+
+
 def sanitize_fts_query(raw: str) -> str:
     """
     Convert arbitrary user search text into a safe FTS5 MATCH query.
@@ -3223,6 +3263,7 @@ function resetFilters() {
   document.getElementById("f-range").value = "7d";
   document.getElementById("f-hide-noise").checked = true;
   document.getElementById("f-cs-only").checked = false;
+  document.getElementById("f-rollup").checked = false;
   loadAll();
 }
 
@@ -3352,6 +3393,7 @@ async function showAttentionEvents(term) {
   for (const id of ["f-kind", "f-risk", "f-vlan"]) document.getElementById(id).value = "all";
   document.getElementById("f-port").value = "";
   document.getElementById("f-cs-only").checked = false;
+  document.getElementById("f-rollup").checked = false;
   document.getElementById("f-q").value = term;
   await loadEvents(0);
   const nav = document.getElementById("gw-topnav");
@@ -3401,6 +3443,7 @@ async function loadScanners() {
 
 async function loadEvents(offset) {
   currentOffset = Math.max(0, offset);
+  const fold = document.getElementById("f-rollup").checked;
   const params = new URLSearchParams({
     q: document.getElementById("f-q").value.trim(),
     source_tool: activeTool,
@@ -3411,13 +3454,15 @@ async function loadEvents(offset) {
     range: document.getElementById("f-range").value,
     hide_noise: document.getElementById("f-hide-noise").checked ? "1" : "0",
     crowdsec_only: document.getElementById("f-cs-only").checked ? "1" : "0",
+    rollup: fold ? "1" : "0",
     limit: String(PAGE_LIMIT),
     offset: String(currentOffset),
   });
 
   const d = await apiGet("/api/events?" + params.toString());
   lastTotalMatched = Number(d.total || 0);
-  document.getElementById("events-count-lbl").textContent = lastTotalMatched.toLocaleString() + " matching events";
+  document.getElementById("events-count-lbl").textContent = lastTotalMatched.toLocaleString() + " matching events"
+    + (fold ? " · " + Number(d.folded_count || 0).toLocaleString() + " folded into incidents" : "");
   const start = lastTotalMatched === 0 ? 0 : currentOffset + 1;
   const end = Math.min(lastTotalMatched, currentOffset + (d.events ? d.events.length : 0));
   document.getElementById("pager-info").textContent = "Showing " + start + " - " + end + " of " + lastTotalMatched.toLocaleString();
@@ -4513,6 +4558,7 @@ function viewDossierEventsInSecurityOps(ipArg) {
   const rangeEl = document.getElementById("f-range");
   if (qEl) qEl.value = ip;
   if (noiseEl) noiseEl.checked = false;
+  document.getElementById("f-rollup").checked = false;
   if (rangeEl) rangeEl.value = "24h";
   activeTool = "all";
   const toolEl = document.getElementById("f-tool");
@@ -6854,6 +6900,18 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                 f"SELECT COUNT(*) FROM events e {join_sql} WHERE {where_sql}",
                 params,
             ).fetchone()[0]
+            folded = 0
+            if rollup:
+                fold_sql, fold_params = incident_fold_filter(conn, join_sql, where_sql, params)
+                if fold_sql:
+                    matched = total
+                    where_sql += fold_sql
+                    params += fold_params
+                    total = conn.execute(
+                        f"SELECT COUNT(*) FROM events e {join_sql} WHERE {where_sql}",
+                        params,
+                    ).fetchone()[0]
+                    folded = matched - total
             rows = conn.execute(
                 f"""
                 SELECT e.*
@@ -6865,31 +6923,12 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                 """,
                 params + [limit, offset],
             ).fetchall()
-            covered_map: dict[str, str] = {}
-            if rollup and source_tool == "all":
-                chain_rows = conn.execute(
-                    "SELECT event_id, raw_json FROM events WHERE source_tool = 'goosechain' AND risk_code >= 2 ORDER BY ts_ms DESC LIMIT 40"
-                ).fetchall()
-                for cr in chain_rows:
-                    try:
-                        rj = json.loads(cr["raw_json"] or "{}")
-                        for sid in (rj.get("source_event_ids") or []):
-                            covered_map[str(sid)] = str(cr["event_id"])
-                    except Exception:
-                        pass
-
             events = []
-            folded = 0
             for r in rows:
                 d = dict(r)
                 d["ts_local"] = format_ts_local(int(d["ts_ms"] or 0))
-                cov = covered_map.get(str(d.get("event_id") or ""))
-                if cov and d.get("source_tool") != "goosechain":
-                    folded += 1
-                    continue
-                d["covered_by_incident"] = cov or ""
                 events.append(d)
-            self.send_json({"total": max(0, total - folded), "folded_count": folded, "events": events})
+            self.send_json({"total": total, "folded_count": folded, "events": events})
         finally:
             conn.close()
 
