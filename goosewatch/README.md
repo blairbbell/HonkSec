@@ -195,12 +195,22 @@ For containers or Unraid, use the [Docker and Unraid quickstart](../quickstart/R
 
 A single self-contained page (inline CSS, SVG, and JavaScript; no CDNs, fonts, or external requests) with a neon synthwave palette, retro horizon grid, and custom goose, pelican, and Godzilla artwork. A **Needs Attention** panel at the top groups open HIGH and CRITICAL alerts by device. Each card says which tools agree, how the device compares with its BirdBrain baseline (or that the baseline is still being learned), and whether the alert is new or recurring for that device. It only reads existing scores and does not change scoring or suppression. The page also offers KPI tiles, status pills for the last sync, scanner, and CrowdSec state, instant FTS5 search, filters for event kind, risk, VLAN, port, and time range, Top Scanners and Top Ports panels, expandable raw event JSON, and one-click suppression rules.
 
+### Triage controls
+
+The event stream has a strip above it with actionable and total events for 24 hours and 7 days, a 7-day trend, the busiest sources and ports (click one to filter), and the age of the last collector poll. Below that:
+
+- **One-click filters:** Actionable, Honeypot, Cross-VLAN, Lateral Ports, Unknown Device, WAN Inbound, Port Sweep, and Suppressed. An event must match every filter that is on.
+- **Compact:** one line per event. The browser remembers the choice.
+- **Keyboard:** `/` search, `j` and `k` move, `Enter` opens or closes the event, `Esc` closes it, then clears the selection.
+- **Bookmarks:** the search, filters, and row density are kept in the address, so a reload or a saved link opens the same view.
+
 ### API
 
 | Method & path | Purpose |
 | --- | --- |
 | `GET /api/summary` | KPI counts, sync status, scanner/CrowdSec state, VLAN list |
-| `GET /api/events` | Search and filter (`q`, `kind`, `risk`, `vlan`, `port`, `range`, `hide_noise`, `crowdsec_only`, `rollup`, `limit`, `offset`). `rollup=1` folds alerts into the GooseChain incident that lists them, if that incident matches the same filters and is at least as severe; `folded_count` says how many |
+| `GET /api/telemetry` | Numbers for the strip above the event stream (`source_tool`) |
+| `GET /api/events` | Search and filter (`q`, `kind`, `risk`, `vlan`, `port`, `range`, `hide_noise`, `crowdsec_only`, `only`, `rollup`, `limit`, `offset`). `only` is a comma-separated list of `actionable`, `honeypot`, `cross_vlan`, `lateral_port`, `unknown_device`, `wan_inbound`, `port_sweep`, and `suppressed`; an event must match all of them. `rollup=1` folds alerts into the GooseChain incident that lists them, if that incident matches the same filters and is at least as severe; `folded_count` says how many |
 | `GET /api/attention` | Open HIGH/CRITICAL alerts grouped by device, with which tools agree and how the device compares with its normal (`range`, `source_tool`) |
 | `GET /api/scanners` | Top scanning devices and top probed ports |
 | `GET /api/suppressions` | List suppression rules |
