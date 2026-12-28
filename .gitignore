@@ -13,6 +13,8 @@ venv/
 *.db-*
 *.sqlite
 *.sqlite3
+events-*.jsonl.gz
+events-*.manifest.json
 *.lock
 
 # Local configuration and secrets

@@ -211,7 +211,7 @@ Environment variables read by the tools in this repository.
 - `GOOSEVERIFY_UNIFI_URL`: gooseverify/sensor/gooseverify.py
 - `GOOSEWATCH_ADMIN_ALLOWED_IPS`: goosewatch/web/goosewatch-web.py
 - `GOOSEWATCH_ADMIN_TOKEN`: goosewatch/web/goosewatch-web.py
-- `GOOSEWATCH_DB_PATH`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosewatch/web/goosewatch-web.py, pelicanbrief/sensor/honksec-db-prune.py, pelicanbrief/sensor/pelicanbrief.py
+- `GOOSEWATCH_DB_PATH`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosewatch/web/goosewatch-web.py, honksec-archive/honksec_archive.py, pelicanbrief/sensor/honksec-db-prune.py, pelicanbrief/sensor/pelicanbrief.py
 - `GOOSEWATCH_GREENBONE_SNAPSHOT`: goosewatch/web/goosewatch-web.py
 - `GOOSEWATCH_ICONS_DIR`: goosewatch/web/goosewatch-web.py
 - `GOOSEWATCH_INGEST_URL`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosesentinel/sensor/goosesentinel.py, goosesupply/sensor/goosesupply.py
@@ -241,6 +241,7 @@ Environment variables read by the tools in this repository.
 - `HONEYPOT_IPS`: goosewatch/collector/goosewatch-collector.py
 - `HONEYPOT_WEB_HOST`: goosewatch/web/goosewatch-web.py
 - `HONEYPOT_WEB_PORT`: goosewatch/web/goosewatch-web.py
+- `HONKSEC_ARCHIVE_DIR`: honksec-archive/honksec_archive.py
 - `HONKSEC_ASSET_REGISTRY`: gooseeggs/sensor/honksec_registry.py
 - `HONKSEC_DEDUP_BIN`: honksec-dedup/sensor/honksec_dedup.py
 - `HONKSEC_DEDUP_LOCAL_ONLY`: honksec-dedup/sensor/honksec_dedup.py
