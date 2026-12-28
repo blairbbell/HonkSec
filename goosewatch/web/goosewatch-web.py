@@ -4262,7 +4262,7 @@ function pivotFromEvent(what) {
   // A suppressed event would otherwise vanish from its own results.
   if (ev.known_noise) document.getElementById("f-hide-noise").checked = false;
   if (what === "source") {
-    pinFilters({ src: (ev.wan_inbound && ev.src_ip) || ev.src_mac || ev.src_ip });
+    pinFilters({ src: eventSourceKey(ev)[1] });
   } else if (what === "target") {
     document.getElementById("f-port").value = ev.dst_port || "";
     pinFilters({ dst: ev.dst_ip });
@@ -4272,13 +4272,27 @@ function pivotFromEvent(what) {
   }
 }
 
+/**
+ * Source field for filters and suppression prefill: [column, value].
+ * Inbound WAN traffic is keyed by IP. A MAC seen on that side belongs to the
+ * gateway, so a rule on src_mac would hide unrelated internet sources.
+ * LAN events keep the MAC when one was recorded.
+ */
+function eventSourceKey(ev) {
+  if (ev && ev.wan_inbound && ev.src_ip) return ["src_ip", ev.src_ip];
+  if (ev && ev.src_mac) return ["src_mac", ev.src_mac];
+  if (ev && ev.src_ip) return ["src_ip", ev.src_ip];
+  return ["", ""];
+}
+
 /** Suppression rule form, filled in from the open event. Unticked fields match anything. */
 function showRuleForm() {
   const ev = drawerEvent, slot = document.getElementById("ev-rule-slot");
   if (!ev || slot.firstChild) return;
   const field = (name, value, label) => value ? '<label><input type="checkbox" name="' + name + '" checked> ' + label + ' <span class="mono">' + esc(value) + '</span></label>' : '';
+  const src = eventSourceKey(ev);
   slot.innerHTML = '<form class="ev-rule-form"><strong>Hide events that match all of these</strong>'
-    + field(ev.src_mac ? "src_mac" : "src_ip", ev.src_mac || ev.src_ip, "Source")
+    + field(src[0], src[1], "Source")
     + field("kind", ev.kind, "Kind") + field("dst_port", ev.dst_port, "Target port") + field("policy_name", ev.policy_name, "Policy")
     + '<label><span>Note</span> <input type="text" name="note" maxlength="200" placeholder="Why this is expected"></label>'
     + '<div class="dim" role="status" style="margin:6px 0"></div>'

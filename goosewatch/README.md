@@ -258,7 +258,7 @@ Each of GooseWatch's own events has a sentence that says what happened. Click a 
 - why it was flagged, one line per reason, and what to check next;
 - what the target port is for;
 - the source's first and last sighting, events in 24 hours and 7 days, top ports, and suppression rules;
-- buttons to show events from the same source, to the same target and port, or between the same two VLANs, and to create a suppression rule that is already filled in;
+- buttons to show events from the same source, to the same target and port, or between the same two VLANs, and to create a suppression rule that is already filled in. Inbound internet events are keyed by the remote IP, because the MAC on that traffic belongs to the gateway;
 - the raw fields and log entry, under **Raw details**.
 
 The reasons, service category, and suggested action come from `honeypot-audit --explain`, so they cannot disagree with the risk level. `web/goosewatch_plain_english.py` only holds the wording. Plugin events keep their plugin's own description and flag names. A badge above the events says whether the verified scorer or the Python fallback is answering.
