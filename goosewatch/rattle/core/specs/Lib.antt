@@ -20,7 +20,7 @@
 --     bit 7 (128): FLAG_KNOWN_NOISE    (matched known benign scanner/IoT noise)
 -- =============================================================================
 
-from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌%◌
 from native.Bool use leb
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 
@@ -85,3 +85,152 @@ risk_level kind cv lat wan unk sweep ips_hi noise =
 -- Actionable verdict: true iff risk level is HIGH (3) or CRITICAL (4).
 abbrev pub actionable : ℕ → Bool
 actionable risk = leb 3 risk
+
+-- =============================================================================
+-- Explain mode
+-- -----------------------------------------------------------------------------
+-- Services: 0=OTHER, 1=REMOTE_ADMIN, 2=FILE_SHARING, 3=DATABASE, 4=WEB, 5=DNS,
+--           6=IOT_MESSAGING, 7=CONTAINER_API, 8=NO_PORT
+-- Reasons:  0=ROUTINE_ACTIVITY, 1=KNOWN_NOISE, 2=HONEYPOT_TOUCH,
+--           3=IPS_HIGH_SEVERITY, 4=IPS_ALERT, 5=PORT_SWEEP,
+--           6=CROSS_VLAN_LATERAL, 7=CROSS_VLAN, 8=SENSITIVE_PORT,
+--           9=WAN_INBOUND, 10=UNKNOWN_DEVICE, 11=REPEATED_ACTIVITY,
+--           12=MANY_PORTS, 13=UNEXPLAINED_VERDICT
+-- Actions:  0=NONE, 1=IGNORE_KNOWN_NOISE, 2=VERIFY_DEVICE_OWNER,
+--           3=CHECK_VLAN_FIREWALL, 4=INVESTIGATE_LATERAL_PROBE,
+--           5=URGENT_CONTAINMENT, 6=CHECK_WAN_EXPOSURE, 7=REVIEW_IPS_ALERT
+-- =============================================================================
+
+-- Usual service of a destination port. Port 0 means that none was recorded.
+abbrev pub service_code : ℕ → ℕ
+service_code p =
+    cond (nat_eq p 0) 8
+    (cond (nat_eq p 22 || nat_eq p 23 || nat_eq p 135 || nat_eq p 3389 || nat_eq p 5900 || nat_eq p 5985 || nat_eq p 5986) 1
+    (cond (nat_eq p 21 || nat_eq p 137 || nat_eq p 138 || nat_eq p 139 || nat_eq p 445 || nat_eq p 873 || nat_eq p 2049) 2
+    (cond (nat_eq p 1433 || nat_eq p 1521 || nat_eq p 3306 || nat_eq p 5432 || nat_eq p 6379 || nat_eq p 9200 || nat_eq p 27017) 3
+    (cond (nat_eq p 80 || nat_eq p 443 || nat_eq p 8000 || nat_eq p 8080 || nat_eq p 8443 || nat_eq p 8888) 4
+    (cond (nat_eq p 53 || nat_eq p 853 || nat_eq p 5353) 5
+    (cond (nat_eq p 1883 || nat_eq p 5683 || nat_eq p 8883) 6
+    (cond (nat_eq p 2375 || nat_eq p 2376 || nat_eq p 6443 || nat_eq p 10250) 7
+    0)))))))
+
+-- True iff the bit of the given weight is set in a mask.
+abbrev pub flag_set : ℕ → ℕ → Bool
+flag_set mask weight = cond (nat_eq weight 0) false (nat_eq (mask / weight % 2) 1)
+
+-- Risk level that a stored kind and flags mask stand for.
+abbrev pub mask_risk : ℕ → ℕ → ℕ
+mask_risk kind mask =
+    risk_level kind (flag_set mask 2) (flag_set mask 4) (flag_set mask 8)
+        (flag_set mask 16) (flag_set mask 32) (flag_set mask 64) (flag_set mask 128)
+
+abbrev pub same : Bool → Bool → Bool
+same a b = cond a b (not b)
+
+-- True iff risk, kind, VLANs and port all agree with the flags mask.
+abbrev pub consistent : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+consistent kind src_vlan dst_vlan port mask risk =
+    nat_eq (mask_risk kind mask) risk
+    && same (flag_set mask 1) (nat_eq kind 1)
+    && same (flag_set mask 2) (cross_vlan src_vlan dst_vlan)
+    && same (flag_set mask 4) (is_lateral_port port)
+
+-- True iff a reason code is true of the event.
+abbrev pub applies : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+applies code kind mask repeats ports =
+    cond (nat_eq code 1) (flag_set mask 128)
+    (cond (nat_eq code 2) (nat_eq kind 1)
+    (cond (nat_eq code 3) (nat_eq kind 2 && flag_set mask 64)
+    (cond (nat_eq code 4) (nat_eq kind 2 && not (flag_set mask 64))
+    (cond (nat_eq code 5) (flag_set mask 32)
+    (cond (nat_eq code 6) (flag_set mask 2 && flag_set mask 4)
+    (cond (nat_eq code 7) (flag_set mask 2 && not (flag_set mask 4))
+    (cond (nat_eq code 8) (flag_set mask 4 && not (flag_set mask 2))
+    (cond (nat_eq code 9) (flag_set mask 8)
+    (cond (nat_eq code 10) (flag_set mask 16)
+    (cond (nat_eq code 11) (leb 10 repeats)
+    (cond (nat_eq code 12) (leb 5 ports)
+    false)))))))))))
+
+-- Reasons that can stand behind an actionable (HIGH or CRITICAL) verdict.
+abbrev pub strong_reason : ℕ → Bool
+strong_reason r = nat_eq r 2 || nat_eq r 3 || nat_eq r 5 || nat_eq r 6 || nat_eq r 13
+
+-- The factor that best accounts for the risk that a flags mask stands for.
+abbrev pub leading : ℕ → ℕ → ℕ
+leading kind mask =
+    cond (flag_set mask 128 && not (nat_eq kind 1 && flag_set mask 16)) 1
+    (cond (nat_eq kind 1) 2
+    (cond (nat_eq kind 2 && flag_set mask 64) 3
+    (cond (flag_set mask 32) 5
+    (cond (nat_eq kind 2) 4
+    (cond (flag_set mask 2 && flag_set mask 4) 6
+    (cond (flag_set mask 2) 7
+    (cond (flag_set mask 4) 8
+    (cond (flag_set mask 8) 9
+    (cond (flag_set mask 16) 10
+    0)))))))))
+
+abbrev pub primary : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+primary kind src_vlan dst_vlan port mask risk =
+    cond (consistent kind src_vlan dst_vlan port mask risk) (leading kind mask) 13
+
+abbrev pub contributes : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+contributes code main kind mask repeats ports =
+    not (nat_eq code main) && applies code kind mask repeats ports
+
+-- Contributing reasons 1..12, with reason n at bit (n - 1) (guaranteed <= 4095).
+abbrev pub contributing : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+contributing main kind mask repeats ports =
+    (cond (contributes 1 main kind mask repeats ports) 1 0)
+    + (cond (contributes 2 main kind mask repeats ports) 2 0)
+    + (cond (contributes 3 main kind mask repeats ports) 4 0)
+    + (cond (contributes 4 main kind mask repeats ports) 8 0)
+    + (cond (contributes 5 main kind mask repeats ports) 16 0)
+    + (cond (contributes 6 main kind mask repeats ports) 32 0)
+    + (cond (contributes 7 main kind mask repeats ports) 64 0)
+    + (cond (contributes 8 main kind mask repeats ports) 128 0)
+    + (cond (contributes 9 main kind mask repeats ports) 256 0)
+    + (cond (contributes 10 main kind mask repeats ports) 512 0)
+    + (cond (contributes 11 main kind mask repeats ports) 1024 0)
+    + (cond (contributes 12 main kind mask repeats ports) 2048 0)
+
+-- What to check first.
+abbrev pub action : ℕ → ℕ → ℕ → ℕ
+action kind mask risk =
+    cond (leb 4 risk) 5
+    (cond (leb risk 1) (cond (flag_set mask 128) 1 0)
+    (cond (flag_set mask 8) 6
+    (cond (nat_eq risk 3 && (flag_set mask 32 || flag_set mask 2 || flag_set mask 4)) 4
+    (cond (flag_set mask 2) 3
+    (cond (nat_eq kind 2) 7
+    2)))))
+
+-- =============================================================================
+-- Rollup mode
+-- -----------------------------------------------------------------------------
+-- Patterns:   0=SINGLE_HIT, 1=REPEATED_PROBE, 2=PORT_SWEEP,
+--             3=CROSS_VLAN_LATERAL, 4=WAN_SCANNER_BURST, 5=HOST_SWEEP
+-- Priorities: the risk levels, 0=INFO to 4=CRITICAL
+-- =============================================================================
+
+abbrev pub pattern : ℕ → ℕ → ℕ → Bool → Bool → ℕ → Bool → ℕ
+pattern hits ports targets cv lat span wan =
+    cond (cv && lat) 3
+    (cond (leb hits 1) 0
+    (cond (wan && (leb 5 ports || leb 5 targets || (leb 20 hits && leb span 60))) 4
+    (cond (leb 5 ports) 2
+    (cond (leb 5 targets) 5
+    1))))
+
+-- True iff a group shows activity spreading inside the network.
+abbrev pub spreading : ℕ → ℕ → Bool → Bool → Bool → Bool
+spreading ports targets cv lat wan =
+    not wan && ((cv && lat) || leb 5 ports || leb 5 targets)
+
+abbrev pub priority : ℕ → ℕ → ℕ → Bool → Bool → Bool → Bool → ℕ
+priority ports targets max_risk cv lat unk wan =
+    cond (leb 4 max_risk) 4
+    (cond (nat_eq max_risk 3 && spreading ports targets cv lat wan && unk) 4
+    (cond (nat_eq max_risk 2 && spreading ports targets cv lat wan) 3
+    max_risk))

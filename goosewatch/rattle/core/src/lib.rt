@@ -4,7 +4,8 @@
 //! Purpose:
 //!   Formally verified, panic-free, terminating (#![total]) risk classification
 //!   core for UniFi honeypot hits, IPS alerts, firewall blocks, and blocked
-//!   traffic flows.
+//!   traffic flows. Also explains stored verdicts (explain mode) and scores
+//!   groups of related events (rollup mode).
 //! 
 //! Security & Verification Invariants:
 //!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop
@@ -15,6 +16,10 @@
 //!   - Risk level is proved <= 4 (always a valid RISK_* level).
 //!   - Honeypot hits from unknown devices can never be downgraded by known_noise.
 //!   - Actionable predicate is proved equivalent to risk >= RISK_HIGH (3).
+//!   - Explanations are proved consistent with the stored risk: an actionable
+//!     event never gets a "routine" or "noise" reason, and urgent containment
+//!     is suggested for critical events only.
+//!   - Incident priority is proved never below the highest risk in the group.
 //! ============================================================================
 
 #![total]
@@ -76,6 +81,8 @@ pub fn is_cross_vlan(src_vlan: u16, dst_vlan: u16) -> bool
 
 /// Encodes all eight risk factors into an exact 8-bit bitmask (0..=255).
 /// Each bit corresponds to one FLAG_* constant; bit 0 is set iff kind == KIND_HONEYPOT.
+/// Proved to lose nothing: decoding the mask gives back the same risk level, which
+/// is what lets explain mode work from a stored mask.
 pub fn compute_flags(
     kind: u8,
     cross_vlan: bool,
@@ -88,6 +95,7 @@ pub fn compute_flags(
 ) -> u8
     ensures { result ≡ specs.flags_mask kind cross_vlan lateral_port wan_inbound unknown_device port_sweep ips_high_sev known_noise }
     ensures { result ≤ 255 }
+    ensures same_verdict { specs.mask_risk kind result ≡ specs.risk_level kind cross_vlan lateral_port wan_inbound unknown_device port_sweep ips_high_sev known_noise }
 {
     let b0: u8 = if kind == KIND_HONEYPOT { FLAG_HONEYPOT_HIT } else { 0 };
     let b1: u8 = if cross_vlan { FLAG_CROSS_VLAN } else { 0 };
@@ -155,4 +163,409 @@ pub fn is_actionable(risk: u8) -> bool
     ensures { (result ≡ true) ↔ (risk ≥ 3) }
 {
     risk >= RISK_HIGH
+}
+
+// =============================================================================
+// Explain mode: why an event got its verdict, and what to check
+// -----------------------------------------------------------------------------
+// The stored flags_mask and risk_code are the input, so an explanation always
+// speaks about the verdict that was saved. If the two do not belong together,
+// the only primary reason is REASON_UNEXPLAINED_VERDICT.
+// =============================================================================
+
+/// Service categories (proved bounded in 0..=8).
+pub const SERVICE_OTHER: u8 = 0;
+pub const SERVICE_REMOTE_ADMIN: u8 = 1;
+pub const SERVICE_FILE_SHARING: u8 = 2;
+pub const SERVICE_DATABASE: u8 = 3;
+pub const SERVICE_WEB: u8 = 4;
+pub const SERVICE_DNS: u8 = 5;
+pub const SERVICE_IOT_MESSAGING: u8 = 6;
+pub const SERVICE_CONTAINER_API: u8 = 7;
+pub const SERVICE_NO_PORT: u8 = 8;
+
+/// Reason codes (proved bounded in 0..=13). Codes 11 and 12 only ever
+/// contribute; codes 0 and 13 are only ever primary.
+pub const REASON_ROUTINE_ACTIVITY: u8 = 0;
+pub const REASON_KNOWN_NOISE: u8 = 1;
+pub const REASON_HONEYPOT_TOUCH: u8 = 2;
+pub const REASON_IPS_HIGH_SEVERITY: u8 = 3;
+pub const REASON_IPS_ALERT: u8 = 4;
+pub const REASON_PORT_SWEEP: u8 = 5;
+pub const REASON_CROSS_VLAN_LATERAL: u8 = 6;
+pub const REASON_CROSS_VLAN: u8 = 7;
+pub const REASON_SENSITIVE_PORT: u8 = 8;
+pub const REASON_WAN_INBOUND: u8 = 9;
+pub const REASON_UNKNOWN_DEVICE: u8 = 10;
+pub const REASON_REPEATED_ACTIVITY: u8 = 11;
+pub const REASON_MANY_PORTS: u8 = 12;
+pub const REASON_UNEXPLAINED_VERDICT: u8 = 13;
+
+/// Suggested action codes (proved bounded in 0..=7).
+pub const ACTION_NONE: u8 = 0;
+pub const ACTION_IGNORE_KNOWN_NOISE: u8 = 1;
+pub const ACTION_VERIFY_DEVICE_OWNER: u8 = 2;
+pub const ACTION_CHECK_VLAN_FIREWALL: u8 = 3;
+pub const ACTION_INVESTIGATE_LATERAL_PROBE: u8 = 4;
+pub const ACTION_URGENT_CONTAINMENT: u8 = 5;
+pub const ACTION_CHECK_WAN_EXPOSURE: u8 = 6;
+pub const ACTION_REVIEW_IPS_ALERT: u8 = 7;
+
+/// Maps a destination port to the kind of service that normally uses it.
+/// Port 0 means that no port was recorded.
+pub fn service_category(port: u16) -> u8
+    ensures { result ≡ specs.service_code port }
+    ensures bounded { result ≤ 8 }
+{
+    if port == 0 {
+        SERVICE_NO_PORT
+    } else if port == 22 || port == 23 || port == 135 || port == 3389
+        || port == 5900 || port == 5985 || port == 5986 {
+        SERVICE_REMOTE_ADMIN
+    } else if port == 21 || port == 137 || port == 138 || port == 139
+        || port == 445 || port == 873 || port == 2049 {
+        SERVICE_FILE_SHARING
+    } else if port == 1433 || port == 1521 || port == 3306 || port == 5432
+        || port == 6379 || port == 9200 || port == 27017 {
+        SERVICE_DATABASE
+    } else if port == 80 || port == 443 || port == 8000 || port == 8080
+        || port == 8443 || port == 8888 {
+        SERVICE_WEB
+    } else if port == 53 || port == 853 || port == 5353 {
+        SERVICE_DNS
+    } else if port == 1883 || port == 5683 || port == 8883 {
+        SERVICE_IOT_MESSAGING
+    } else if port == 2375 || port == 2376 || port == 6443 || port == 10250 {
+        SERVICE_CONTAINER_API
+    } else {
+        SERVICE_OTHER
+    }
+}
+
+/// Returns true iff the bit with the given weight (1, 2, 4 .. 128) is set.
+/// A weight of 0 is never set, so the function is total.
+pub fn flag_set(mask: u8, weight: u8) -> bool
+    ensures { result ≡ specs.flag_set mask weight }
+{
+    if weight == 0 {
+        false
+    } else {
+        (mask / weight) % 2 == 1
+    }
+}
+
+/// Recomputes the risk level from a stored kind and flags_mask, using the same
+/// evaluate_risk that produced the original verdict.
+pub fn risk_from_mask(kind: u8, mask: u8) -> u8
+    ensures { result ≡ specs.mask_risk kind mask }
+    ensures bounded { result ≤ 4 }
+{
+    evaluate_risk(
+        kind,
+        flag_set(mask, FLAG_CROSS_VLAN),
+        flag_set(mask, FLAG_LATERAL_PORT),
+        flag_set(mask, FLAG_WAN_INBOUND),
+        flag_set(mask, FLAG_UNKNOWN_DEVICE),
+        flag_set(mask, FLAG_PORT_SWEEP),
+        flag_set(mask, FLAG_IPS_HIGH_SEV),
+        flag_set(mask, FLAG_KNOWN_NOISE),
+    )
+}
+
+/// Returns true iff the stored risk is the one that the flags give, and the
+/// flags match the event's own kind, VLANs and port.
+pub fn verdict_consistent(
+    kind: u8,
+    src_vlan: u16,
+    dst_vlan: u16,
+    port: u16,
+    mask: u8,
+    risk: u8,
+) -> bool
+    ensures { result ≡ specs.consistent kind src_vlan dst_vlan port mask risk }
+    ensures same_risk { result ≡ true → risk ≡ specs.mask_risk kind mask }
+{
+    let same_risk = risk_from_mask(kind, mask) == risk;
+    let same_kind = flag_set(mask, FLAG_HONEYPOT_HIT) == (kind == KIND_HONEYPOT);
+    let same_vlan = flag_set(mask, FLAG_CROSS_VLAN) == is_cross_vlan(src_vlan, dst_vlan);
+    let same_port = flag_set(mask, FLAG_LATERAL_PORT) == classify_port_sensitivity(port);
+    same_risk && same_kind && same_vlan && same_port
+}
+
+/// Returns true iff the given reason code is true of the event.
+/// Codes 0 and 13 describe the verdict, not a risk factor, and never apply.
+pub fn reason_applies(code: u8, kind: u8, mask: u8, repeats: u32, ports: u32) -> bool
+    ensures { result ≡ specs.applies code kind mask repeats ports }
+{
+    let cross = flag_set(mask, FLAG_CROSS_VLAN);
+    let lateral = flag_set(mask, FLAG_LATERAL_PORT);
+    let severe = flag_set(mask, FLAG_IPS_HIGH_SEV);
+    if code == REASON_KNOWN_NOISE {
+        flag_set(mask, FLAG_KNOWN_NOISE)
+    } else if code == REASON_HONEYPOT_TOUCH {
+        kind == KIND_HONEYPOT
+    } else if code == REASON_IPS_HIGH_SEVERITY {
+        kind == KIND_IPS && severe
+    } else if code == REASON_IPS_ALERT {
+        kind == KIND_IPS && !severe
+    } else if code == REASON_PORT_SWEEP {
+        flag_set(mask, FLAG_PORT_SWEEP)
+    } else if code == REASON_CROSS_VLAN_LATERAL {
+        cross && lateral
+    } else if code == REASON_CROSS_VLAN {
+        cross && !lateral
+    } else if code == REASON_SENSITIVE_PORT {
+        lateral && !cross
+    } else if code == REASON_WAN_INBOUND {
+        flag_set(mask, FLAG_WAN_INBOUND)
+    } else if code == REASON_UNKNOWN_DEVICE {
+        flag_set(mask, FLAG_UNKNOWN_DEVICE)
+    } else if code == REASON_REPEATED_ACTIVITY {
+        repeats >= 10
+    } else if code == REASON_MANY_PORTS {
+        ports >= 5
+    } else {
+        false
+    }
+}
+
+/// Picks the one reason that best accounts for the verdict, in the same order
+/// as evaluate_risk weighs the factors. Assumes nothing about consistency.
+pub fn leading_reason(kind: u8, mask: u8) -> u8
+    ensures { result ≡ specs.leading kind mask }
+    ensures bounded { result ≤ 10 }
+    ensures strong { 3 ≤ specs.mask_risk kind mask → specs.strong_reason result ≡ true }
+    ensures quiet { result ≤ 1 → specs.mask_risk kind mask ≤ 1 }
+    ensures true_of_event { 1 ≤ result → specs.applies result kind mask 0 0 ≡ true }
+{
+    let cross = flag_set(mask, FLAG_CROSS_VLAN);
+    let lateral = flag_set(mask, FLAG_LATERAL_PORT);
+    let unknown = flag_set(mask, FLAG_UNKNOWN_DEVICE);
+    if flag_set(mask, FLAG_KNOWN_NOISE) && !(kind == KIND_HONEYPOT && unknown) {
+        REASON_KNOWN_NOISE
+    } else if kind == KIND_HONEYPOT {
+        REASON_HONEYPOT_TOUCH
+    } else if kind == KIND_IPS && flag_set(mask, FLAG_IPS_HIGH_SEV) {
+        REASON_IPS_HIGH_SEVERITY
+    } else if flag_set(mask, FLAG_PORT_SWEEP) {
+        REASON_PORT_SWEEP
+    } else if kind == KIND_IPS {
+        REASON_IPS_ALERT
+    } else if cross && lateral {
+        REASON_CROSS_VLAN_LATERAL
+    } else if cross {
+        REASON_CROSS_VLAN
+    } else if lateral {
+        REASON_SENSITIVE_PORT
+    } else if flag_set(mask, FLAG_WAN_INBOUND) {
+        REASON_WAN_INBOUND
+    } else if unknown {
+        REASON_UNKNOWN_DEVICE
+    } else {
+        REASON_ROUTINE_ACTIVITY
+    }
+}
+
+/// The primary reason shown for an event. Proved against the stored risk_code:
+///   - an actionable verdict always gets a strong reason (honeypot, severe IPS
+///     alert, sweep, or lateral probe across VLANs) or REASON_UNEXPLAINED_VERDICT;
+///   - "routine" and "known noise" are only ever given for risk 0 or 1.
+pub fn primary_reason(
+    kind: u8,
+    src_vlan: u16,
+    dst_vlan: u16,
+    port: u16,
+    mask: u8,
+    risk: u8,
+) -> u8
+    ensures { result ≡ specs.primary kind src_vlan dst_vlan port mask risk }
+    ensures bounded { result ≤ 13 }
+    ensures strong { 3 ≤ risk → specs.strong_reason result ≡ true }
+    ensures quiet { result ≤ 1 → risk ≤ 1 }
+{
+    if verdict_consistent(kind, src_vlan, dst_vlan, port, mask, risk) {
+        leading_reason(kind, mask)
+    } else {
+        REASON_UNEXPLAINED_VERDICT
+    }
+}
+
+/// Returns true iff a reason applies and is not already the primary one.
+pub fn reason_contributes(
+    code: u8,
+    primary: u8,
+    kind: u8,
+    mask: u8,
+    repeats: u32,
+    ports: u32,
+) -> bool
+    ensures { result ≡ specs.contributes code primary kind mask repeats ports }
+    ensures not_primary { code ≡ primary → result ≡ false }
+    ensures applies { result ≡ true → specs.applies code kind mask repeats ports ≡ true }
+{
+    code != primary && reason_applies(code, kind, mask, repeats, ports)
+}
+
+/// Packs contributing reasons 1..=12 into a bitmask: bit (code - 1) is set iff
+/// reason_contributes holds for that code. Proved to fit in 12 bits.
+pub fn contributing_mask(primary: u8, kind: u8, mask: u8, repeats: u32, ports: u32) -> u16
+    ensures { result ≡ specs.contributing primary kind mask repeats ports }
+    ensures bounded { result ≤ 4095 }
+{
+    let r1: u16 = if reason_contributes(1, primary, kind, mask, repeats, ports) { 1 } else { 0 };
+    let r2: u16 = if reason_contributes(2, primary, kind, mask, repeats, ports) { 2 } else { 0 };
+    let r3: u16 = if reason_contributes(3, primary, kind, mask, repeats, ports) { 4 } else { 0 };
+    let r4: u16 = if reason_contributes(4, primary, kind, mask, repeats, ports) { 8 } else { 0 };
+    let r5: u16 = if reason_contributes(5, primary, kind, mask, repeats, ports) { 16 } else { 0 };
+    let r6: u16 = if reason_contributes(6, primary, kind, mask, repeats, ports) { 32 } else { 0 };
+    let r7: u16 = if reason_contributes(7, primary, kind, mask, repeats, ports) { 64 } else { 0 };
+    let r8: u16 = if reason_contributes(8, primary, kind, mask, repeats, ports) { 128 } else { 0 };
+    let r9: u16 = if reason_contributes(9, primary, kind, mask, repeats, ports) { 256 } else { 0 };
+    let r10: u16 = if reason_contributes(10, primary, kind, mask, repeats, ports) { 512 } else { 0 };
+    let r11: u16 = if reason_contributes(11, primary, kind, mask, repeats, ports) { 1024 } else { 0 };
+    let r12: u16 = if reason_contributes(12, primary, kind, mask, repeats, ports) { 2048 } else { 0 };
+    r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + r10 + r11 + r12
+}
+
+/// Suggests what to check first. Proved against the stored risk_code: urgent
+/// containment is given for critical events and no others, and a verdict of
+/// medium or higher is never answered with "nothing to do" or "ignore".
+pub fn suggested_action(kind: u8, mask: u8, risk: u8) -> u8
+    ensures { result ≡ specs.action kind mask risk }
+    ensures bounded { result ≤ 7 }
+    ensures urgent { (result ≡ 5) ↔ (4 ≤ risk) }
+    ensures never_dismissed { 2 ≤ risk → 2 ≤ result }
+{
+    let cross = flag_set(mask, FLAG_CROSS_VLAN);
+    let lateral = flag_set(mask, FLAG_LATERAL_PORT);
+    if risk >= RISK_CRITICAL {
+        ACTION_URGENT_CONTAINMENT
+    } else if risk <= RISK_LOW {
+        if flag_set(mask, FLAG_KNOWN_NOISE) {
+            ACTION_IGNORE_KNOWN_NOISE
+        } else {
+            ACTION_NONE
+        }
+    } else if flag_set(mask, FLAG_WAN_INBOUND) {
+        ACTION_CHECK_WAN_EXPOSURE
+    } else if risk == RISK_HIGH && (flag_set(mask, FLAG_PORT_SWEEP) || cross || lateral) {
+        ACTION_INVESTIGATE_LATERAL_PROBE
+    } else if cross {
+        ACTION_CHECK_VLAN_FIREWALL
+    } else if kind == KIND_IPS {
+        ACTION_REVIEW_IPS_ALERT
+    } else {
+        ACTION_VERIFY_DEVICE_OWNER
+    }
+}
+
+// =============================================================================
+// Rollup mode: one priority and one pattern for a group of related events
+// =============================================================================
+
+/// Incident pattern codes (proved bounded in 0..=5).
+pub const PATTERN_SINGLE_HIT: u8 = 0;
+pub const PATTERN_REPEATED_PROBE: u8 = 1;
+pub const PATTERN_PORT_SWEEP: u8 = 2;
+pub const PATTERN_CROSS_VLAN_LATERAL: u8 = 3;
+pub const PATTERN_WAN_SCANNER_BURST: u8 = 4;
+pub const PATTERN_HOST_SWEEP: u8 = 5;
+
+/// Names the shape of a group of events. The first match wins.
+pub fn incident_pattern(
+    hits: u32,
+    ports: u32,
+    targets: u32,
+    cross_vlan: bool,
+    lateral_port: bool,
+    span_minutes: u32,
+    wan_inbound: bool,
+) -> u8
+    ensures { result ≡ specs.pattern hits ports targets cross_vlan lateral_port span_minutes wan_inbound }
+    ensures bounded { result ≤ 5 }
+{
+    if cross_vlan && lateral_port {
+        PATTERN_CROSS_VLAN_LATERAL
+    } else if hits <= 1 {
+        PATTERN_SINGLE_HIT
+    } else if wan_inbound && (ports >= 5 || targets >= 5 || (hits >= 20 && span_minutes <= 60)) {
+        PATTERN_WAN_SCANNER_BURST
+    } else if ports >= 5 {
+        PATTERN_PORT_SWEEP
+    } else if targets >= 5 {
+        PATTERN_HOST_SWEEP
+    } else {
+        PATTERN_REPEATED_PROBE
+    }
+}
+
+/// Priority of a group, 0..=4 on the same scale as RISK_*. Starts from the
+/// highest risk in the group and rises by at most one step, only for spread
+/// inside the network. Groups at INFO or LOW are never raised, so suppressed
+/// noise stays quiet however often it repeats.
+pub fn incident_priority(
+    ports: u32,
+    targets: u32,
+    max_risk: u8,
+    cross_vlan: bool,
+    lateral_port: bool,
+    unknown_device: bool,
+    wan_inbound: bool,
+) -> u8
+    ensures { result ≡ specs.priority ports targets max_risk cross_vlan lateral_port unknown_device wan_inbound }
+    ensures bounded { result ≤ 4 }
+    ensures never_lowered { max_risk ≤ 4 → max_risk ≤ result }
+    ensures one_step { result ≤ max_risk + 1 }
+    ensures quiet { max_risk ≤ 1 → result ≡ max_risk }
+{
+    let spreading = !wan_inbound && ((cross_vlan && lateral_port) || ports >= 5 || targets >= 5);
+    if max_risk >= RISK_CRITICAL {
+        RISK_CRITICAL
+    } else if max_risk == RISK_HIGH && spreading && unknown_device {
+        RISK_CRITICAL
+    } else if max_risk == RISK_MEDIUM && spreading {
+        RISK_HIGH
+    } else {
+        max_risk
+    }
+}
+
+// =============================================================================
+// Tests: worked examples, run by `bazel test //...`
+// =============================================================================
+
+/// An unknown device crossing VLANs to a decoy's SSH port, scored and explained.
+#[test]
+fn explains_a_critical_honeypot_hit()
+    panics_only_if { ⊤ }
+{
+    let cross = is_cross_vlan(2, 3);
+    let lateral = classify_port_sensitivity(22);
+    let mask = compute_flags(KIND_HONEYPOT, cross, lateral, false, true, false, false, false);
+    let risk = evaluate_risk(KIND_HONEYPOT, cross, lateral, false, true, false, false, false);
+    assert!(mask == 23 && risk == RISK_CRITICAL);
+    assert!(service_category(22) == SERVICE_REMOTE_ADMIN);
+    assert!(primary_reason(KIND_HONEYPOT, 2, 3, 22, mask, risk) == REASON_HONEYPOT_TOUCH);
+    assert!(contributing_mask(REASON_HONEYPOT_TOUCH, KIND_HONEYPOT, mask, 12, 1) == 32 + 512 + 1024);
+    assert!(suggested_action(KIND_HONEYPOT, mask, risk) == ACTION_URGENT_CONTAINMENT);
+}
+
+/// A stored risk that its flags do not give is reported, not explained away.
+#[test]
+fn reports_a_verdict_that_does_not_fit()
+    panics_only_if { ⊤ }
+{
+    assert!(primary_reason(KIND_HONEYPOT, 2, 3, 22, 23, RISK_LOW) == REASON_UNEXPLAINED_VERDICT);
+}
+
+/// A sweep inside the network is raised one step, one from the internet is not.
+#[test]
+fn raises_only_internal_sweeps()
+    panics_only_if { ⊤ }
+{
+    assert!(incident_priority(6, 1, RISK_MEDIUM, false, false, false, false) == RISK_HIGH);
+    assert!(incident_priority(6, 1, RISK_MEDIUM, false, false, false, true) == RISK_MEDIUM);
+    assert!(incident_priority(6, 1, RISK_INFO, false, false, false, false) == RISK_INFO);
+    assert!(incident_pattern(9, 6, 1, false, false, 5, false) == PATTERN_PORT_SWEEP);
+    assert!(incident_pattern(9, 6, 1, false, false, 5, true) == PATTERN_WAN_SCANNER_BURST);
 }
