@@ -107,8 +107,8 @@ Environment variables read by the tools in this repository.
 - `GOOSEEDGE_REMOTE_IP`: gooseedge/sensor/gooseedge.py
 - `GOOSEEDGE_REMOTE_SSH`: gooseedge/sensor/gooseedge.py
 - `GOOSEEDGE_SENSOR_IP`: gooseedge/sensor/gooseedge.py
-- `GOOSEEDGE_STATE_DIR`: gooseedge/sensor/gooseedge.py
-- `GOOSEEDGE_STATE_PATH`: greenbone-snapshot/greenbone_exposure.py, goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSEEDGE_STATE_DIR`: gooseedge/sensor/gooseedge.py, honksec_common/entity_lookup.py
+- `GOOSEEDGE_STATE_PATH`: greenbone-snapshot/greenbone_exposure.py, goosesupply-trivy/goosesupply_prioritize.py, honksec_common/entity_lookup.py
 - `GOOSEEDGE_UNIFI_KEY`: gooseedge/sensor/gooseedge.py
 - `GOOSEEDGE_UNIFI_URL`: gooseedge/sensor/gooseedge.py
 - `GOOSEEGGS_DB_PATH`: gooseeggs/sensor/gooseeggs.py
@@ -119,7 +119,7 @@ Environment variables read by the tools in this repository.
 - `GOOSEEGGS_RATTLE_BIN`: gooseeggs/sensor/gooseeggs.py
 - `GOOSEEGGS_SENSITIVE_VLANS`: gooseeggs/sensor/gooseeggs.py
 - `GOOSEEGGS_SERVER_HOST`: gooseeggs/sensor/gooseeggs.py
-- `GOOSEEGGS_STATE_PATH`: birdbrain/sensor/birdbrain.py, gooseeggs/sensor/gooseeggs.py
+- `GOOSEEGGS_STATE_PATH`: birdbrain/sensor/birdbrain.py, gooseeggs/sensor/gooseeggs.py, honksec_common/entity_lookup.py
 - `GOOSEEGGS_UNIFI_KEY`: gooseeggs/sensor/gooseeggs.py
 - `GOOSEEGGS_UNIFI_URL`: gooseeggs/sensor/gooseeggs.py
 - `GOOSEEYE_ARP_FAILED`: gooseeye/sensor/gooseeye.py
@@ -152,7 +152,7 @@ Environment variables read by the tools in this repository.
 - `GOOSEINTEL_PROXY_ORG_KEYWORDS`: gooseintel/sensor/gooseintel.py
 - `GOOSEINTEL_RATTLE_BIN`: gooseintel/sensor/gooseintel.py
 - `GOOSEINTEL_SERVER_HOST`: gooseintel/sensor/gooseintel.py
-- `GOOSEINTEL_STATE_DIR`: gooseintel/sensor/gooseintel.py
+- `GOOSEINTEL_STATE_DIR`: gooseintel/sensor/gooseintel.py, honksec_common/entity_lookup.py
 - `GOOSELANE_DATA_DIR`: gooselane/sensor/gooselane.py
 - `GOOSELANE_EPHEMERAL_MIN`: gooselane/sensor/gooselane.py
 - `GOOSELANE_EVENTS_DB`: gooselane/sensor/gooselane.py
@@ -186,18 +186,18 @@ Environment variables read by the tools in this repository.
 - `GOOSESENTINEL_UNIFI_KEY_PATH`: goosesentinel/sensor/goosesentinel.py
 - `GOOSESUPPLY_DOCKER_SSH`: goosesupply/sensor/goosesupply.py
 - `GOOSESUPPLY_EPSS_URLS`: goosesupply-trivy/goosesupply_prioritize.py
-- `GOOSESUPPLY_EXPOSED_CONTAINERS`: goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_EXPOSED_CONTAINERS`: goosesupply-trivy/goosesupply_prioritize.py, honksec_common/entity_lookup.py
 - `GOOSESUPPLY_FEED_CACHE_DIR`: goosesupply-trivy/goosesupply_prioritize.py
 - `GOOSESUPPLY_FEED_MAX_AGE_HOURS`: goosesupply-trivy/goosesupply_prioritize.py
-- `GOOSESUPPLY_HOST_IP`: goosesupply/sensor/goosesupply.py, goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_HOST_IP`: goosesupply/sensor/goosesupply.py, goosesupply-trivy/goosesupply_prioritize.py, honksec_common/entity_lookup.py
 - `GOOSESUPPLY_HOST_LABEL`: goosesupply/sensor/goosesupply.py
 - `GOOSESUPPLY_KEV_URLS`: goosesupply-trivy/goosesupply_prioritize.py
 - `GOOSESUPPLY_RATTLE_BIN`: goosesupply/sensor/goosesupply.py
-- `GOOSESUPPLY_STATE_PATH`: goosesupply/sensor/goosesupply.py, greenbone-snapshot/greenbone_exposure.py, goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_STATE_PATH`: goosesupply/sensor/goosesupply.py, greenbone-snapshot/greenbone_exposure.py, goosesupply-trivy/goosesupply_prioritize.py, honksec_common/entity_lookup.py
 - `GOOSESUPPLY_TRIVY_BIN`: goosesupply-trivy/goosesupply_trivy.py
 - `GOOSESUPPLY_TRIVY_DOCKER_HOST_SSH`: goosesupply-trivy/goosesupply_trivy.py
 - `GOOSESUPPLY_TRIVY_IMAGE`: goosesupply-trivy/goosesupply_trivy.py
-- `GOOSESUPPLY_TRIVY_REPORT_PATHS`: goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_TRIVY_REPORT_PATHS`: goosesupply-trivy/goosesupply_prioritize.py, honksec_common/entity_lookup.py
 - `GOOSESUPPLY_TRIVY_TIMEOUT_SEC`: goosesupply-trivy/goosesupply_trivy.py
 - `GOOSESUPPLY_TRUSTED_REGISTRIES`: goosesupply/sensor/goosesupply.py
 - `GOOSESUPPLY_UPDATE_WINDOW`: goosesupply/sensor/goosesupply.py
@@ -224,7 +224,7 @@ Environment variables read by the tools in this repository.
 - `GOOSEVERIFY_UNIFI_URL`: gooseverify/sensor/gooseverify.py
 - `GOOSEWATCH_ADMIN_ALLOWED_IPS`: goosewatch/web/goosewatch-web.py
 - `GOOSEWATCH_ADMIN_TOKEN`: goosewatch/web/goosewatch-web.py
-- `GOOSEWATCH_DB_PATH`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosewatch/web/goosewatch-web.py, honksec-archive/honksec_archive.py, honksec-status/honksec_status.py, pelicanbrief/sensor/honksec-db-prune.py, pelicanbrief/sensor/pelicanbrief.py
+- `GOOSEWATCH_DB_PATH`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosewatch/web/goosewatch-web.py, honksec-archive/honksec_archive.py, honksec-status/honksec_status.py, pelicanbrief/sensor/honksec-db-prune.py, pelicanbrief/sensor/pelicanbrief.py, honksec_common/entity_lookup.py, honksec_common/suppressions.py
 - `GOOSEWATCH_GREENBONE_SNAPSHOT`: goosewatch/web/goosewatch-web.py
 - `GOOSEWATCH_ICONS_DIR`: goosewatch/web/goosewatch-web.py
 - `GOOSEWATCH_INGEST_URL`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosesentinel/sensor/goosesentinel.py, goosesupply/sensor/goosesupply.py
@@ -265,6 +265,7 @@ Environment variables read by the tools in this repository.
 - `HONKSEC_EVENTS_DB`: goosecage-gate/sensor/goosecage_trial.py, gooseeggs/sensor/honksec_registry.py, honksec-dedup/sensor/honksec_dedup.py
 - `HONKSEC_GIT_SERVICE_NAMES`: goosechain/sensor/goosechain.py, pelicanbrief/sensor/pelicanbrief.py
 - `HONKSEC_GUEST_VLANS`: gooseeggs/sensor/honksec_registry.py
+- `HONKSEC_HEALTH_DB`: honksec_common/sensor_health.py
 - `HONKSEC_INFRA_IPS`: gooseeggs/sensor/honksec_registry.py
 - `HONKSEC_IOT_VLANS`: gooseeggs/sensor/honksec_registry.py
 - `HONKSEC_MAINT_RECEIPTS`: goosechain/sensor/honksec_maint.py
@@ -273,7 +274,8 @@ Environment variables read by the tools in this repository.
 - `HONKSEC_STATUS_IGNORE_TOOLS`: honksec-status/honksec_status.py
 - `HONKSEC_STATUS_OUTPUT`: honksec-status/honksec_status.py
 - `HONKSEC_STATUS_WINDOW_HOURS`: honksec-status/honksec_status.py
-- `HONKSEC_TZ`: greenbone-snapshot/greenbone-export-snapshot.py, pelicanbrief/sensor/honksec-db-prune.py, pelicanbrief/sensor/pelicanbrief.py
+- `HONKSEC_SUPPRESSIONS_FILE`: honksec_common/suppressions.py
+- `HONKSEC_TZ`: greenbone-snapshot/greenbone-export-snapshot.py, pelicanbrief/sensor/honksec-db-prune.py, pelicanbrief/sensor/pelicanbrief.py, honksec_common/suppressions.py
 - `HONKSEC_WORKSTATION_IPS`: gooseeggs/sensor/honksec_registry.py
 - `INGEST_ALLOWED_IPS`: goosewatch/web/goosewatch-web.py
 - `IOT_ISOLATION_POLICIES`: goosewatch/collector/goosewatch-collector.py
@@ -295,8 +297,8 @@ Environment variables read by the tools in this repository.
 - `PELICANCASE_SERVER_SSH`: pelicancase/pelicancase.py
 - `PELICANCASE_UNIFI_BASE`: pelicancase/pelicancase.py
 - `PELICANCASE_UNIFI_KEY_PATH`: pelicancase/pelicancase.py
-- `SCANNER_IPS`: goosewatch/collector/goosewatch-collector.py
-- `SCANNER_MACS`: goosewatch/collector/goosewatch-collector.py
+- `SCANNER_IPS`: goosewatch/collector/goosewatch-collector.py, honksec_common/suppressions.py
+- `SCANNER_MACS`: goosewatch/collector/goosewatch-collector.py, honksec_common/suppressions.py
 - `SCANNER_RUNNING_CMD`: goosewatch/collector/goosewatch-collector.py
 - `SCANNER_WINDOW`: goosewatch/collector/goosewatch-collector.py
 - `SERVER_SSH_HOST`: pelicanbrief/sensor/pelicanbrief.py
@@ -325,4 +327,4 @@ Example addresses use documentation and private ranges with invented host number
 
 ## Scan window
 
-- `HONKSEC_SCAN_WINDOW` (default empty): optional weekly vulnerability-scan window, format `Ddd HH:MM-Ddd HH:MM`, for example `Sun 01:00-Sun 05:00`. Read by BirdBrain, GooseEye, and the GooseWatch collector (the collector also accepts `SCANNER_WINDOW`). Empty means no window, so nothing is paused by schedule. A scan that is actually running can still pause scan-sensitive checks. An invalid value means no window and prints a warning. Times are evaluated in `HONKSEC_TZ`.
+- `HONKSEC_SCAN_WINDOW` (default empty): optional weekly vulnerability-scan window, format `Ddd HH:MM-Ddd HH:MM`, for example `Sun 01:00-Sun 05:00`. Read by BirdBrain, GooseEye, the GooseWatch collector (the collector also accepts `SCANNER_WINDOW`), and `honksec_common/suppressions.py`. Empty means no window, so nothing is paused by schedule. A scan that is actually running can still pause scan-sensitive checks. An invalid value means no window and prints a warning. Times are evaluated in `HONKSEC_TZ`.

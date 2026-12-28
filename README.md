@@ -70,6 +70,8 @@ Any future HonkSec module can plug into GooseWatch by posting JSON to `POST /api
 
 GooseWatch automatically enriches missing device/VLAN fields from its `clients` table, applies user suppression rules, indexes every event in FTS5, and displays the module's live `ONLINE`/`STALE` status card in the **Commander Module Feeds** strip (`GET /api/feeds`).
 
+Plugin authors can use the shared helpers in [`honksec_common/`](honksec_common/README.md) to run a Rattle scorer, record a plugin's health, look up what other plugins know, and check suppression rules.
+
 ## Noise tuning and bad-actor differentiators (v1.1.0 sensors)
 
 Sensor adapters (the verified Rattle cores are unchanged) now separate blocked
