@@ -11,9 +11,11 @@ Purpose:
     - the 24-hour activity given to the scorer is counted per source and event;
     - GET /api/event returns the source's history and rules;
     - exact source, target, and VLAN filters;
-    - the dashboard works without the explanation files.
+    - the dashboard works without the explanation files;
+    - inbound WAN events are keyed by IP for source history and suppression prefill.
   Offline: a temporary database and invented data that uses RFC 5737
-  documentation addresses only.
+  documentation addresses only. Suppression prefill for inbound WAN events
+  uses the remote IP, not the gateway MAC.
 
 Usage:
   python3 goosewatch/tests/test_event_explanations.py
@@ -22,7 +24,10 @@ Usage:
 from __future__ import annotations
 
 import importlib.util
+import json
+import re
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -36,6 +41,8 @@ spec.loader.exec_module(gw)
 explain, words = gw.goosewatch_explain, gw.goosewatch_plain_english
 HOUR = 3600 * 1000
 MAC = "02:00:00:00:00:77"
+GATEWAY_MAC = "02:00:00:00:00:01"
+WAN_IP = "198.51.100.9"
 
 
 class EventExplanations(unittest.TestCase):
@@ -166,6 +173,80 @@ class EventExplanations(unittest.TestCase):
             self.assertIsNone(self.call("handle_events", explain=1)["events"][0]["explain"])
             self.assertIsNone(self.call("handle_event_detail", id="a")["event"]["explain"])
             self.assertEqual(self.call("handle_telemetry")["engine"]["engine"], "off")
+
+    def test_source_key_uses_ip_for_inbound_wan(self) -> None:
+        """Inbound WAN sources go by IP; LAN sources keep the MAC when one was recorded."""
+        self.assertEqual(gw.event_source_key({
+            "src_mac": GATEWAY_MAC, "src_ip": WAN_IP, "wan_inbound": 1,
+        }), ("src_ip", WAN_IP))
+        self.assertEqual(gw.event_source_key({
+            "src_mac": MAC, "src_ip": "192.0.2.77", "wan_inbound": 0,
+        }), ("src_mac", MAC))
+        self.assertEqual(gw.event_source_key({
+            "src_mac": GATEWAY_MAC, "src_ip": "", "wan_inbound": 1,
+        }), ("src_mac", GATEWAY_MAC))
+        self.assertEqual(gw.event_source_key({
+            "src_mac": "", "src_ip": "192.0.2.77", "wan_inbound": 0,
+        }), ("src_ip", "192.0.2.77"))
+
+    def test_wan_event_detail_source_is_the_remote_ip(self) -> None:
+        self.add("wan", src_ip=WAN_IP, src_mac=GATEWAY_MAC, src_vlan=0, unknown_device=0, wan_inbound=1)
+        self.add("lan")
+        wan = self.call("handle_event_detail", id="wan")
+        lan = self.call("handle_event_detail", id="lan")
+        self.assertEqual(wan["source"]["key"], WAN_IP)
+        self.assertEqual(lan["source"]["key"], MAC)
+
+    def test_suppression_prefill_uses_ip_for_inbound_wan(self) -> None:
+        """The drawer form must prefill src_ip for inbound WAN events and src_mac for LAN events."""
+        wan_html = suppression_form_html({
+            "src_mac": GATEWAY_MAC, "src_ip": WAN_IP, "wan_inbound": 1,
+            "kind": "honeypot", "dst_port": 22, "policy_name": "",
+        })
+        lan_html = suppression_form_html({
+            "src_mac": MAC, "src_ip": "192.0.2.77", "wan_inbound": 0,
+            "kind": "honeypot", "dst_port": 22, "policy_name": "",
+        })
+        mac_only_html = suppression_form_html({
+            "src_mac": GATEWAY_MAC, "src_ip": "", "wan_inbound": 1,
+            "kind": "flow", "dst_port": 23, "policy_name": "",
+        })
+        self.assertIn('name="src_ip"', wan_html)
+        self.assertIn(WAN_IP, wan_html)
+        self.assertNotIn('name="src_mac"', wan_html)
+        self.assertNotIn(GATEWAY_MAC, wan_html)
+        self.assertIn('name="src_mac"', lan_html)
+        self.assertIn(MAC, lan_html)
+        self.assertNotIn('name="src_ip"', lan_html)
+        self.assertIn('name="src_mac"', mac_only_html)
+        self.assertIn(GATEWAY_MAC, mac_only_html)
+
+
+def dashboard_js_function(name: str) -> str:
+    """Return one named function from the dashboard's inline JavaScript."""
+    match = re.search(rf"function {name}\(.*?\n\}}", gw.INDEX_HTML, re.S)
+    if not match:
+        raise AssertionError(f"dashboard is missing function {name}")
+    return match.group(0)
+
+
+def suppression_form_html(event: dict) -> str:
+    """Render the drawer's suppression form for one event, using the dashboard JavaScript."""
+    script = "\n".join([
+        "function esc(s) { return String(s == null ? '' : s); }",
+        "function saveRule() {}",
+        dashboard_js_function("eventSourceKey"),
+        dashboard_js_function("showRuleForm"),
+        "const form = { addEventListener() {}, elements: { note: { focus() {} } } };",
+        "const slot = { _html: '', get firstChild() { return this._html ? form : null; },",
+        "  set innerHTML(v) { this._html = v; }, get innerHTML() { return this._html; } };",
+        "const document = { getElementById() { return slot; } };",
+        f"let drawerEvent = {json.dumps(event)};",
+        "showRuleForm();",
+        "process.stdout.write(slot.innerHTML);",
+    ])
+    result = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
+    return result.stdout
 
 
 if __name__ == "__main__":
