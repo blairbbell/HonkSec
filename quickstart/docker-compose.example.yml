@@ -85,6 +85,8 @@ services:
     volumes:
       - {type: bind, source: "${HONKSEC_SRC:?set HONKSEC_SRC in .env}", target: /opt/honksec, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: ./data, target: /data, bind: {create_host_path: false}}
+      # Lets the dashboard explain events with the verified scorer. Without it, a Python fallback answers.
+      - {type: bind, source: ./bin/honeypot-audit, target: /usr/local/bin/honeypot-audit, read_only: true, bind: {create_host_path: false}}
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/api/feeds', timeout=10)"]
       interval: 60s

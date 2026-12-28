@@ -15,7 +15,7 @@ The other sensors are separate tools that post to the dashboard. Add them one at
 
 - **Docker with Compose v2** (`docker compose version`). On Unraid, install a Compose plugin from Community Applications.
 - **A UniFi Network controller** and an API key from a view-only admin.
-- **The `honeypot-audit` scorer, built from this repository.** The collector cannot score or save events without it. Building it needs Bazel and a [Rattle](https://github.com/anthropics/rattle) checkout next to this one. Unraid has no build tools, so build it on another Linux machine with the same CPU type:
+- **The `honeypot-audit` scorer, built from this repository.** The collector cannot score or save events without it, and the dashboard uses it to explain events. Building it needs Bazel and a [Rattle](https://github.com/anthropics/rattle) checkout next to this one. Unraid has no build tools, so build it on another Linux machine with the same CPU type:
 
   ```bash
   mkdir honksec-build && cd honksec-build
@@ -143,6 +143,7 @@ Start with `docker compose ps -a` and `docker compose logs --tail 50 collector d
 | `No such file or directory` or `GLIBC_... not found` for `honeypot-audit` | The scorer was built for another CPU type or on a newer Linux than the container (Debian 13). Build it on a matching or older one |
 | The dashboard never starts | It waits for the collector to create the archive. Fix the collector first |
 | The dashboard works on the server but not from other devices | `HONKSEC_BIND_IP` is still `127.0.0.1` |
+| "Python fallback in use" above the events | The dashboard cannot use the scorer. If your `docker-compose.yml` is older than the sample, add the `honeypot-audit` volume to `dashboard` as in the sample. If the scorer is older than the code, build it again. Then run `docker compose up -d --force-recreate dashboard` |
 | `ingest forbidden from <address>` | Add that exact address to `INGEST_ALLOWED_IPS` |
 | `admin write not allowed` | The dashboard log shows the address and the reason. Add the address to `GOOSEWATCH_ADMIN_ALLOWED_IPS` |
 | "The rule change was saved, but re-scoring failed" | Expected in this setup. Re-scoring uses SSH to a separate scorer host. The rule still hides matching events |
