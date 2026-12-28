@@ -108,7 +108,7 @@ Environment variables read by the tools in this repository.
 - `GOOSEEDGE_REMOTE_SSH`: gooseedge/sensor/gooseedge.py
 - `GOOSEEDGE_SENSOR_IP`: gooseedge/sensor/gooseedge.py
 - `GOOSEEDGE_STATE_DIR`: gooseedge/sensor/gooseedge.py
-- `GOOSEEDGE_STATE_PATH`: greenbone-snapshot/greenbone_exposure.py
+- `GOOSEEDGE_STATE_PATH`: greenbone-snapshot/greenbone_exposure.py, goosesupply-trivy/goosesupply_prioritize.py
 - `GOOSEEDGE_UNIFI_KEY`: gooseedge/sensor/gooseedge.py
 - `GOOSEEDGE_UNIFI_URL`: gooseedge/sensor/gooseedge.py
 - `GOOSEEGGS_DB_PATH`: gooseeggs/sensor/gooseeggs.py
@@ -181,11 +181,20 @@ Environment variables read by the tools in this repository.
 - `GOOSESENTINEL_UNIFI_BASE`: goosesentinel/sensor/goosesentinel.py
 - `GOOSESENTINEL_UNIFI_KEY_PATH`: goosesentinel/sensor/goosesentinel.py
 - `GOOSESUPPLY_DOCKER_SSH`: goosesupply/sensor/goosesupply.py
-- `GOOSESUPPLY_HOST_IP`: goosesupply/sensor/goosesupply.py
+- `GOOSESUPPLY_EPSS_URLS`: goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_EXPOSED_CONTAINERS`: goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_FEED_CACHE_DIR`: goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_FEED_MAX_AGE_HOURS`: goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_HOST_IP`: goosesupply/sensor/goosesupply.py, goosesupply-trivy/goosesupply_prioritize.py
 - `GOOSESUPPLY_HOST_LABEL`: goosesupply/sensor/goosesupply.py
+- `GOOSESUPPLY_KEV_URLS`: goosesupply-trivy/goosesupply_prioritize.py
 - `GOOSESUPPLY_RATTLE_BIN`: goosesupply/sensor/goosesupply.py
-- `GOOSESUPPLY_STATE_PATH`: goosesupply/sensor/goosesupply.py, greenbone-snapshot/greenbone_exposure.py
+- `GOOSESUPPLY_STATE_PATH`: goosesupply/sensor/goosesupply.py, greenbone-snapshot/greenbone_exposure.py, goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_TRIVY_BIN`: goosesupply-trivy/goosesupply_trivy.py
 - `GOOSESUPPLY_TRIVY_DOCKER_HOST_SSH`: goosesupply-trivy/goosesupply_trivy.py
+- `GOOSESUPPLY_TRIVY_IMAGE`: goosesupply-trivy/goosesupply_trivy.py
+- `GOOSESUPPLY_TRIVY_REPORT_PATHS`: goosesupply-trivy/goosesupply_prioritize.py
+- `GOOSESUPPLY_TRIVY_TIMEOUT_SEC`: goosesupply-trivy/goosesupply_trivy.py
 - `GOOSESUPPLY_TRUSTED_REGISTRIES`: goosesupply/sensor/goosesupply.py
 - `GOOSESUPPLY_UPDATE_WINDOW`: goosesupply/sensor/goosesupply.py
 - `GOOSETRAP_GIT_CONTAINERS`: goosetrap/sensor/goosetrap.py
