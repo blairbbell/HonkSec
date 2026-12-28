@@ -211,7 +211,7 @@ Environment variables read by the tools in this repository.
 - `GOOSEVERIFY_UNIFI_URL`: gooseverify/sensor/gooseverify.py
 - `GOOSEWATCH_ADMIN_ALLOWED_IPS`: goosewatch/web/goosewatch-web.py
 - `GOOSEWATCH_ADMIN_TOKEN`: goosewatch/web/goosewatch-web.py
-- `GOOSEWATCH_DB_PATH`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosewatch/web/goosewatch-web.py, pelicanbrief/sensor/honksec-db-prune.py, pelicanbrief/sensor/pelicanbrief.py
+- `GOOSEWATCH_DB_PATH`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosewatch/web/goosewatch-web.py, honksec-status/honksec_status.py, pelicanbrief/sensor/honksec-db-prune.py, pelicanbrief/sensor/pelicanbrief.py
 - `GOOSEWATCH_GREENBONE_SNAPSHOT`: goosewatch/web/goosewatch-web.py
 - `GOOSEWATCH_ICONS_DIR`: goosewatch/web/goosewatch-web.py
 - `GOOSEWATCH_INGEST_URL`: goosebeacon/sensor/goosebeacon.py, gooseeye/sensor/gooseeye.py, goosesentinel/sensor/goosesentinel.py, goosesupply/sensor/goosesupply.py
@@ -255,6 +255,9 @@ Environment variables read by the tools in this repository.
 - `HONKSEC_MAINT_RECEIPTS`: goosechain/sensor/honksec_maint.py
 - `HONKSEC_REPEATS_DB`: honksec-dedup/sensor/honksec_dedup.py
 - `HONKSEC_SENSITIVE_VLANS`: greenbone-snapshot/greenbone_exposure.py
+- `HONKSEC_STATUS_IGNORE_TOOLS`: honksec-status/honksec_status.py
+- `HONKSEC_STATUS_OUTPUT`: honksec-status/honksec_status.py
+- `HONKSEC_STATUS_WINDOW_HOURS`: honksec-status/honksec_status.py
 - `HONKSEC_TZ`: greenbone-snapshot/greenbone-export-snapshot.py, pelicanbrief/sensor/honksec-db-prune.py, pelicanbrief/sensor/pelicanbrief.py
 - `HONKSEC_WORKSTATION_IPS`: gooseeggs/sensor/honksec_registry.py
 - `INGEST_ALLOWED_IPS`: goosewatch/web/goosewatch-web.py

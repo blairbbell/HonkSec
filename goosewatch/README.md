@@ -120,11 +120,11 @@ Every setting can be given as an environment variable or a CLI flag (flag wins).
 
 | Environment | CLI flag | Default | Meaning |
 | --- | --- | --- | --- |
-| `GOOSEWATCH_BIND` | `--bind` | `127.0.0.1` | Listen address. The UI has no authentication, so only bind to a LAN address on a trusted network. |
-| `GOOSEWATCH_PORT` | `--port` | `8095` | Listen port |
-| `GOOSEWATCH_DB` | `--db` | `./goosewatch.db` | SQLite archive written by the collector |
-| `CLASSIFIER_CMD` | `--classifier-cmd` | `honeypot-audit --classify` | Classifier used to re-score events after rule changes |
-| `GOOSEWATCH_TZ` | `--timezone` | system local | IANA time zone for displayed timestamps |
+| `HONEYPOT_WEB_HOST` | `--bind` | `192.0.2.33` (a placeholder) | Listen address. Always set it: `127.0.0.1` for this machine only, or a LAN address. The UI has no authentication, so only bind to a LAN address on a trusted network. |
+| `HONEYPOT_WEB_PORT` | `--port` | `8095` | Listen port |
+| `GOOSEWATCH_DB_PATH` | `--db` | `/var/lib/honksec/honeypot-audit/events.db` | SQLite archive written by the collector |
+| `TZ` | – | system local | IANA time zone for displayed timestamps |
+| `INGEST_ALLOWED_IPS` | – | `127.0.0.1,::1,192.0.2.33` | Comma-separated IPs allowed to post sensor events (exact addresses, no CIDRs) |
 | `GOOSEWATCH_ADMIN_ALLOWED_IPS` | – | `127.0.0.1,::1` | Comma-separated IPs/CIDRs allowed to change suppression rules and BirdBrain triage state (IPv4, IPv6, IPv4-mapped IPv6) |
 | `GOOSEWATCH_ADMIN_TOKEN` | – | unset | Optional shared secret; when set, admin writes must send it in the `X-Admin-Token` header |
 
@@ -145,6 +145,8 @@ A write is accepted only when all of these hold:
 Rejected writes receive `HTTP 403` with a JSON error, and the client IP and reason are logged (never the token). Plugin ingest endpoints (`POST /api/ingest` and the other sensor POST routes) keep their separate `INGEST_ALLOWED_IPS` check.
 
 ## Quickstart
+
+For containers or Unraid, use the [Docker and Unraid quickstart](../quickstart/README.md) instead.
 
 1. **Build the classifier** (see the root README for the Rattle checkout layout):
 
@@ -185,8 +187,8 @@ Rejected writes receive `HTTP 403` with a JSON error, and the client IP and reas
 4. **Start the web UI:**
 
    ```bash
-   GOOSEWATCH_DB="$PWD/goosewatch.db" python3 web/goosewatch-web.py
-   # open http://127.0.0.1:8095  (set GOOSEWATCH_BIND to a LAN address to reach it from other devices)
+   python3 web/goosewatch-web.py --bind 127.0.0.1 --db "$PWD/goosewatch.db"
+   # open http://127.0.0.1:8095  (use --bind with a LAN address to reach it from other devices)
    ```
 
 ## Web UI

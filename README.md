@@ -6,6 +6,11 @@
 
 **HonkSec** is a homelab security toolkit built around **formally verified** cores written in [Rattle](https://github.com/anthropics/rattle). **GooseWatch** serves as the **Commander** hub with a standardized plugin bus (`POST /api/ingest`, `GET /api/feeds`) so modular sensors like **GooseEye**, **GooseSentinel**, **GooseBeacon**, **GooseSupply**, **GooseTrap**, **GooseEdge**, **GooseChain**, **FlockWatch**, **GooseIntel**, **PelicanBrief**, and **BirdBrain** plug directly into one unified, searchable dashboard.
 
+## Quickstart
+
+- [Docker and Unraid quickstart](quickstart/README.md): the GooseWatch collector and dashboard in unprivileged containers, with a sample Compose file, settings, and troubleshooting.
+- [HonkSec Status](honksec-status/README.md): a read-only `status.json` for Homepage and similar dashboards.
+
 ## Tools
 
 | Icon | Folder | Tool | Role | What it does |
