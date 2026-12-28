@@ -41,7 +41,26 @@ printf '192.0.2.33\t1\t1\t1\t0\t0\t0\t0\t0\t0\t0\t3\t3\n' | ./bazel-bin/goosecha
 
 ## Phase 1: Evidence-Backed Planned Maintenance
 
-GooseSentinel and GooseSupply events are checked against maintenance receipts with `sensor/honksec_maint.py`. A receipt matches only when the host, a tight time window, and the exact changed file or container all agree, so activity cannot hide just by happening during a maintenance hour. A matched event is labeled in `maintenance_labeled` and does not set the EXECUTION_SUPPLY or PERSISTENCE_PRIV_ESC phase bits. Unmatched events are scored as before. The underlying GooseSentinel events stay unchanged in the events database. Receipts are read from `HONKSEC_MAINT_RECEIPTS`.
+GooseSentinel and GooseSupply events are checked against maintenance receipts with `sensor/honksec_maint.py`, which must be installed next to `goosechain.py`. A matched event is labeled in `maintenance_labeled`, does not set the EXECUTION_SUPPLY or PERSISTENCE_PRIV_ESC phase bits, and does not count toward the number of tools or the highest severity. Unmatched events are scored as before. The underlying events and their own alerts stay unchanged, and an incident says how many planned changes were left out.
+
+A receipt matches only when all of these agree, so activity cannot hide just by happening during a maintenance hour:
+
+- **Host:** the event's IP address, or GooseSentinel's label for the host. A receipt without a host is ignored.
+- **Time:** the event is within `window_minutes` of the receipt, before or after (default 15, at most 60). The event's time is when the sensor noticed the change, so allow for how often the sensor runs.
+- **Every change:** each changed file or container in the event is in that one receipt, by the exact name the event shows (`/etc/cron.d/example-backup`, `systemd:system-enabled`, `example-web`). One unlisted change makes the whole event count.
+- **Once:** a receipt explains one change per file or container and per sensor. A second change in the same window counts.
+
+Some changes always count, even with a receipt: auth files, UID 0 accounts, privileged groups, container privileges, content that GooseSentinel's review found unexpected, a changed image origin, and a switch to root. If the host is banned by CrowdSec or has a bad outbound reputation, a matched event still counts toward the number of tools and the highest severity.
+
+A receipt cannot tell who made a change. If an attacker changes a listed file before the planned job does, in the same window, that change is matched and the planned one counts instead. If both happen between two sensor runs, the sensor sees one change and both are matched. GooseSentinel's or GooseSupply's own event is still recorded and alerts as usual. Anyone who can write to the receipts file can create a match, so keep it writable only by the account that runs the maintenance.
+
+Receipts are read from `HONKSEC_MAINT_RECEIPTS`, one JSON object per line. To record one when a job runs:
+
+```bash
+cd goosechain/sensor && python3 -c 'import honksec_maint as m; m.record_receipt("backup-update", "192.0.2.34", files=["/etc/cron.d/example-backup"])'
+```
+
+A missing file means no receipts. An unusable line is ignored and logged. Tests: `tests/test_maintenance_receipts.py`.
 
 ## Phase 2: BirdBrain Verdict Correlation (goosechain-audit 4.1.0)
 
