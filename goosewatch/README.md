@@ -310,3 +310,7 @@ MIT. See [LICENSE](../LICENSE).
 - `trial_mode`: always `RECORD_ONLY_NO_BLOCK`; the trial never blocks anything.
 
 The default UniFi TLS certificate pin path used by the collector moved from the former assistant-specific config directory `...` to `~/.config/honksec/...`; `UNIFI_CERT_SHA256_FILE` still overrides it.
+
+## Optional operations library
+
+See [ops/README.md](ops/README.md) for incident grouping, maintenance windows, reversible noise triage, grade trends, and merged device inventories.
