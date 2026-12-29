@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "crowdsec_alert_audit",
+    o3 = True,
+    deps = [
+        "//core:crowdsec_alert_audit_core",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "crowdsec-alert-audit",
+    actual = ":crowdsec_alert_audit",
+)

@@ -1,0 +1,7 @@
+"""crowdsec-alert-audit: formally verified decision for CrowdSec alerts lined up with internal activity."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

@@ -1,0 +1,72 @@
+#![dialect(Rust)]
+
+//! ============================================================================
+//! File: src/main.rt
+//! Project: crowdsec-alert-audit
+//! Purpose:
+//!   Batch CLI for the verified CrowdSec alert decision core. One TSV row per
+//!   alert:
+//!     alert_id  simulated  source_internal  known_client  lan_contact  internal_event
+//!   All fields are unsigned decimal integers; flags are 0 or 1.
+//!   Output: one JSON object per row: {"key":"<alert_id>","verdict":N}.
+//!   Malformed input exits nonzero so the caller never accepts partial results.
+//!   Alert IDs are decimal digits, which keeps JSON output trivially safe.
+//! ============================================================================
+
+use std::io::{self, BufRead, Write};
+use std::process;
+
+/// Parse an unsigned 32-bit field, exiting on malformed input.
+fn num(s: &str) -> u32 {
+    match s.parse::<u32>() {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("crowdsec-alert-audit: malformed numeric field");
+            process::exit(2);
+        }
+    }
+}
+
+/// Parse a flag field that must fit in 8 bits.
+fn flag(s: &str) -> u8 {
+    let v = num(s);
+    if v > 255 {
+        eprintln!("crowdsec-alert-audit: flag exceeds u8");
+        process::exit(2);
+    }
+    v as u8
+}
+
+/// Read TSV rows from stdin and emit one decision per row.
+fn main() {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => {
+                eprintln!("crowdsec-alert-audit: unreadable input");
+                process::exit(2);
+            }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let c: Vec<&str> = line.split('\t').collect();
+        if c.len() != 6 {
+            eprintln!("crowdsec-alert-audit: expected six columns");
+            process::exit(2);
+        }
+        let key = num(c[0]);
+        let verdict = crowdsec_alert_audit_core::alert_decision(
+            flag(c[1]),
+            flag(c[2]),
+            flag(c[3]),
+            flag(c[4]),
+            flag(c[5]),
+        );
+        let _ = writeln!(out, "{{\"key\":\"{}\",\"verdict\":{}}}", key, verdict);
+    }
+    let _ = out.flush();
+}

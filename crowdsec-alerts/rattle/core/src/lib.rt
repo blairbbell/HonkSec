@@ -1,0 +1,37 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: crowdsec-alert-audit (HonkSec CrowdSec alert correlation)
+//! Purpose:
+//!   Total, side-effect-free decision for one CrowdSec alert. HonkSec stores
+//!   every CrowdSec alert as context; this core decides whether the alert also
+//!   lines up with something inside the network and should be raised.
+//!   Verdicts: 0 keep as context, 1 raise (MEDIUM, alert-only).
+//!   This core cannot block traffic or change CrowdSec.
+//! ============================================================================
+
+#![total]
+
+/// Decide whether one CrowdSec alert should be raised by HonkSec.
+/// simulated:       1 when CrowdSec only simulated the decision.
+/// source_internal: 1 when the alert source is a LAN/VLAN/Tailscale/private address.
+/// known_client:    1 when the alert source is a known LAN client.
+/// lan_contact:     1 when a LAN device exchanged packets with the source.
+/// internal_event:  1 when a HonkSec event ties the source to an internal host.
+/// A simulated alert is never raised. Otherwise any internal link raises it.
+pub fn alert_decision(
+    simulated: u8,
+    source_internal: u8,
+    known_client: u8,
+    lan_contact: u8,
+    internal_event: u8,
+) -> u8
+    ensures { (result ≡ 0) ⊎ (result ≡ 1) }
+{
+    if simulated >= 1 {
+        0
+    } else if source_internal >= 1 || known_client >= 1 || lan_contact >= 1 || internal_event >= 1 {
+        1
+    } else {
+        0
+    }
+}
