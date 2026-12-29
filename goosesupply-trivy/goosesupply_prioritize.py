@@ -370,6 +370,47 @@ def read_report(path: Path) -> ImageReport:
     )
 
 
+COMPACT_SCHEMA = "honksec-trivy-compact-v1"
+
+
+def read_compact_summary(path: Path, payload: dict[str, Any]) -> list[ImageReport]:
+    """
+    Read a compact weekly summary (schema honksec-trivy-compact-v1) made on the
+    Docker host from the saved Trivy reports. Each image entry carries the same
+    ArtifactName, CreatedAt and Metadata fields as the original report, and its
+    vulnerabilities as flat rows, so the result matches read_report().
+    """
+    reports: list[ImageReport] = []
+    for entry in payload.get("images") or []:
+        if not isinstance(entry, dict) or not entry.get("ArtifactName"):
+            continue
+        metadata = entry.get("Metadata") or {}
+        tags = [str(tag) for tag in metadata.get("RepoTags") or []]
+        image = str(entry["ArtifactName"])
+        ids = {str(metadata.get("ImageID") or "")}
+        ids.update(str(ref).rpartition("@")[2] for ref in metadata.get("RepoDigests") or [])
+        vulns = extract_vulnerabilities({"Results": [{"Vulnerabilities": [
+            {
+                "VulnerabilityID": row.get("id"),
+                "PkgName": row.get("pkg"),
+                "InstalledVersion": row.get("installed"),
+                "FixedVersion": row.get("fixed"),
+                "Severity": row.get("sev"),
+                "CVSS": {"nvd": {"V3Score": row.get("cvss")}} if row.get("cvss") else {},
+            }
+            for row in entry.get("vulns") or [] if isinstance(row, dict)
+        ]}]})
+        reports.append(ImageReport(
+            image=image,
+            names={normalize_image_ref(ref) for ref in (image, *tags)},
+            ids={i for i in ids if i.startswith("sha256:")},
+            scanned_at=parse_timestamp(entry.get("CreatedAt")) or path.stat().st_mtime,
+            path=str(path),
+            vulnerabilities=vulns,
+        ))
+    return reports
+
+
 def load_reports(paths: list[str]) -> tuple[list[ImageReport], list[str]]:
     """Read the report files, and every *.json under the folders. Returns reports, newest first, and warnings."""
     files: dict[Path, None] = {}
@@ -385,6 +426,10 @@ def load_reports(paths: list[str]) -> tuple[list[ImageReport], list[str]]:
     reports: list[ImageReport] = []
     for path in files:
         try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and payload.get("schema") == COMPACT_SCHEMA:
+                reports.extend(read_compact_summary(path, payload))
+                continue
             reports.append(read_report(path))
         except (OSError, ValueError) as exc:
             warnings.append(f"skipped {path}: {exc}")
@@ -480,6 +525,28 @@ def published_ports(container: dict[str, Any]) -> list[tuple[int, str]]:
     return ports
 
 
+def host_network_ports(container: dict[str, Any]) -> list[tuple[int, str]]:
+    """
+    Guess the host ports of a container that uses host networking.
+
+    GooseSupply records both the image's declared ports ("32400/tcp") and the
+    published mappings ("80/tcp->8080"). A container with declared ports but no
+    mapping at all is usually on host networking, where it listens on the host's
+    own port (for example a media server reached by a WAN port forward). Those
+    declared ports are returned so a forward to them still counts as
+    internet-facing. They never make a container merely "published".
+    """
+    entries = [str(e) for e in container.get("exposed_ports") or []]
+    if not entries or any("->" in e for e in entries):
+        return []
+    ports: list[tuple[int, str]] = []
+    for entry in entries:
+        match = re.fullmatch(r"(\d{1,5})/(\w+)", entry)
+        if match:
+            ports.append((int(match.group(1)), match.group(2).lower()))
+    return ports
+
+
 def evaluate_exposure(
     name: str,
     image_ref: str,
@@ -498,12 +565,14 @@ def evaluate_exposure(
         if any(fnmatch.fnmatchcase(value.lower(), pattern.lower()) for value in (name, image_ref) if value)
     ]
     ports = published_ports(container)
+    # Host-network containers have no mapping; their declared ports are host ports.
+    route_ports = ports or host_network_ports(container)
     if container.get("running", True):
         docker_host = host_ips | {"127.0.0.1", "localhost"}
         for route in routes:
             hit = route.host in docker_host and any(
                 low <= port <= high and proto in route.proto
-                for port, proto in ports
+                for port, proto in route_ports
                 for low, high in route.ports
             )
             # A proxy on the same Docker network reaches the container by its name.

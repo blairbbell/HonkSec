@@ -87,9 +87,41 @@ Trivy report is found.
 | `GOOSESUPPLY_KEV_URLS` | CISA, then CISA's GitHub mirror | KEV addresses, separated by spaces, tried in order |
 | `GOOSESUPPLY_EPSS_URLS` | `epss.empiricalsecurity.com` | EPSS addresses, separated by spaces, tried in order |
 
+## Weekly report summary for GooseWatch
+
+If a scheduled Trivy scan already saves one JSON report per image in a folder
+named by date (`<YYYY-MM-DD>`), `goosesupply_weekly_summary.py` turns the newest
+folder into a quiet GooseWatch feed:
+
+- `trivy-compact-summary.sh` reduces the newest report folder with `jq` to the
+  fields the ranking needs and caches the result. It rebuilds the cache only
+  when a newer report folder appears, and never runs Trivy itself.
+- The findings are ranked as described above.
+- GooseWatch receives one LOW summary event per new weekly report.
+- An alert is raised only for a new fixable CRITICAL in a running,
+  internet-facing container, or a fixable CRITICAL or HIGH listed in CISA KEV
+  in a running container. The first run records a baseline and raises nothing.
+  Stopped containers never raise an alert.
+- `--dry-run` prints what would be posted and changes no state.
+
+```bash
+python3 goosesupply-trivy/goosesupply_weekly_summary.py --dry-run
+```
+
+Set `GOOSESUPPLY_TRIVY_REPORT_ROOT` to the folder that holds the dated report
+folders, or `GOOSESUPPLY_TRIVY_SSH` and `GOOSESUPPLY_TRIVY_SUMMARY_CMD` to read the
+summary from another host. `GOOSESUPPLY_TRIVY_LOW_PRIORITY` lists name fragments
+to leave out of the summary's "fix first" list. The other settings are the same
+as for the ranking.
+
+A container that lists declared ports but no published mapping is treated as
+using host networking, so a WAN port forward to one of those ports still marks
+it internet-facing.
+
 ## Tests
 
 ```bash
 python3 goosesupply-trivy/tests/test_goosesupply_prioritize.py
 python3 goosesupply-trivy/tests/test_goosesupply_trivy.py
+python3 goosesupply-trivy/tests/test_goosesupply_weekly_summary.py
 ```
