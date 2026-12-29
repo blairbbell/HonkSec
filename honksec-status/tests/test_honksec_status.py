@@ -107,7 +107,7 @@ class StatusTest(unittest.TestCase):
     def assert_layout(self, status: dict) -> None:
         """Every key and value must be one that the README describes."""
         self.assertEqual(set(status), {"schema_version", "generated_at", "window_hours", "health",
-                                       "health_reasons", "alerts", "sensors", "blocks"})
+                                       "health_reasons", "alerts", "sensors", "blocks", "brief"})
         self.assertEqual(status["schema_version"], 1)
         self.assertEqual(status["generated_at"], "2026-01-01T00:00:00Z")
         self.assertIn(status["health"], {"ok", "warning", "critical", "unknown"})

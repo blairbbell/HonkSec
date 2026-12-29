@@ -20,6 +20,12 @@ Configuration (CLI flag overrides environment variable overrides default):
   HONKSEC_STATUS_IGNORE_TOOLS --ignore-tools  Comma-separated tool ids left out
                                               of the sensor list, for sensors
                                               you no longer run (default: none)
+  --homepage                                  Write the flat Homepage tile view instead:
+                                              health, latest PelicanBrief grade, 24h
+                                              critical and high counts, stale sensors,
+                                              last non-noise CRITICAL, updated time.
+                                              The full document also gains a brief object with
+                                              the latest grade and the last CRITICAL time.
 
 Exit status:
   0 = status written, 1 = status written but the archive could not be read
@@ -118,6 +124,7 @@ def read_archive(db: Path, now_ms: int, window_hours: int, ignore: set[str]) -> 
             immutable = True
         with contextlib.closing(conn):
             counts = collect(conn, now_ms, window_hours, ignore)
+            counts["brief"] = read_brief_and_critical(conn)
         if not immutable or _fingerprint(db) == before:
             return counts
     raise sqlite3.OperationalError("the archive kept changing while it was read")
@@ -220,6 +227,70 @@ def iso_utc(ts_ms: Any) -> str | None:
     return when.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def read_brief_and_critical(conn: sqlite3.Connection) -> dict[str, Any]:
+    """
+    Latest PelicanBrief grade and the time of the last CRITICAL event that is not known noise.
+    Only the grade, status and timestamps are selected; brief text is never read.
+    """
+    out: dict[str, Any] = {"grade": None, "posture": None, "brief_date": None, "last_critical": None}
+    tables = _tables(conn)
+    if "pelican_briefs" in tables:
+        row = conn.execute(
+            "SELECT brief_date, posture_grade, posture_status FROM pelican_briefs ORDER BY brief_date DESC LIMIT 1"
+        ).fetchone()
+        if row:
+            grade = str(row[1] or "")
+            out["brief_date"] = str(row[0] or "") or None
+            out["grade"] = grade if re.fullmatch(r"[A-F][+-]?", grade) else None
+            posture = str(row[2] or "").upper()
+            out["posture"] = posture if posture in ("GREEN", "YELLOW", "ORANGE", "RED") else None
+    row = conn.execute(
+        "SELECT MAX(ts_ms) FROM events WHERE risk_code >= 4 AND known_noise = 0"
+    ).fetchone()
+    if row and row[0]:
+        out["last_critical"] = iso_utc(int(row[0]))
+    return out
+
+
+def local_time(iso: str | None) -> str:
+    """Show a UTC ISO time in local time for the dashboard, or 'none'."""
+    if not iso:
+        return "none"
+    try:
+        when = datetime.datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return "unknown"
+    return when.astimezone().strftime("%a %H:%M")
+
+
+def homepage_view(status: dict[str, Any]) -> dict[str, Any]:
+    """
+    Flat fields for a Homepage customapi widget. Values are short fixed words,
+    numbers or times, so the tile stays readable and carries no event text.
+    """
+    alerts = status.get("alerts") or {}
+    sensors = status.get("sensors") or {}
+    brief = status.get("brief") or {}
+
+    def num(value: Any) -> Any:
+        return "unknown" if value is None else value
+
+    grade = brief.get("grade") or "unknown"
+    if brief.get("brief_date"):
+        grade = f"{grade} ({brief['brief_date']})"
+    stale = sensors.get("stale")
+    total = sensors.get("total")
+    return {
+        "health": str(status.get("health") or "unknown"),
+        "grade": grade,
+        "critical_24h": num(alerts.get("critical")),
+        "high_24h": num(alerts.get("high")),
+        "stale_sensors": "unknown" if stale is None else f"{stale} of {total}",
+        "last_critical": local_time(brief.get("last_critical")),
+        "updated": datetime.datetime.now().strftime("%a %H:%M"),
+    }
+
+
 def judge_health(counts: dict[str, Any] | None) -> tuple[str, list[str]]:
     """Return the overall health and the fixed reason codes behind it."""
     if counts is None:
@@ -251,7 +322,7 @@ def build_status(counts: dict[str, Any] | None, now_ms: int, window_hours: int) 
                 ("total", "firewall", "ips", "honeypot", "from_crowdsec_banned", "crowdsec_active_decisions")
             ),
         }
-    return {
+    status = {
         "schema_version": SCHEMA_VERSION,
         "generated_at": iso_utc(now_ms),
         "window_hours": window_hours,
@@ -259,6 +330,8 @@ def build_status(counts: dict[str, Any] | None, now_ms: int, window_hours: int) 
         "health_reasons": reasons,
         **counts,
     }
+    status.setdefault("brief", {"grade": None, "posture": None, "brief_date": None, "last_critical": None})
+    return status
 
 
 def write_status(status: dict[str, Any], output: str) -> None:
@@ -305,6 +378,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="hours of alerts and blocks to count (HONKSEC_STATUS_WINDOW_HOURS)")
     parser.add_argument("--ignore-tools", default=env("HONKSEC_STATUS_IGNORE_TOOLS", ""),
                         help="comma-separated tool ids to leave out (HONKSEC_STATUS_IGNORE_TOOLS)")
+    parser.add_argument("--homepage", action="store_true",
+                        help="write the flat Homepage tile fields instead of the full status document")
     return parser.parse_args(argv)
 
 
@@ -319,7 +394,8 @@ def main(argv: list[str] | None = None) -> int:
     except (sqlite3.Error, OSError) as exc:
         print(f"honksec-status: cannot read the archive: {exc}", file=sys.stderr)
     try:
-        write_status(build_status(counts, now_ms, args.window_hours), args.output)
+        status = build_status(counts, now_ms, args.window_hours)
+        write_status(homepage_view(status) if args.homepage else status, args.output)
     except OSError as exc:
         print(f"honksec-status: cannot write the status file: {exc}", file=sys.stderr)
         return 2

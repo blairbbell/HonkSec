@@ -62,6 +62,26 @@ python3 honksec-status/honksec_status.py \
 | `blocks.from_crowdsec_banned` | Gateway events whose source CrowdSec already bans |
 | `blocks.crowdsec_active_decisions` | CrowdSec bans at the last collector run. It is `0` when `CROWDSEC_CMD` is not set |
 
+The full document also has a `brief` object: the latest PelicanBrief `grade` and `posture`, its `brief_date`, and `last_critical`, the time of the newest CRITICAL event that is not marked known noise. Brief text is never read. Each value is `null` when it is not available.
+
+### Flat tile view
+
+`--homepage` writes a flat file instead, which suits a small dashboard tile:
+
+```json
+{
+  "health": "warning",
+  "grade": "C (2026-01-01)",
+  "critical_24h": 0,
+  "high_24h": 1,
+  "stale_sensors": "0 of 2",
+  "last_critical": "Thu 21:09",
+  "updated": "Fri 10:02"
+}
+```
+
+`grade` is the latest PelicanBrief grade with its date. `last_critical` and `updated` are shown in the local time of the machine that runs the exporter. When the archive cannot be read, the counts and health are `unknown`.
+
 If the archive cannot be read, the file is still replaced: `health` is `unknown`, the counts are `null`, and the exit status is `1`. An old "ok" never lingers after a failed read. If the exporter itself stops, `generated_at` stops moving, so show that field on your dashboard too.
 
 ## Homepage example
@@ -110,6 +130,7 @@ The archive is opened read-only, and the folder can be mounted read-only. SQLite
 
 ```bash
 python3 honksec-status/tests/test_honksec_status.py
+python3 honksec-status/tests/test_honksec_tile.py
 ```
 
 FlightSchool runs them too.
