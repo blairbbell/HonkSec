@@ -84,3 +84,15 @@ GooseChain reads the BirdBrain verdict snapshot (`GOOSECHAIN_VERDICTS_PATH`, def
 - **Repeat alerts after a downgrade.** A verdict that gets lower, or that keeps its severity but loses a tactic because old events left the 24-hour window, is quiet when it adds no new tactic and no new tactic-setting event. Otherwise it alerts. If the stored event ids are missing, it alerts.
 
 Optional inputs (both read-only): `GOOSECHAIN_COBRACHICKEN_DB` (process database) and `GOOSECHAIN_CONTAINER_SNAPSHOT` (current containers and health checks). Missing data never hides an alert: without the snapshot no row is treated as a health check, and without the process database the health-check rules are off and CRITICAL is kept. Tests: `tests/test_goosechain_routine_linking.py` and `tests/test_noise_tuning.py`.
+
+## Failover maintenance classification
+
+`sensor/failover_windows.py` classifies a narrow set of host-move events as known
+noise during recorded failover and failback windows. Authentication events,
+accessed or modified decoys, and unknown events always remain visible.
+The helper is read-only and takes explicit host identifiers from its caller.
+
+Run `python3 goosechain/tests/test_failover_windows.py` for the offline tests.
+The helper also accepts a JSON document on standard input containing
+`primary_host`, `standby_hosts`, `windows` (epoch-millisecond `start` and `end`),
+`now`, and `events`, and prints one classification per event.
