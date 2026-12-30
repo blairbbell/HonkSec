@@ -65,6 +65,13 @@ CONTAINER_NAME_CODES = (
     "trivy_actionable_finding",
 )
 
+# GooseDown has one status row per VPN group. src_device is the VPN container's plain name, and
+# "containers" in raw_json lists it with every container that must use the VPN. A recovery is a
+# row of its own, whose src_device is the group's name and not a container.
+GOOSEDOWN = "goosedown"
+GOOSEDOWN_RECOVERED = "goosedown_recovered"
+VPN_GROUP_MAX = 100  # containers read from one group
+
 # Wording for the tiers of greenbone_exposure.py.
 EXPOSURE_TEXT = {
     "EXPOSED-CRITICAL": "exposed, with critical flaws",
@@ -86,6 +93,7 @@ class Rules(NamedTuple):
     group_sql: Mapping[str, str]            # INCIDENT_GROUP_SQL, for "events e"
     gap_ms: int                             # INCIDENT_GAP_MS
     in_place_tools: frozenset[str]          # tools that rewrite one row, so it has no history
+    history_codes: frozenset[str]           # event codes of those tools that do add a row each time
     format_ts: Callable[[int], str]         # format_ts_local()
     explain: Any                            # the goosewatch_explain module, or None
     greenbone: Callable[[], dict[str, Any]]  # read_greenbone_snapshot()
@@ -100,7 +108,49 @@ def container_name(ev: Row) -> str:
     device = str(ev["src_device"] or "")
     if device.startswith("container:"):
         return device[len("container:"):]
+    if ev["source_tool"] == GOOSEDOWN:
+        return "" if ev["event_code"] == GOOSEDOWN_RECOVERED else device
     return str(ev["src_name"] or "") if ev["event_code"] in CONTAINER_NAME_CODES else ""
+
+
+def _vpn_group(ev: Row) -> tuple[str, list[str]]:
+    """Return a GooseDown event's status row id and the containers it names; ("", []) for others."""
+    if ev["source_tool"] != GOOSEDOWN:
+        return "", []
+    status_id = str(ev["event_id"])
+    if ev["event_code"] == GOOSEDOWN_RECOVERED:
+        return status_id.rpartition(":recovered:")[0], []
+    names = _details(ev["raw_json"]).get("containers")
+    names = [n for n in names if isinstance(n, str) and n] if isinstance(names, list) else []
+    return status_id, list(dict.fromkeys([container_name(ev), *names]))[:VPN_GROUP_MAX]
+
+
+def _container_sql(names: list[str]) -> tuple[str, list[Any]]:
+    """SQL for the events of every tool that are about one of these containers."""
+    marks = ",".join("?" * len(CONTAINER_NAME_CODES))
+    listed = "IN (SELECT value FROM json_each(?))"
+    return (f"(e.src_device {listed} OR (e.src_name {listed} AND e.event_code IN ({marks})) "
+            f"OR (e.source_tool = ? AND e.event_code <> ? AND e.src_device {listed}))",
+            [json.dumps([f"container:{n}" for n in names]), json.dumps(names), *CONTAINER_NAME_CODES,
+             GOOSEDOWN, GOOSEDOWN_RECOVERED, json.dumps(names)])
+
+
+def _vpn_matcher(ev: Row, name: str) -> tuple[str, list[Any]]:
+    """SQL for the events of this event's VPN group, or of the group that has this container."""
+    status_id, members = _vpn_group(ev)
+    if not status_id:
+        # CASE keeps SQLite from reading the JSON of other tools, or JSON that is malformed.
+        return ("CASE WHEN e.source_tool = ? AND e.event_code <> ? AND json_valid(e.raw_json) THEN EXISTS "
+                "(SELECT 1 FROM json_each(e.raw_json, '$.containers') WHERE value = ?) ELSE 0 END",
+                [GOOSEDOWN, GOOSEDOWN_RECOVERED, name])
+    prefix = f"{status_id}:recovered:"
+    sql = "(e.source_tool = ? AND (e.event_id = ? OR substr(e.event_id, 1, ?) = ?))"
+    params: list[Any] = [GOOSEDOWN, status_id, len(prefix), prefix]
+    others = [n for n in members if n != name]
+    if others:
+        other_sql, other_params = _container_sql(others)
+        sql, params = f"({sql} OR {other_sql})", params + other_params
+    return sql, params
 
 
 def _useful_target(ip: str) -> bool:
@@ -132,9 +182,9 @@ def _matchers(ev: Row, rules: Rules) -> list[tuple[str, str, list[Any]]]:
         out.append(("target", "e.dst_ip = ?", [ev["dst_ip"]]))
     name = container_name(ev)
     if name:
-        marks = ",".join("?" * len(CONTAINER_NAME_CODES))
-        out.append(("container", f"(e.src_device = ? OR (e.src_name = ? AND e.event_code IN ({marks})))",
-                    [f"container:{name}", name, *CONTAINER_NAME_CODES]))
+        out.append(("container", *_container_sql([name])))
+    if name or ev["source_tool"] == GOOSEDOWN:
+        out.append(("vpn_group", *_vpn_matcher(ev, name)))
     elif ev["src_device"]:
         out.append(("device", "e.src_device = ?", [ev["src_device"]]))
     return out
@@ -263,7 +313,8 @@ def activity(conn: sqlite3.Connection, items: Iterable[tuple[Optional[tuple[str,
         _count_events(conn, tallies, rules, now_ms)
     for (kind, _), tally in tallies.items():
         tally["total"] = sum(tally["days"]) + tally["older"]
-        tally["in_place"] = bool(kind) and kind[0] in rules.in_place_tools
+        tally["in_place"] = (bool(kind) and kind[0] in rules.in_place_tools
+                             and kind[2] not in rules.history_codes)
         tally["trend"] = ""
     moving = [tally for tally in tallies.values() if not tally["in_place"]]
     if rules.explain is not None and moving:
@@ -302,8 +353,8 @@ def type_summary(conn: sqlite3.Connection, ev: Row, rules: Rules, now_ms: int) -
 # -----------------------------------------------------------------------------
 # GooseChain incidents and bursts
 # -----------------------------------------------------------------------------
-def _chain_details(raw_json: Any) -> dict[str, Any]:
-    """Read a GooseChain event's details; malformed ones count as empty."""
+def _details(raw_json: Any) -> dict[str, Any]:
+    """Read an event's raw_json; malformed details count as empty."""
     try:
         details = json.loads(raw_json or "{}")
     except (ValueError, TypeError):
@@ -335,7 +386,7 @@ def chain_links(conn: sqlite3.Connection, ev: Row, rules: Rules) -> dict[str, An
     whether the list may be incomplete. For any other event: the incidents that list it.
     """
     if ev["source_tool"] == "goosechain":
-        details = _chain_details(ev["raw_json"])
+        details = _details(ev["raw_json"])
         ids = list(dict.fromkeys(_source_ids(details)))[:100]
         rows = conn.execute(
             f"SELECT {SHORT_COLUMNS} FROM events WHERE event_id IN (SELECT value FROM json_each(?)) "
@@ -357,7 +408,7 @@ def chain_links(conn: sqlite3.Connection, ev: Row, rules: Rules) -> dict[str, An
         f"SELECT {SHORT_COLUMNS}, raw_json FROM events WHERE source_tool = 'goosechain' "
         "ORDER BY ts_ms DESC LIMIT ?", (CHAIN_SCAN_MAX,)):
         scanned += 1
-        if ev["event_id"] in _source_ids(_chain_details(row["raw_json"])):
+        if ev["event_id"] in _source_ids(_details(row["raw_json"])):
             incidents.append(_short(row, rules))
     # An incident with a full list may cover this event without naming it.
     return {"role": "event", "events": incidents[:10], "scanned": scanned}
