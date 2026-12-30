@@ -123,7 +123,9 @@ class FoldIncidents(unittest.TestCase):
         page = (ROOT / "goosewatch" / "web" / "goosewatch-web.py").read_text(encoding="utf-8")
         body = page.split("async function loadEvents(offset) {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn('getElementById("f-rollup").checked', body)
-        self.assertIn("rollup:", body)
+        self.assertIn("streamParams(", body)
+        params = page.split("function streamParams(table) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('rollup: document.getElementById("f-rollup").checked', params)
 
 
 if __name__ == "__main__":
