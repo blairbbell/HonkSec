@@ -18,9 +18,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -32,6 +34,15 @@ from honksec_common.plugin_testing import (  # noqa: E402
 
 LEGACY_REPLY = {"ok", "tool_id", "ingested", "suppressed", "heartbeat_ms"}
 VOLATILE = {"ingested_at"}
+
+
+def setUpModule() -> None:
+    """Use a temporary health database, so that a live one on this machine is never opened."""
+    tmp = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(tmp.cleanup)
+    env = mock.patch.dict(os.environ, HONKSEC_HEALTH_DB=os.path.join(tmp.name, "health.db"))
+    env.start()
+    unittest.addModuleCleanup(env.stop)
 
 
 class Ingest(unittest.TestCase):
@@ -116,6 +127,19 @@ class Ingest(unittest.TestCase):
                                                descriptor=build_descriptor(flags="broken", tool_id="other")))
         self.assertEqual(reply["ingested"], 1)
         self.assertIsNone(self.gw.feeds()["demo"]["contract"])
+
+    def test_an_ignored_descriptor_counts_as_none(self) -> None:
+        """Good events are stored, and a bad one is refused, as for a plugin without a descriptor."""
+        foreign = build_descriptor(tool_id="other")
+        reply = self.gw.ingest(build_heartbeat(build_event(), descriptor=foreign))
+        self.assertEqual((reply["ingested"], reply["validation"]["contract_version"], reply["validation"]["error_count"]), (1, None, 1))
+        self.assertEqual(self.gw.post(build_heartbeat(build_event(id="demo:2", dst_port="https"), descriptor=foreign))[0], 400)
+
+    def test_empty_risk_is_stored_as_info_with_a_warning(self) -> None:
+        reply = self.send(build_event(risk_code="", risk_label=REMOVE))
+        self.assertEqual((reply["ingested"], reply["validation"]["warning_count"]), (1, 1))
+        event, = self.gw.events().values()
+        self.assertEqual((event["risk_code"], event["risk_label"]), (0, "INFO"))
 
     def test_a_fault_in_the_checks_never_stops_ingest(self) -> None:
         with mock.patch.object(self.gw.web.plugin_contract, "review_ingest", side_effect=RuntimeError("demo")):

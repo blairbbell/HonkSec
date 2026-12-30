@@ -16,8 +16,9 @@ Purpose:
     clean_descriptor()   the parts of a descriptor that are fit to display
 
 Rules:
-  - Without a descriptor (or with an unknown contract version), a payload is
-    only reported on. It is stored, or refused, exactly as before.
+  - Without a descriptor, or with one that is ignored (unknown contract version,
+    another tool's id, too large), a payload is only reported on. It is stored,
+    or refused, exactly as before.
   - With contract version 1, one bad item does not cost the rest of the batch.
     Unreadable fields are replaced so that the event stays visible. Only an item
     that is not an object, or has no id, is left out, and the report says so.
@@ -91,7 +92,7 @@ class Report:
         self.errors: list[dict[str, str]] = []
         self.warnings: list[dict[str, str]] = []
         self.error_count = self.warning_count = self.rejected = 0
-        self.contract_version: Optional[int] = None  # set when the payload declares a supported version
+        self.contract_version: Optional[int] = None  # set when the payload has a descriptor that is used
         self.guessed_risk: set[str] = set()  # ids of events whose risk nobody could read
 
     def error(self, path: str, message: str) -> None:
@@ -109,7 +110,7 @@ class Report:
     def repaired(self, path: str, problem: str, remedy: str) -> None:
         """Note an unreadable event field. Only a declared contract gets it repaired."""
         self.error(path, f"{problem}; " + (remedy if self.contract_version is not None else
-                                           "GooseWatch refuses the whole payload, because it declares no plugin contract"))
+                                           "GooseWatch refuses the whole payload, because it has no usable plugin contract"))
 
     def as_dict(self) -> dict[str, Any]:
         """The "validation" field of GooseWatch's reply to POST /api/ingest."""
@@ -209,13 +210,13 @@ def _check_descriptor(raw: Any, tool_id: str, report: Report) -> Optional[dict[s
         report.warn(f"{path}.contract_version", f"is not supported (this GooseWatch knows version {CONTRACT_VERSION}); "
                                                 "the descriptor is ignored")
         return None
-    report.contract_version = CONTRACT_VERSION
     if _json_size(raw) > MAX_DESCRIPTOR_BYTES:
         report.error(path, f"is larger than {MAX_DESCRIPTOR_BYTES // 1024} KiB; it is ignored")
         return None
     if raw.get("tool_id") != tool_id:
         report.error(f"{path}.tool_id", "differs from the payload's tool_id; the descriptor is ignored")
         return None
+    report.contract_version = CONTRACT_VERSION  # only now: an ignored descriptor must not turn on repairs
 
     clean: dict[str, Any] = {"contract_version": CONTRACT_VERSION, "tool_id": tool_id, "category": "",
                              "heartbeat_interval_sec": None, "entity_types": [], "event_keys": {}, "flags": {}}
@@ -271,7 +272,10 @@ def clean_descriptor(metadata: Any, tool_id: str) -> Optional[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 def _check_risk(event: dict[str, Any], path: str, report: Report) -> dict[str, Any]:
     """Check risk_code against risk_label. Returns the replacement for an unreadable risk."""
-    code = _to_int(event.get("risk_code"))
+    raw = event.get("risk_code")
+    code = _to_int(raw)
+    # GooseWatch also reads "", [], {} and false as 0. Only a real zero is a risk that was given.
+    empty = not raw and (isinstance(raw, bool) or not isinstance(raw, (int, float)))
     field = "risk_label" if event.get("risk_label") else "severity"
     label = str(event.get(field) or "").strip().upper()
     known = label in RISK_LABELS
@@ -284,8 +288,8 @@ def _check_risk(event: dict[str, Any], path: str, report: Report) -> dict[str, A
         report.repaired(f"{path}.risk_code", "is not a number",
                         f"the number of {field} is used" if known else f"the event counts as {RISK_LABELS[UNREADABLE_RISK]}")
         return {"risk_code": usable, "risk_label": RISK_LABELS[usable]}
-    if event.get("risk_code") is None and not known:
-        report.warn(f"{path}.risk_code", "is missing; the event is stored as INFO")
+    if empty and not known:
+        report.warn(f"{path}.risk_code", "is missing or empty; the event is stored as INFO")
     elif known and RISK_LABELS[max(0, min(4, code))] != label:
         report.warn(f"{path}.risk_code", f"does not match {field}")
     return {}
@@ -441,7 +445,7 @@ def validate_payload(body: Any) -> dict[str, Any]:
 def format_report(result: dict[str, Any]) -> str:
     """Turn a validate_payload() result into text for a person."""
     version = result["contract_version"]
-    lines = [f"Contract version: {version if version is not None else 'none declared, or not supported'}",
+    lines = [f"Contract version: {version if version is not None else 'none declared, or not usable'}",
              f"{result['error_count']} error(s), {result['warning_count']} warning(s), "
              f"{result['rejected']} event(s) that would not be stored"]
     for title in ("errors", "warnings"):
