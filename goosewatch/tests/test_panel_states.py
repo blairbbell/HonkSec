@@ -535,6 +535,16 @@ class Keyboard(unittest.TestCase):
           openEventDrawer("a"); out.drawer = $("gw-tip").hidden;""")
         self.assertEqual((out["mouse"], out["tip"], out["stopped"], out["drawer"]), (True, "What it means", 0, True))
 
+    def test_a_clicked_button_gets_the_focus_back(self) -> None:
+        """Safari leaves the focus where it was when a button is clicked."""
+        out = run_page("""
+          const btn = new El("opener", "BUTTON"); btn.dataset = { gwAction: "open-event", gwValue: "a" };
+          btn.closest = sel => sel === "[data-gw-action]" ? btn : null;
+          $("event-stream-panel").contains = () => false;
+          handlers.click.forEach(f => f({ target: btn, stopPropagation() {}, preventDefault() {} })); await settle(); out.open = expandedEventId;
+          closeEventDrawer(); out.focus = document.activeElement.id;""")
+        self.assertEqual((out["open"], out["focus"]), ("a", "opener"))
+
     def test_escape_closes_the_open_menu(self) -> None:
         out = run_page("""
           const btn = document.querySelector('[data-gw-action="menu"][data-gw-value="columns-panel"]');

@@ -1555,6 +1555,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
      100% self-contained local CSS - zero external CDN or font requests.
      ========================================================================= */
   :root {
+    color-scheme: dark;  /* else WebKit draws white selects under the light text */
     --bg-deep: #090514;
     --bg-panel: #120924;
     --bg-panel-2: #190d32;
@@ -5045,6 +5046,8 @@ document.addEventListener("click", function (e) {
   if (!el) return;
   const action = el.dataset.gwAction;
   const d = el.dataset;
+  // Safari does not focus a clicked button, and closing a drawer returns the focus to what opened it.
+  if (el.tagName === "BUTTON" && document.activeElement !== el) el.focus({ preventScroll: true });
   if (d.gwStop === "1") e.stopPropagation();
   if (action === "feed-card") {
     if (d.gwView) switchView(d.gwView);
