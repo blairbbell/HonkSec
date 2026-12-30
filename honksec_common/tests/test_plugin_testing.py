@@ -18,9 +18,11 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -36,6 +38,15 @@ def post(payload: dict, url: str = URL) -> dict:
     req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="POST")
     with urllib.request.urlopen(req, timeout=5) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def setUpModule() -> None:
+    """Use a temporary health database, so that a live one on this machine is never opened."""
+    tmp = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(tmp.cleanup)
+    env = mock.patch.dict(os.environ, HONKSEC_HEALTH_DB=os.path.join(tmp.name, "health.db"))
+    env.start()
+    unittest.addModuleCleanup(env.stop)
 
 
 class Builders(unittest.TestCase):
