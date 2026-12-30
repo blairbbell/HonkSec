@@ -1,0 +1,86 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: goosedown-audit (HonkSec GooseDown VPN-only container watch)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) risk scorer for one
+//!   GooseDown VPN group or proxy client. Pure decision logic with no side
+//!   effects (alert-only by construction).
+//!
+//!   Risk codes: 0 INFO, 1 LOW, 2 MEDIUM, 3 HIGH, 4 CRITICAL.
+//!
+//!   Every public function carries an "ensures" clause stating that its result
+//!   equals the matching AnTT specification exactly (not just a bound), in the
+//!   same style as BirdBrain's is_learning_mode.
+//!
+//!   Safety properties (consequences of the exact specs):
+//!     - A leak (attachment drift, answered direct egress, or proxy problem)
+//!       together with a missing kill switch is always CRITICAL.
+//!     - Attachment drift together with answered direct egress is CRITICAL.
+//!     - Any leak, VPN health alert or kill-switch alert is at least HIGH.
+//!     - "Couldn't check" is at least MEDIUM, so it never scores as healthy.
+//!     - is_actionable is true exactly for HIGH and CRITICAL.
+//! ============================================================================
+
+#![total]
+
+pub const RISK_INFO: u8 = 0;
+pub const RISK_LOW: u8 = 1;
+pub const RISK_MEDIUM: u8 = 2;
+pub const RISK_HIGH: u8 = 3;
+pub const RISK_CRITICAL: u8 = 4;
+
+/// Score one group or proxy client from its 0/1 check flags.
+///
+/// Flags:
+///   attachment_alert    a running dependent left its VPN container's network
+///   attachment_warning  a stopped dependent has the wrong network mode
+///   health_alert        the VPN container is down/unhealthy while dependents run
+///   health_warning      first unhealthy/restarting sample, or health starting
+///   egress_answered     answered direct connection to a public address
+///   egress_unanswered   only unanswered attempts to public addresses
+///   killswitch_alert    kill switch missing or permissive
+///   proxy_alert         proxy client setting wrong, or bypassing the proxy
+///   couldnt_check       at least one check could not be done
+///   any_running         at least one dependent or the proxy client runs (informational)
+pub fn evaluate_risk(
+    attachment_alert: u8,
+    attachment_warning: u8,
+    health_alert: u8,
+    health_warning: u8,
+    egress_answered: u8,
+    egress_unanswered: u8,
+    killswitch_alert: u8,
+    proxy_alert: u8,
+    couldnt_check: u8,
+    any_running: u8,
+) -> u8
+    ensures { result ≡ specs.evaluate_risk attachment_alert attachment_warning health_alert health_warning egress_answered egress_unanswered killswitch_alert proxy_alert couldnt_check any_running }
+{
+    let leak = attachment_alert >= 1 || egress_answered >= 1 || proxy_alert >= 1;
+    if leak && (killswitch_alert >= 1 || (attachment_alert >= 1 && egress_answered >= 1)) {
+        RISK_CRITICAL
+    } else if leak || health_alert >= 1 || killswitch_alert >= 1 {
+        RISK_HIGH
+    } else if egress_unanswered >= 1 || couldnt_check >= 1 {
+        RISK_MEDIUM
+    } else if attachment_warning >= 1 || health_warning >= 1 {
+        RISK_LOW
+    } else {
+        let _ = any_running;
+        RISK_INFO
+    }
+}
+
+/// True exactly when the risk is HIGH or CRITICAL.
+pub fn is_actionable(risk: u8) -> bool
+    ensures { result ≡ specs.is_actionable risk }
+{
+    risk >= RISK_HIGH && risk <= RISK_CRITICAL
+}
+
+/// True when any check of the group could not be done.
+pub fn is_incomplete(couldnt_check: u8) -> bool
+    ensures { result ≡ specs.is_incomplete couldnt_check }
+{
+    couldnt_check >= 1
+}

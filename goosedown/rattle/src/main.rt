@@ -1,0 +1,98 @@
+#![dialect(Rust)]
+
+//! ============================================================================
+//! File: src/main.rt
+//! Project: goosedown-audit (HonkSec GooseDown VPN-only container watch)
+//! Purpose:
+//!   CLI wrapper around //core:goosedown_audit_core. Reads 11-column TSV rows:
+//!     0: key (string, echoed back)
+//!     1..10: the flags in evaluate_risk order
+//!   Emits one NDJSON object per row:
+//!     {"key":..., "risk_code":0..4, "risk_label":..., "actionable":bool}
+//!   Malformed rows are skipped. A flag that is not a number counts as the
+//!   cautious value: problem flags as 1, so a broken input never scores INFO
+//!   by accident. Read-only: no files, no network.
+//! ============================================================================
+
+use std::env;
+use std::io::{self, BufRead, Write};
+use std::process;
+
+const VERSION: &str = "0.2.0";
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Parse a flag; unreadable values become the cautious default.
+fn flag(s: &str, default: u8) -> u8 {
+    match s.trim().parse::<u8>() {
+        Ok(v) => {
+            if v >= 1 {
+                1
+            } else {
+                0
+            }
+        }
+        Err(_) => default,
+    }
+}
+
+fn label(r: u8) -> &'static str {
+    match r {
+        4 => "CRITICAL",
+        3 => "HIGH",
+        2 => "MEDIUM",
+        1 => "LOW",
+        _ => "INFO",
+    }
+}
+
+fn main() {
+    for arg in env::args().skip(1) {
+        if arg == "--version" || arg == "-V" {
+            println!("goosedown-audit {}", VERSION);
+            process::exit(0);
+        }
+    }
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 11 {
+            continue;
+        }
+        let f: Vec<u8> = (1..11).map(|i| flag(cols[i], 1)).collect();
+        let r = goosedown_audit_core::evaluate_risk(
+            f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9],
+        );
+        let a = goosedown_audit_core::is_actionable(r);
+        let _ = writeln!(
+            out,
+            "{{\"key\":\"{}\",\"risk_code\":{},\"risk_label\":\"{}\",\"actionable\":{}}}",
+            json_escape(cols[0]),
+            r,
+            label(r),
+            if a { "true" } else { "false" }
+        );
+    }
+    let _ = out.flush();
+}
