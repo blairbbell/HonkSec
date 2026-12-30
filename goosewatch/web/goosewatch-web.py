@@ -764,7 +764,9 @@ BIRDBRAIN_LEARNING_DAYS = 7
 BIRDBRAIN_STALE_MS = 6 * 3600 * 1000  # same limit as birdbrain_verdict.py
 ATTENTION_MAX_DEVICES = 24
 # These tools rewrite one event row in place, so the archive cannot say when a signal began.
-NO_HISTORY_TOOLS = {"goosechain", "flockwatch"}
+NO_HISTORY_TOOLS = {"goosechain", "flockwatch", "goosedown"}
+# Except for these event codes, which those tools do store as a new row each time.
+HISTORY_CODES = {"goosedown_recovered"}
 
 
 def _is_external(ip: str, wan_inbound: bool) -> bool:
@@ -946,7 +948,8 @@ def build_attention(conn: sqlite3.Connection, cutoff_ms: int, source_tool: str =
         new_titles = []
         for sig in dev["signals"].values():
             days = history.get((col, value, sig["source_tool"], sig["event_code"]))
-            if not days or not sig["event_code"] or sig["source_tool"] in NO_HISTORY_TOOLS:
+            if not days or not sig["event_code"] or (
+                    sig["source_tool"] in NO_HISTORY_TOOLS and sig["event_code"] not in HISTORY_CODES):
                 continue
             if max(days) > 0:
                 sig["history"] = f"seen on {len(days)} of the last 7 days"
@@ -1266,7 +1269,8 @@ def context_rules() -> Any:
     """This file's grouping rules, in the form that goosewatch_context.py takes them."""
     return goosewatch_context.Rules(
         source_key=event_source_key, group_key=incident_group, group_sql=INCIDENT_GROUP_SQL,
-        gap_ms=INCIDENT_GAP_MS, in_place_tools=frozenset(NO_HISTORY_TOOLS), format_ts=format_ts_local,
+        gap_ms=INCIDENT_GAP_MS, in_place_tools=frozenset(NO_HISTORY_TOOLS), history_codes=frozenset(HISTORY_CODES),
+        format_ts=format_ts_local,
         explain=goosewatch_explain, greenbone=read_greenbone_snapshot, host_exposure=host_exposure)
 
 
@@ -6653,7 +6657,7 @@ async function loadEventContext(eventId) {
   setHtml(current(), html);
 }
 
-const WHY_RELATED = { source: "same source", target: "same target", container: "same container", device: "same device or share" };
+const WHY_RELATED = { source: "same source", target: "same target", container: "same container", vpn_group: "same VPN group", device: "same device or share" };
 const KNOWN_ROWS = [["identity", "Identity"], ["exposure", "Exposure"], ["vulnerabilities", "Known flaws"], ["intelligence", "Reputation"]];
 const NOT_READ = '<div class="gw-state gw-state-unloaded"><strong>Not loaded.</strong> This part could not be read. The rest is not affected.</div>';
 
@@ -6728,7 +6732,7 @@ function eventContextHtml(c, ev) {
   const item = e => '<li class="' + (e.known_noise ? "quiet" : "") + '">'
     + line(e, e.why.map(w => esc(WHY_RELATED[w] || w)).join(", ") + (e.known_noise ? " · suppressed" : "")) + '</li>';
   const isBefore = e => e.ts_ms < ev.ts_ms || (e.ts_ms === ev.ts_ms && e.event_id < ev.event_id);
-  if (!r.events.length) return html + '<div class="dim">No other stored event within ' + num(r.window_hours) + ' hours shares its source, target or container.</div>';
+  if (!r.events.length) return html + '<div class="dim">No other stored event within ' + num(r.window_hours) + ' hours shares its source, target, container or VPN group.</div>';
   return html + '<ul class="ev-timeline">' + hidden(r.more_before, "earlier") + r.events.filter(isBefore).map(item).join("")
     + '<li class="now"><strong>This event</strong> <span class="dim mono">' + esc(ev.ts_local) + '</span></li>'
     + r.events.filter(e => !isBefore(e)).map(item).join("") + hidden(r.more_after, "later") + '</ul>'

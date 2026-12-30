@@ -138,6 +138,60 @@ class Related(Database):
         self.assertEqual(self.why("it"), {"supply": ["container"], "again": ["container"]})
         self.assertEqual(set(self.why("supply")), {"it", "again"})
 
+    def vpn_status(self, event_id: str, age_h: float, containers: list, **extra) -> None:
+        """Store a GooseDown status row the way /api/ingest does; the first container is the VPN's."""
+        self.bare(event_id, age_h, **{"source_tool": "goosedown", "kind": "vpn_leak", "src_name": containers[0],
+                                      "event_code": "goosedown_group_status", "src_device": containers[0],
+                                      "raw_json": json.dumps({"containers": containers}), **extra})
+
+    def vpn_recovered(self, group: str, age_h: float) -> str:
+        """Store a GooseDown recovery, which has the group's name where a container's would be."""
+        event_id = f"goosedown:group:{group}:recovered:{int(age_h * 100)}"
+        self.bare(event_id, age_h, source_tool="goosedown", kind="vpn_leak", event_code="goosedown_recovered",
+                  src_name=group, src_device=group)
+        return event_id
+
+    def test_a_vpn_group_links_to_its_containers_and_recoveries(self) -> None:
+        status = "goosedown:group:media"
+        self.vpn_status(status, 1, ["vpn-gateway", "app", "proxy-app"])
+        self.vpn_status("goosedown:group:media2", 1, ["vpn-other", "app2"])
+        self.bare("vpn", 2, src_device="container:vpn-gateway")
+        self.bare("app", 2, src_device="container:app")
+        self.bare("proxy", 2, source_tool="goosesupply", event_code="supply_image_drift", src_name="proxy-app")
+        self.bare("stranger", 2, src_device="container:media")
+        recovered, other = self.vpn_recovered("media", 3), self.vpn_recovered("media2", 3)
+        self.assertEqual(self.why(status), {"vpn": ["container"], "app": ["vpn_group"], "proxy": ["vpn_group"],
+                                            recovered: ["vpn_group"]})
+        self.assertEqual(self.why(recovered), {status: ["vpn_group"]})
+        self.assertEqual(self.why(other), {"goosedown:group:media2": ["vpn_group"]})
+        self.assertEqual(self.why("app"), {status: ["vpn_group"]})
+        self.assertEqual(self.why("vpn"), {status: ["container", "vpn_group"]})
+        self.assertEqual(self.why("stranger"), {})  # a container that is named like a group
+        self.assertEqual(self.ctx(status)["known"]["source"]["label"], "container vpn-gateway")
+        self.assertIsNone(self.ctx(recovered)["known"]["source"])
+
+    def test_a_vpn_group_with_unreadable_details_still_links_its_vpn_container(self) -> None:
+        self.bare("vpn", 2, src_device="container:vpn-gateway")
+        self.bare("app", 2, src_device="container:app")
+        for raw in ("{oops", "[]", "null", "", '{"containers": 5}', '{"containers": [null, 7, {"a": 1}]}'):
+            with self.subTest(raw):
+                with self.conn:
+                    self.conn.execute("DELETE FROM events WHERE source_tool = 'goosedown'")
+                self.vpn_status("status", 1, ["vpn-gateway"], raw_json=raw)
+                self.assertEqual(self.why("status"), {"vpn": ["container"]})
+                self.assertEqual(self.why("vpn"), {"status": ["container"]})
+                self.assertEqual(self.why("app"), {})
+
+    def test_goosedown_status_has_no_trend_but_recoveries_do(self) -> None:
+        self.vpn_status("status", 1, ["vpn-gateway", "app"])
+        last = [self.vpn_recovered("media", age) for age in (30, 3, 2, 1)][-1]
+        s = self.ctx("status")["repeats"]["summary"]
+        self.assertEqual((s["in_place"], s["trend"]), (True, ""))
+        s = self.ctx(last)["repeats"]["summary"]
+        self.assertEqual((s["in_place"], s["hits_24h"], s["hits_previous_24h"], s["trend"]), (False, 3, 1, "steady"))
+        rows = {e["event_id"]: e["trend"]["in_place"] for e in self.call("handle_events", trend=1)["events"]}
+        self.assertEqual((rows["status"], rows[last]), (True, False))
+
     def test_shares_match_by_device(self) -> None:
         self.bare("it", 1, src_device="share:media")
         self.bare("again", 2, src_device="share:media")

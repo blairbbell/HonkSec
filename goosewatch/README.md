@@ -291,10 +291,10 @@ Install `goosewatch_explain.py` and `goosewatch_plain_english.py` in the same fo
 
 Below the event's own details, the drawer shows how it relates to what every tool has stored:
 
-- **How often this happens:** the same type of event from the same tool and source: first and last time, the last 24 hours against the 24 hours before, and whether it is new, rising, steady or falling. Tools that update one entry in place, such as GooseChain, have no such history.
+- **How often this happens:** the same type of event from the same tool and source: first and last time, the last 24 hours against the 24 hours before, and whether it is new, rising, steady or falling. Tools that update one entry in place, such as GooseChain and the group status of GooseDown, have no such history.
 - **What is already known:** identity, exposure, known flaws and reputation of the source and the target, with the time each was recorded. These are cached answers of GooseEggs, GooseSupply, GooseEdge, Greenbone and GooseIntel; opening an event looks nothing up. "Unknown" means that nothing is stored, not that it is safe.
 - **Part of:** the GooseChain incidents that list this event, or the events that a GooseChain incident lists, and a button for its burst in the event stream. GooseChain stores at most 10 event IDs per incident, so the drawer says when a list may be incomplete and offers an approximate filter.
-- **Around the same time:** up to 20 events of all tools within 24 hours before and after that share the source, the target, or the container, each with the reason. Click one to open it. Inbound internet sources are matched by IP, never by the gateway's MAC. An event without any address or container is not related to anything.
+- **Around the same time:** up to 20 events of all tools within 24 hours before and after that share the source, the target, the container, or the VPN group that GooseDown watches, each with the reason. Click one to open it. Inbound internet sources are matched by IP, never by the gateway's MAC. An event without any address or container is not related to anything.
 
 Counts cover the events in the live database, so they leave out what was archived and pruned.
 
