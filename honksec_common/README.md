@@ -1,6 +1,6 @@
 # HonkSec Common: shared helpers for plugins
 
-Four small Python modules, so that plugins can share what they know instead of each having its own copy of the same code. Standard library only, Python 3.9 or newer. Nothing runs in the background and nothing uses the network.
+Small Python modules, so that plugins can share what they know instead of each having its own copy of the same code. Standard library only, Python 3.9 or newer. Nothing runs in the background and nothing uses the network.
 
 | Module | What it does |
 | --- | --- |
@@ -8,6 +8,8 @@ Four small Python modules, so that plugins can share what they know instead of e
 | `sensor_health` | Records how each plugin's last run went, and reads all of them in one query |
 | `entity_lookup` | Tells what other plugins already know about a device, a container or an internet address |
 | `suppressions` | Checks an event against GooseWatch's suppression rules and maintenance windows |
+| `plugin_contract` | Checks what a plugin sends to GooseWatch, and the descriptor in which it explains its own flags. GooseWatch uses it too |
+| `plugin_testing` | Tests a plugin without a running GooseWatch and without a network |
 
 ## Using it
 
@@ -19,7 +21,13 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2]))  # for <plugin>/sensor/<plugin>.py
 ```
 
-If you copy a plugin somewhere else, copy the `honksec_common` folder next to it.
+If you copy a plugin somewhere else, copy the `honksec_common` folder next to it. If you copy `goosewatch-web.py` somewhere else, copy the folder next to it, or one or two folders up:
+
+```bash
+cp -r honksec_common /opt/honksec/bin/   # next to /opt/honksec/bin/honeypot-web.py
+```
+
+Without it GooseWatch still works, but does not check payloads or show plugin explanations. The descriptor itself is plain data, so a plugin that only sends one does not need this folder.
 
 ### Score a batch
 
@@ -104,6 +112,63 @@ For address ranges, containers, expiry times and maintenance windows, create a J
 The weekly `HONKSEC_SCAN_WINDOW` also counts as a window, but only for the scanner named in `SCANNER_IPS` or `SCANNER_MACS`.
 
 GooseWatch itself does not read the JSON file. Only plugins that use this module apply it.
+
+### Describe a plugin
+
+The descriptor goes in the heartbeat as `metadata["plugin_contract"]`. GooseEye, GooseTrap and FlockWatch are examples. Send it with every heartbeat, because each heartbeat replaces the previous metadata.
+
+| Field | Content |
+| --- | --- |
+| `contract_version` | Required. `1` |
+| `tool_id` | Required. The same as the payload's `tool_id` |
+| `category` | Short text, such as `recon` |
+| `heartbeat_interval_sec` | How often the plugin reports: a whole number from 30 to 604800 |
+| `entity_types` | What its events are about: `ip`, `mac`, `device`, `container`, `host`, `service`, `account`, `file`, `network` |
+| `event_keys` | Event key to one sentence, at most 128. A final `*` matches any ending; the longest match wins |
+| `flags` | Flag name, as in `flags_csv`, to `label` (40 characters), `meaning` (300) and optionally `check`, a list of at most 6 steps (300 each). At most 64 flags |
+
+The whole descriptor can be 32 KiB. An unusable part is left out and the rest is still shown. Names use letters, digits and `_ . : + -`. The dashboard always says that the texts come from the plugin, and a plugin can't redefine GooseWatch's own flags.
+
+### What GooseWatch does with bad data
+
+| Problem | No descriptor | `contract_version` 1 |
+| --- | --- | --- |
+| Item is not an object, or has no id | Skipped | Skipped, and counted in `rejected` |
+| Number, `actionable` or `known_noise` can't be read | Whole payload refused (HTTP 400) | Field treated as not given; an unreadable `actionable` counts as 1 and `known_noise` as 0, so the event stays visible |
+| `risk_code` can't be read | Whole payload refused | The number of `risk_label` or `severity`. If that is unusable too, HIGH, or the risk already stored for that event if it is higher |
+| `ts_ms`, port or VLAN out of range | Stored as sent | Treated as not given; for `ts_ms` that is the current time |
+| `risk_code` or `flags_mask` out of range | Nearest value | Nearest value |
+| Text that is not valid Unicode | Whole payload refused | The bad characters are replaced |
+| `risk_code` and `risk_label` disagree, long text, undescribed flag | Stored as sent | Stored as sent |
+
+Every problem is listed in the reply's `validation` field, with `error_count`, `warning_count`, `rejected`, and up to 50 `errors` and `warnings`. For payloads with a descriptor, errors are also written to GooseWatch's log. `contract_version` is `null` when none was declared, or when GooseWatch doesn't know that version; the payload is then handled as if it had no descriptor.
+
+### Check a payload file
+
+```bash
+python3 -m honksec_common.plugin_contract payload.json   # from the folder that contains honksec_common
+```
+
+It prints a report and sends nothing. The exit status is 0 without errors, 1 with errors, and 2 if the file can't be read. `--json` prints the report as JSON, and `-` reads standard input.
+
+### Test a plugin offline
+
+```python
+from honksec_common.plugin_contract import validate_payload
+from honksec_common.plugin_testing import Capture, GooseWatch, build_event, build_heartbeat
+
+with GooseWatch() as gw, Capture(reply=gw.ingest) as sent:   # real ingest code, temporary database
+    my_plugin.main()                                         # its urlopen() calls are captured
+    assert sent.blocked == []
+    assert validate_payload(sent.payloads[0])["error_count"] == 0
+    assert gw.events()["my-plugin:1"]["risk_label"] == "HIGH"
+
+payload = build_heartbeat(build_event(risk_code=9))          # valid data, with overrides
+```
+
+- Inside `Capture`, the test process can't open a network connection or start a program. Replace the plugin's collectors and scorer with your own functions first.
+- `Capture()` alone answers `{"ok": true}` and works without the repository. `GooseWatch` needs the repository.
+- `load_fixture(name)` reads the synthetic payloads in `tests/fixtures/`: `heartbeat_no_events`, `event_batch`, `legacy`, `container_only`, `invalid_contract`, `invalid_legacy`, and `existing_plugins` (a list with one payload per plugin).
 
 ## Settings
 

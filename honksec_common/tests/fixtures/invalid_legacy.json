@@ -1,0 +1,28 @@
+{
+  "tool_id": "demo",
+  "display_name": "Demo",
+  "version": "1.0.0",
+  "description": "Made-up plugin for tests",
+  "metadata": {
+    "window_minutes": 15
+  },
+  "events": [
+    {
+      "id": "demo:invalid-legacy:1",
+      "ts_ms": 1767225600000,
+      "kind": "recon",
+      "event_key": "DEMO_SIGHTING",
+      "title": "Demo sighting",
+      "message": "192.0.2.10 did something",
+      "src_ip": "192.0.2.10",
+      "dst_ip": "192.0.2.20",
+      "dst_port": 443,
+      "risk_code": "severe",
+      "risk_label": "MEDIUM",
+      "flags_mask": 0,
+      "flags_csv": "demo_flag",
+      "actionable": 1,
+      "known_noise": 0
+    }
+  ]
+}

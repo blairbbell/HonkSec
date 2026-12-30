@@ -1,0 +1,31 @@
+{
+  "tool_id": "demo",
+  "display_name": "Demo",
+  "version": "1.0.0",
+  "description": "Made-up plugin for tests",
+  "metadata": {
+    "window_minutes": 15,
+    "plugin_contract": {
+      "contract_version": 1,
+      "tool_id": "demo",
+      "category": "recon",
+      "heartbeat_interval_sec": 300,
+      "entity_types": [
+        "ip"
+      ],
+      "event_keys": {
+        "DEMO_*": "The demo plugin saw something."
+      },
+      "flags": {
+        "demo_flag": {
+          "label": "Demo",
+          "meaning": "A made-up signal.",
+          "check": [
+            "Nothing, it is a demo."
+          ]
+        }
+      }
+    }
+  },
+  "events": []
+}

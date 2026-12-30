@@ -72,6 +72,32 @@ GooseWatch automatically enriches missing device/VLAN fields from its `clients` 
 
 Plugin authors can use the shared helpers in [`honksec_common/`](honksec_common/README.md) to run a Rattle scorer, record a plugin's health, look up what other plugins know, and check suppression rules.
 
+### Explaining a plugin's events (optional)
+
+A plugin can describe its own flags and events by adding `plugin_contract` to `metadata`. The dashboard then shows those texts, marked as the plugin's own, under "Why this was flagged" and "What to check". It is plain data and needs no import:
+
+```json
+"metadata": {
+  "plugin_contract": {
+    "contract_version": 1,
+    "tool_id": "gooseeye",
+    "category": "recon",
+    "heartbeat_interval_sec": 300,
+    "entity_types": ["ip", "mac"],
+    "event_keys": { "GOOSEEYE_RECON_*": "One device looked around the network more than usual." },
+    "flags": {
+      "cross_vlan_recon": {
+        "label": "Crossed VLANs",
+        "meaning": "It tried to reach devices on other VLANs.",
+        "check": ["Should this device reach the other VLAN at all?"]
+      }
+    }
+  }
+}
+```
+
+The reply to `POST /api/ingest` has a `validation` field that lists problems with the path of each bad field, never its value. Payloads without `plugin_contract` are stored, or refused, exactly as before. With it, one bad item no longer costs the whole batch. The fields, limits, exact behavior, an offline test harness and a command that checks a payload file are in [`honksec_common/README.md`](honksec_common/README.md#describe-a-plugin).
+
 ## Noise tuning and bad-actor differentiators (v1.1.0 sensors)
 
 Sensor adapters (the verified Rattle cores are unchanged) now separate blocked

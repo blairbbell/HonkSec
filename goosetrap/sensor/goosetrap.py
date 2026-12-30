@@ -59,6 +59,70 @@ DESCRIPTION = (
     "(Local/Server decoys + SSH and container auth logs; Rattle goosetrap-audit)"
 )
 
+# How GooseWatch explains this plugin's events. Plain data, sent in the heartbeat's metadata.
+# Fields: "Plugin descriptor" in honksec_common/README.md. Keep the flag names in step with
+# rattle/src/main.rt.
+PLUGIN_CONTRACT = {
+    "contract_version": 1,
+    "tool_id": TOOL_ID,
+    "category": "deception",
+    "heartbeat_interval_sec": 300,
+    "entity_types": ["ip", "host", "service", "file"],
+    "event_keys": {
+        "trap_baseline_armed": "First run: the decoy files are in place and are being watched. This is not an alert.",
+        "canary_tripwire_triggered": "A decoy file changed, disappeared or was read. Nothing should normally use it.",
+        "credential_stuffing_detected": "One address failed to log in several times within a few minutes.",
+        "AUTH_BRUTE_FORCE_SUCCEEDED": "One address failed to log in several times, and then a login worked.",
+    },
+    "flags": {
+        "canary_accessed": {
+            "label": "Decoy read",
+            "meaning": "Something read a decoy file. Backups, virus scanners and search indexing can also cause this.",
+            "check": ["Did a backup, scan or indexing job run at that time? If so, exclude the decoy folder from it.",
+                      "If not, find out who was logged in to that machine."],
+        },
+        "canary_modified": {
+            "label": "Decoy changed",
+            "meaning": "A decoy file was changed, or came back after it was deleted. Ransomware changes files like this.",
+            "check": ["Check whether other files on that machine changed at the same time.",
+                      "Find out who was logged in to that machine."],
+        },
+        "canary_deleted": {
+            "label": "Decoy deleted",
+            "meaning": "A decoy file is gone.",
+            "check": ["Was the folder cleaned up on purpose? If not, look for other missing files.",
+                      "Find out who was logged in to that machine."],
+        },
+        "cred_stuffing_burst": {
+            "label": "Many failed logins",
+            "meaning": "The address failed to log in many times in a short period.",
+            "check": ["If the address is one of your devices, look for an app with an old password.",
+                      "If it is not, block it, and check that the service needs to be reachable."],
+        },
+        "multi_account_spray": {
+            "label": "Several accounts tried",
+            "meaning": "The address tried several different user names, which a person who forgot a password does not do.",
+            "check": ["Check that the accounts it tried have strong, unique passwords."],
+        },
+        "ssh_invalid_user_burst": {
+            "label": "Made-up SSH users",
+            "meaning": "The address repeatedly tried SSH logins that were refused, for example for users that do not exist.",
+            "check": ["Check that SSH only accepts keys, and is not reachable from the internet."],
+        },
+        "post_fail_success": {
+            "label": "Login worked after failures",
+            "meaning": "A login worked soon after several failures. The password may have been guessed.",
+            "check": ["Ask the account's owner whether it was them.",
+                      "If not, end the session, change the password, and check what the account did."],
+        },
+        "known_scanner_noise": {
+            "label": "Known noise",
+            "meaning": "The address is the machine itself, as with a local health check.",
+            "check": [],
+        },
+    },
+}
+
 GOOSEWATCH_INGEST_URL = os.environ.get(
     "GOOSETRAP_INGEST_URL", "http://192.0.2.33:8095/api/ingest"
 )
@@ -961,7 +1025,7 @@ def push_to_goosewatch(
         "display_name": DISPLAY_NAME,
         "version": VERSION,
         "description": DESCRIPTION,
-        "metadata": metadata,
+        "metadata": {**metadata, "plugin_contract": PLUGIN_CONTRACT},
         "events": events,
     }
     data = json.dumps(payload).encode("utf-8")

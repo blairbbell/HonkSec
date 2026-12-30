@@ -1,0 +1,84 @@
+{
+  "tool_id": "demo",
+  "display_name": "Demo",
+  "version": "1.0.0",
+  "description": "Made-up plugin for tests",
+  "metadata": {
+    "window_minutes": 15,
+    "plugin_contract": {
+      "contract_version": 1,
+      "tool_id": "demo",
+      "category": "recon",
+      "heartbeat_interval_sec": 300,
+      "entity_types": [
+        "ip"
+      ],
+      "event_keys": {
+        "DEMO_*": "The demo plugin saw something."
+      },
+      "flags": {
+        "demo_flag": {
+          "label": "Demo",
+          "meaning": "A made-up signal.",
+          "check": [
+            "Nothing, it is a demo."
+          ]
+        }
+      }
+    }
+  },
+  "events": [
+    {
+      "id": "demo:batch:1",
+      "ts_ms": 1767225600000,
+      "kind": "recon",
+      "event_key": "DEMO_SIGHTING",
+      "title": "Demo sighting",
+      "message": "192.0.2.10 did something",
+      "src_ip": "192.0.2.10",
+      "dst_ip": "192.0.2.20",
+      "dst_port": 443,
+      "risk_code": 2,
+      "risk_label": "MEDIUM",
+      "flags_mask": 0,
+      "flags_csv": "demo_flag",
+      "actionable": 1,
+      "known_noise": 0
+    },
+    {
+      "id": "demo:batch:2",
+      "ts_ms": 1767225601000,
+      "kind": "recon",
+      "event_key": "DEMO_SIGHTING",
+      "title": "Demo sighting, critical",
+      "message": "192.0.2.10 did something",
+      "src_ip": "192.0.2.10",
+      "dst_ip": "192.0.2.20",
+      "dst_port": 443,
+      "risk_code": 4,
+      "risk_label": "CRITICAL",
+      "flags_mask": 0,
+      "flags_csv": "demo_flag",
+      "actionable": 1,
+      "known_noise": 0
+    },
+    {
+      "id": "demo:batch:3",
+      "ts_ms": 1767225602000,
+      "kind": "recon",
+      "event_key": "DEMO_SIGHTING",
+      "title": "Demo sighting",
+      "message": "192.0.2.10 did something",
+      "src_ip": "192.0.2.10",
+      "dst_ip": "192.0.2.20",
+      "dst_port": 443,
+      "risk_code": 0,
+      "risk_label": "INFO",
+      "flags_mask": 0,
+      "flags_csv": "demo_flag",
+      "actionable": 0,
+      "known_noise": 1,
+      "noise_reason": "demo-noise"
+    }
+  ]
+}

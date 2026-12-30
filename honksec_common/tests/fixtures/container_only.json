@@ -1,0 +1,47 @@
+{
+  "tool_id": "demo",
+  "display_name": "Demo",
+  "version": "1.0.0",
+  "description": "Made-up plugin for tests",
+  "metadata": {
+    "window_minutes": 15,
+    "plugin_contract": {
+      "contract_version": 1,
+      "tool_id": "demo",
+      "category": "recon",
+      "heartbeat_interval_sec": 300,
+      "entity_types": [
+        "container"
+      ],
+      "event_keys": {
+        "DEMO_*": "The demo plugin saw something."
+      },
+      "flags": {
+        "demo_flag": {
+          "label": "Demo",
+          "meaning": "A made-up signal.",
+          "check": [
+            "Nothing, it is a demo."
+          ]
+        }
+      }
+    }
+  },
+  "events": [
+    {
+      "id": "demo:container:1",
+      "ts_ms": 1767225600000,
+      "kind": "recon",
+      "event_key": "DEMO_SIGHTING",
+      "title": "Demo sighting",
+      "message": "The container demo-app did something",
+      "risk_code": 2,
+      "risk_label": "MEDIUM",
+      "flags_mask": 0,
+      "flags_csv": "demo_flag",
+      "actionable": 1,
+      "known_noise": 0,
+      "src_device": "container:demo-app"
+    }
+  ]
+}

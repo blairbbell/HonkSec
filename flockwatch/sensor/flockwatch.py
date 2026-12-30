@@ -71,6 +71,77 @@ DESCRIPTION = (
     "with bounded self-healing (Rattle flockwatch-audit)"
 )
 
+# How GooseWatch explains this plugin's events. Plain data, sent in the heartbeat's metadata.
+# Fields: "Plugin descriptor" in honksec_common/README.md. Each event has three flags: the
+# plugin's name, the classification and the recommended action. Keep them in step with
+# rattle/src/main.rt. There are no event_keys, because the events don't send one.
+PLUGIN_CONTRACT = {
+    "contract_version": 1,
+    "tool_id": TOOL_ID,
+    "category": "health",
+    "heartbeat_interval_sec": 300,
+    "entity_types": ["host", "service"],
+    "flags": {
+        "flockwatch": {
+            "label": "HonkSec health",
+            "meaning": "This is about how HonkSec itself is running, not about an attack.",
+            "check": [],
+        },
+        "toxic_retry_loop": {
+            "label": "Failing repeatedly",
+            "meaning": "It failed at least 6 times, or was restarted at least 3 times, within an hour.",
+            "check": ["Read its log for the error that repeats, and fix that before you restart it."],
+        },
+        "process_hung": {
+            "label": "Not responding",
+            "meaning": "It ran for 5 minutes or longer without finishing, or the dashboard stopped answering.",
+            "check": ["Check whether the machine or service it was waiting for is reachable."],
+        },
+        "feed_stale": {
+            "label": "Stopped reporting",
+            "meaning": "Its last report is much older than its schedule allows, so what it watches is not being checked.",
+            "check": ["Check that its scheduled job still runs, then run it by hand and read the output."],
+        },
+        "wal_bloat": {
+            "label": "Database log too large",
+            "meaning": "The event database's write-ahead log reached 32 MB, which slows the dashboard down.",
+            "check": ["If it does not shrink by itself, look for a program that keeps the database open."],
+        },
+        "resource_pressure": {
+            "label": "Machine under strain",
+            "meaning": "The machine is short on memory, hot or overloaded, or one HonkSec program uses a lot of memory.",
+            "check": ["See what else is running on that machine, and check its cooling."],
+        },
+        "slow_run": {
+            "label": "Slow run",
+            "meaning": "Its last run took longer than 30 seconds.",
+            "check": ["One slow run is harmless. If it repeats, check the network and the machines it reads from."],
+        },
+        "healthy": {"label": "Healthy", "meaning": "Nothing is wrong.", "check": []},
+        "no_action": {"label": "No automatic fix", "meaning": "FlockWatch does nothing about this by itself.", "check": []},
+        "wal_checkpoint": {
+            "label": "Fix: shrink the log",
+            "meaning": "The recommended fix is to write the database log back into the database.",
+            "check": [],
+        },
+        "kill_hung_sensor": {
+            "label": "Fix: stop the plugin",
+            "meaning": "The recommended fix is to stop the run that hangs. The next scheduled run starts normally.",
+            "check": [],
+        },
+        "restart_with_breaker": {
+            "label": "Fix: restart",
+            "meaning": "The recommended fix is to restart the dashboard, at most twice an hour.",
+            "check": [],
+        },
+        "circuit_break_alert": {
+            "label": "Needs a person",
+            "meaning": "Restarting again would not help, so FlockWatch leaves it alone.",
+            "check": [],
+        },
+    },
+}
+
 GOOSEWATCH_BASE_URL = os.environ.get(
     "FLOCKWATCH_GOOSEWATCH_URL", "http://127.0.0.1:8095"
 ).rstrip("/")
@@ -994,6 +1065,7 @@ def main() -> int:
                 "db_size_mb": sqlite_vitals["db_size_mb"],
                 "wal_size_mb": sqlite_vitals["wal_size_mb"],
                 "duration_ms": duration_ms,
+                "plugin_contract": PLUGIN_CONTRACT,
             },
             "events": events_to_emit,
         }
