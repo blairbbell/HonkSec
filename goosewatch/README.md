@@ -371,7 +371,7 @@ Every panel says which state it is in: loading, no data yet, nothing matches the
 
 Shortcuts are ignored while you type in a field. The help dialog has a setting that turns the single-key ones off in this browser; `Enter`, `Esc`, and `Tab` keep working.
 
-Drawers keep `Tab` inside while open, and closing one returns focus to where it was opened. Tooltips also appear on keyboard focus and on tap. Refresh results and errors are announced to screen readers, and an auto-refresh is only announced when something fails, recovers, or changes in the event stream. Animations are off when the system asks for reduced motion.
+Drawers keep `Tab` inside while open, and closing one returns focus to where it was opened. Tooltips also appear on keyboard focus and on tap. A tap still does its normal job, so tapping a badge in a list opens the row; tap the badge in the drawer to read its explanation. Refresh results and errors are announced to screen readers, and an auto-refresh is only announced when something fails, recovers, or changes in the event stream. Animations are off when the system asks for reduced motion.
 
 For developers: load a panel with `loadPanel(key, fetchData, render)` and an entry in `GW_PANELS`, and show its states with `showState()` or `showEmpty()`.
 

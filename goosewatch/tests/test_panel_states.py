@@ -300,6 +300,18 @@ class PanelStates(unittest.TestCase):
           changeColumns("up", "trend"); await settle(); out.moved = count(); changeColumns("toggle", "trend"); await settle(); out.off = count();""")
         self.assertEqual([out[k] for k in ("none", "on", "moved", "off")], [0, 1, 0, 0])
 
+    def test_plugin_details_refresh_when_the_cards_do_not_change(self) -> None:
+        out = run_page("""
+          const feed = { tool_id: "gooseeye", status: "ONLINE", health_state: "DEGRADED", health_reason: "Demo reason", last_run: { status: "ok", duration_ms: 850 } };
+          answers["/api/feeds"] = { feeds: [feed] };
+          await loadFeeds(); openFeedDetails("gooseeye"); out.card = $("module-feeds-strip").innerHTML; const draws = $("module-feeds-strip").draws;
+          feed.last_run = { status: "ok", duration_ms: 910 };   // only the details show this
+          await loadFeeds(); out.same = draws === $("module-feeds-strip").draws; out.facts = $("feed-facts").innerHTML;""")
+        self.assertIn("DEGRADED", out["card"])   # the health state, although the heartbeat is recent
+        self.assertIn("Demo reason", out["card"])
+        self.assertTrue(out["same"])
+        self.assertIn("910 ms", out["facts"])
+
     def test_plugin_details_say_when_they_are_out_of_date(self) -> None:
         out = run_page("""
           answers["/api/feeds"] = { feeds: [{ tool_id: "gooseeye", status: "ONLINE", activity_7d: [0, 1], plugin_settings: [] }] };
@@ -387,6 +399,24 @@ class AutoRefresh(unittest.TestCase):
           handlers.visibilitychange.forEach(f => f()); await tick(5000);
           out.n = asked("/api/summary") - before;""")
         self.assertEqual(out["n"], 1)
+
+    def test_an_unexpected_error_does_not_stop_auto_refresh(self) -> None:
+        out = run_page("""
+          console.error = () => {};
+          const n = () => asked("/api/summary"), info = () => $("refresh-info").textContent;
+          setAutoRefresh("30"); const first = n();
+          const working = refreshInPlace;
+          refreshInPlace = async () => { throw new Error("rejected"); }; await tick(31000); out.info = info();
+          out.live = $("gw-live").textContent;
+          refreshInPlace = () => { throw new Error("thrown at once"); }; await tick(31000); out.none = n() - first;
+          refreshInPlace = working; await tick(31000); out.again = n() - first; out.fine = info();
+          await tick(30000); out.more = n() - first;
+          const feeds = loadFeeds; loadFeeds = async () => { throw new Error("first load"); };
+          await loadAll(); loadFeeds = feeds; const before = n(); await tick(31000); out.afterLoadAll = n() - before;""")
+        self.assertIn("stopped unexpectedly", out["info"])
+        self.assertIn("unexpected error", out["live"])
+        self.assertIn("Last refresh", out["fine"])
+        self.assertEqual([out[k] for k in ("none", "again", "more", "afterLoadAll")], [0, 1, 2, 1])
 
     def test_list_in_use_is_left_alone(self) -> None:
         out = run_page("""
@@ -494,6 +524,16 @@ class Keyboard(unittest.TestCase):
         self.assertEqual((out["last"], out["first"], out["outside"]), (["a", True], ["c", True], ["a", True]))
         self.assertEqual((out["title"], out["returned"], out["open"]), ("dossier-title", "opener", False))
         self.assertTrue(out["entity"])
+
+    def test_a_tap_shows_the_tooltip_and_still_does_its_job(self) -> None:
+        out = run_page("""
+          const badge = new El("", "SPAN"); badge.title = "What it means"; badge.closest = sel => sel === "[title]" ? badge : null;
+          let stopped = 0; const click = { target: badge, stopPropagation() { stopped++; }, stopImmediatePropagation() { stopped++; }, preventDefault() { stopped++; } };
+          const tap = type => { handlers.pointerdown.forEach(f => f({ pointerType: type })); handlers.click.forEach(f => f(click)); };
+          $("gw-tip").hidden = true; tap("mouse"); out.mouse = $("gw-tip").hidden;
+          tap("touch"); out.tip = $("gw-tip").hidden ? "" : $("gw-tip").textContent; out.stopped = stopped;
+          openEventDrawer("a"); out.drawer = $("gw-tip").hidden;""")
+        self.assertEqual((out["mouse"], out["tip"], out["stopped"], out["drawer"]), (True, "What it means", 0, True))
 
     def test_escape_closes_the_open_menu(self) -> None:
         out = run_page("""

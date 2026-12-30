@@ -4092,6 +4092,7 @@ const AUTO_SECONDS = [30, 60, 300];
 let autoSeconds = 0;
 let autoPaused = false;
 let autoTimer = null;
+let refreshBroke = false; // the last refresh ended with an error that no panel handled
 let autoRunning = false;
 let lastRefresh = 0;      // when the last refresh finished
 
@@ -4127,9 +4128,22 @@ function scheduleAutoRefresh() {
 
 async function runAutoRefresh() {
   autoRunning = true;
-  await refreshInPlace();
-  autoRunning = false;
-  finishRefresh();
+  try {
+    await refreshInPlace();
+    refreshBroke = false;
+  } catch (err) {
+    refreshStopped(err);
+  } finally {   // whatever happened, the next refresh must still be planned
+    autoRunning = false;
+    finishRefresh();
+  }
+}
+
+/** Report an error that no panel handled, once until a refresh works again. */
+function refreshStopped(err) {
+  console.error("Refresh stopped:", err);
+  if (!refreshBroke) announce("The refresh stopped because of an unexpected error.");
+  refreshBroke = true;
 }
 
 /** Note the time of a refresh and count down to the next one. */
@@ -4146,7 +4160,7 @@ function showRefreshInfo() {
   const failed = Object.values(GW_PANELS).filter(p => p.error).length;
   document.getElementById("refresh-info").textContent = [
     autoPaused ? "Paused" : "",
-    lastRefresh ? "Last refresh " + clockText(lastRefresh) : "",
+    lastRefresh ? (refreshBroke ? "Refresh stopped unexpectedly at " : "Last refresh ") + clockText(lastRefresh) : "",
     failed ? failed + (failed === 1 ? " panel" : " panels") + " could not be loaded" : "",
   ].filter(Boolean).join(" · ");
 }
@@ -4195,11 +4209,9 @@ document.addEventListener("focusin", e => {
   if (e.target.title && e.target.matches(":focus-visible")) showTip(e.target);
 });
 document.addEventListener("click", e => {
+  // The tap still does what it does without a tooltip. A drawer that it opens hides the tooltip.
   const el = lastPointer === "touch" && e.target.closest ? e.target.closest("[title]") : null;
-  if (!el) return;
-  showTip(el);
-  // Tapping a badge explains the badge. Tapping the rest of the row still opens it.
-  if (!e.target.closest("button, a, label")) e.stopPropagation();
+  if (el) showTip(el);
 }, true);
 
 // ---------------------------------------------------------------------------
@@ -6553,6 +6565,7 @@ function closeEventDrawer() {
 
 async function openEventDrawer(eventId) {
   if (!expandedEventId) drawerOpener = document.activeElement;
+  hideTip();
   expandedEventId = eventId;
   drawerEvent = null;
   const body = document.getElementById("ev-drawer-body");
@@ -7060,9 +7073,15 @@ function loadFlockWatch() {
 }
 
 async function loadAll() {
-  const results = await Promise.all([loadFeeds(), loadCageAndTriage(), loadFlockWatch(), loadSummary(), loadTelemetry(), loadAttention(), loadScanners(), loadEvents(0), loadRules()]);
-  announce(results.every(Boolean) ? "Dashboard refreshed." : "Refresh finished with errors.");
-  finishRefresh();
+  try {
+    const results = await Promise.all([loadFeeds(), loadCageAndTriage(), loadFlockWatch(), loadSummary(), loadTelemetry(), loadAttention(), loadScanners(), loadEvents(0), loadRules()]);
+    announce(results.every(Boolean) ? "Dashboard refreshed." : "Refresh finished with errors.");
+    refreshBroke = false;
+  } catch (err) {
+    refreshStopped(err);
+  } finally {
+    finishRefresh();
+  }
 }
 
 readViewFromUrl();
@@ -7781,6 +7800,7 @@ let dossierRequest = 0;     // drops answers for a dossier that is no longer sho
 function showDossierPanel(title, meta) {
   const backdrop = document.getElementById("dossier-backdrop");
   if (!backdrop.classList.contains("open")) dossierOpener = document.activeElement;
+  hideTip();
   document.getElementById("dossier-title").textContent = title;
   document.getElementById("dossier-meta").textContent = meta;
   backdrop.classList.add("open");
