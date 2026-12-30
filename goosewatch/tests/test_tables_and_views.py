@@ -484,5 +484,92 @@ class Page(unittest.TestCase):
         """)
 
 
+    def check_invalid_filter_cannot_be_saved(self, field: str, value: str, valid: str, message: str) -> None:
+        '''Check that saving and replacing refuse an invalid filter and preserve existing data.'''
+        run_js(f"""
+          open("?risk=4");
+          assert.ok(saveNewView("Existing"));
+          const before = stored[VIEWS_KEY];
+          const memory = JSON.stringify(viewStore);
+          const valid = {json.dumps(valid)}, invalid = {json.dumps(value)};
+          const field = {json.dumps(field)}, message = {json.dumps(message)};
+
+          set(field, invalid);
+          assert.equal(saveNewView("Rejected"), false);
+          assert.ok(notice().includes("View not saved") && notice().includes(message), notice());
+          assert.equal(stored[VIEWS_KEY], before);
+          assert.equal(JSON.stringify(viewStore), memory);
+
+          viewAction("update", "Existing");
+          assert.ok(notice().includes("View not saved") && notice().includes(message), notice());
+          assert.equal(stored[VIEWS_KEY], before);
+          assert.equal(JSON.stringify(viewStore), memory);
+          open("");
+          assert.deepEqual(viewStore.views.map(v => v.name), ["Existing"]);
+          assert.equal(findView("Existing").params.risk, "4");
+
+          // The inclusive boundary remains valid for both saving and replacing.
+          set(field, valid);
+          assert.ok(saveNewView("Boundary"));
+          viewAction("update", "Existing");
+          open("");
+          assert.ok(findView("Boundary"));
+          assert.equal(findView("Existing").params[field === "f-q" ? "q" : "port"], valid);
+        """)
+
+    def test_long_search_cannot_be_saved_or_replace_a_view(self) -> None:
+        '''A 201-character search is refused; a 200-character search survives reloading.'''
+        self.check_invalid_filter_cannot_be_saved("f-q", "a" * 201, "a" * 200, "200 characters")
+        self.assertRegex(gw.INDEX_HTML, r'<input id="f-q"[^>]*maxlength="200"')
+
+    def test_invalid_port_cannot_be_saved_or_replace_a_view(self) -> None:
+        '''Out-of-range and nonnumeric ports are refused; the highest valid port survives reloading.'''
+        for value in ("65536", "-1", "22.5"):
+            with self.subTest(value=value):
+                self.check_invalid_filter_cannot_be_saved("f-port", value, "65535", "destination port")
+
+    def test_invalid_filters_preserve_the_default_view(self) -> None:
+        '''Refused saves and replacements leave the default view intact after reloading.'''
+        run_js("""
+          open("?risk=4"); saveNewView("Critical"); viewAction("default", "Critical");
+          for (const [field, value] of [["f-q", "a".repeat(201)], ["f-port", "65536"]]) {
+            open("");
+            set(field, value);
+            const before = stored[VIEWS_KEY];
+            assert.equal(saveNewView("New default"), false);
+            viewAction("update", "Critical");
+            assert.equal(stored[VIEWS_KEY], before);
+            open("");
+            assert.equal(viewStore.default, "Critical");
+            assert.equal(element("f-risk").value, "4");
+            assert.equal(element("f-q").value, "");
+          }
+          // A later valid save must not remove the existing default either.
+          set("f-port", "65535");
+          assert.ok(saveNewView("Valid"));
+          open("");
+          assert.equal(viewStore.default, "Critical");
+        """)
+
+    def test_legacy_invalid_default_is_reported_and_retained(self) -> None:
+        '''An invalid default saved by an earlier version is reported and not deleted by later saves.'''
+        run_js("""
+          const legacy = { name: "Legacy", params: { port: "65536" } };
+          stored[VIEWS_KEY] = JSON.stringify({ version: 1, default: "Legacy", views: [legacy] });
+          open("");
+          assert.ok(notice().includes('default view "Legacy"'), notice());
+          assert.ok(saveNewView("Other"));
+          assert.deepEqual(JSON.parse(stored[VIEWS_KEY]).unreadable, [legacy]);
+          assert.equal(JSON.parse(stored[VIEWS_KEY]).default, "Legacy");
+          open("");
+          assert.ok(notice().includes('default view "Legacy"'), notice());
+          // Choosing a usable default is an explicit replacement.
+          viewAction("default", "Other");
+          open("");
+          assert.equal(viewStore.default, "Other");
+          assert.deepEqual(JSON.parse(stored[VIEWS_KEY]).unreadable, [legacy]);
+        """)
+
+
 if __name__ == "__main__":
     unittest.main()

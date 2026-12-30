@@ -3367,7 +3367,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="filters">
-      <input id="f-q" type="text" placeholder="Search device, IP, MAC, vendor, signature, policy, flag..." oninput="debounceSearch()">
+      <input id="f-q" type="text" maxlength="200" placeholder="Search device, IP, MAC, vendor, signature, policy, flag..." oninput="debounceSearch()">
       <select id="f-tool" onchange="onToolFilterChange()"><option value="all">All Modules</option></select>
       <select id="f-kind" onchange="loadEvents(0)">
         <option value="all">Kind: All</option>
@@ -3932,6 +3932,34 @@ function checkView(raw) {
   return { view: { name, params }, ignored, problem: "" };
 }
 
+/** Explanations shown when the filters on screen cannot be saved in a view. */
+const VIEW_PROBLEMS = {
+  q: "the search is longer than 200 characters. Shorten the search and try again.",
+  port: "the destination port must be a whole number from 0 to 65535. Correct or clear the port and try again.",
+  src: "the selected source is not a valid address or MAC address. Remove that filter and try again.",
+  dst: "the selected target is not a valid address. Remove that filter and try again.",
+  dst_vlan: "the selected target VLAN is not valid. Remove that filter and try again.",
+  vlan: "the selected VLAN is not valid. Choose another VLAN and try again.",
+};
+
+/**
+ * Validate the filters on screen with the same rules used when stored views are loaded.
+ * Returns { params } or { error }; nothing is saved when any filter would be lost on reload.
+ */
+function checkedScreenParams(name) {
+  const checked = checkView({ name, params: screenParams() });
+  if (!checked.view) {
+    const field = checked.problem.startsWith("bad value for ") ? checked.problem.slice("bad value for ".length) : "";
+    const reason = Object.hasOwn(VIEW_PROBLEMS, field) ? VIEW_PROBLEMS[field]
+      : field ? "the saved-view setting " + field + " is not valid. Change that setting and try again."
+      : checked.problem + ".";
+    return { error: "View not saved: " + reason };
+  }
+  // Never discard an unknown filter silently: the saved view would then show more events.
+  if (checked.ignored.length) return { error: "View not saved: it contains unsupported settings." };
+  return { params: checked.view.params };
+}
+
 /** Find a saved or built-in view by name, in any letter case. */
 function findView(name, store = viewStore) {
   const same = v => v.name.toLowerCase() === name.toLowerCase();
@@ -3950,12 +3978,28 @@ function parseViewStore(text) {
   const data = JSON.parse(text);
   if (!isRecord(data) || !Array.isArray(data.views)) throw new Error("not a view list");
   const store = { default: "", views: [] };
+  const discarded = [];   // previously stored entries that cannot be opened
   for (const raw of data.views.slice(0, MAX_VIEWS)) {
     const { view } = checkView(raw);
     if (view && !findView(view.name, store)) store.views.push(view);
+    else discarded.push(raw);
   }
+  discarded.push(...data.views.slice(MAX_VIEWS));
   const start = typeof data.default === "string" && findView(data.default, store);
   if (start) store.default = start.name;
+  if (Array.isArray(data.unreadable)) discarded.push(...data.unreadable);
+
+  // Keep older unreadable entries out of the interface, but retain them when writing storage again.
+  // A non-enumerable property keeps them out of the normal view list and comparisons.
+  const missingDefault = typeof data.default === "string" && data.default && !start
+    && discarded.some(raw => isRecord(raw) && typeof raw.name === "string"
+      && cleanViewName(raw.name).toLowerCase() === data.default.toLowerCase());
+  if (discarded.length) {
+    Object.defineProperty(store, "recovery", { value: {
+      views: discarded,
+      default: missingDefault ? data.default : "",
+    }});
+  }
   return store;
 }
 
@@ -3972,7 +4016,13 @@ function readViews() {
   }
   if (!text) return { default: "", views: [] };
   try {
-    return parseViewStore(text);
+    const store = parseViewStore(text);
+    if (store.recovery) {
+      showNotice(store.recovery.default
+        ? 'The default view "' + store.recovery.default + '" could not be opened because some of its saved settings are invalid. It is still kept in this browser.'
+        : "Some saved views could not be opened because their saved settings are invalid. They are still kept in this browser.");
+    }
+    return store;
   } catch (e) {
     showNotice("The saved views in this browser are damaged and could not be read. Saving a view starts a new list.");
     return { default: "", views: [] };
@@ -3991,7 +4041,14 @@ function changeViews(edit) {
   let message = result.ok;
   if (!viewStorageOff) {
     try {
-      localStorage.setItem(VIEWS_KEY, JSON.stringify({ version: 1, ...store }));
+      // Carry forward legacy unreadable views rather than deleting them as a side effect.
+      const data = { version: 1, ...store };
+      if (store.recovery) {
+        data.unreadable = store.recovery.views;
+        // Keep the old default unless the user explicitly chose a new one.
+        if (!store.default && store.recovery.default) data.default = store.recovery.default;
+      }
+      localStorage.setItem(VIEWS_KEY, JSON.stringify(data));
     } catch (e) {
       viewStorageOff = true;
     }
@@ -4067,14 +4124,16 @@ function renderViews() {
   document.getElementById("view-list").innerHTML = viewStore.views.map(v => row(v, true)).join("") + PRESET_VIEWS.map(v => row(v, false)).join("");
 }
 
-/** Save what is on screen as a new view. */
+/** Save what is on screen as a new view, or explain why its name or filters cannot be saved. */
 function saveNewView(rawName) {
   const name = cleanViewName(rawName);
   return changeViews(store => {
     if (!name) return { error: "Type a name for the view first." };
     if (findView(name, store)) return { error: 'There is already a view named "' + name + '". Choose another name, or use Replace with screen.' };
     if (store.views.length >= MAX_VIEWS) return { error: "The limit is " + MAX_VIEWS + " saved views. Delete one first." };
-    store.views.push({ name, params: screenParams() });
+    const checked = checkedScreenParams(name);
+    if (checked.error) return { error: checked.error };
+    store.views.push({ name, params: checked.params });
     return { ok: 'Saved "' + name + '".' };
   });
 }
@@ -4129,7 +4188,10 @@ function viewAction(what, name, el) {
         return { ok: 'Copied to "' + copy.name + '".' };
       }
       if (what === "update") {
-        view.params = screenParams();
+        // Leave the existing view, including a default view, unchanged when the screen is invalid.
+        const checked = checkedScreenParams(view.name);
+        if (checked.error) return { error: checked.error };
+        view.params = checked.params;
         return { ok: '"' + view.name + '" now matches the screen.' };
       }
       store.views = store.views.filter(v => v !== view);
