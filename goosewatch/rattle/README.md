@@ -11,6 +11,7 @@ Compiled under #![total] with compile-time AnTT proofs and zero axioms:
 - evaluate_risk(...) -> u8 (deterministic risk level 0..=4)
 - is_actionable(risk: u8) -> bool (proved <-> risk >= 3)
 - service_category, verdict_consistent, primary_reason, contributing_mask, suggested_action (explain mode; proved consistent with the stored risk)
+- activity_trend (trend mode; proved to say "new" only when nothing older is stored)
 - incident_pattern, incident_priority (rollup mode; priority proved never below the highest risk in the group)
 - freshness, plugin_health (health mode; a recent failed or degraded run, a late heartbeat and an unreadable result are proved never ONLINE)
 
@@ -19,6 +20,7 @@ Compiled under #![total] with compile-time AnTT proofs and zero axioms:
   honeypot-audit --classify [--input PATH] [--summary]
   honeypot-audit --explain  [--input PATH] [--summary]
   honeypot-audit --rollup   [--input PATH] [--summary]
+  honeypot-audit --trend    [--input PATH] [--summary]
   honeypot-audit --health   [--input PATH] [--summary]
 
 Columns and codes are described in ../README.md.

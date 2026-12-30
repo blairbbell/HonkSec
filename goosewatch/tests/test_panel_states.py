@@ -264,6 +264,61 @@ class PanelStates(unittest.TestCase):
         self.assertIn("HTTP 400: bad format", out["http"])
         self.assertIn("could not be reached", out["offline"])
 
+    def test_related_events_load_fail_and_retry_on_their_own(self) -> None:
+        out = run_page("""
+          const slot = () => $("ev-context").innerHTML;
+          const context = { now_ms: 0, repeats: null, known: null, chain: null, burst: null, related: { events: [], window_hours: 24 } };
+          answers["/api/event"] = url => ({ event: EVENT(url.split("id=")[1]), source: null, rules: [], now_ms: 0 });
+          answers["/api/event/context"] = HANGS;
+          openEventDrawer("a"); await settle(); out.loading = slot(); out.body = $("ev-drawer-body").innerHTML;
+          let release; answers["/api/event/context"] = () => new Promise(ok => { release = () => ok(context); });
+          openEventDrawer("b"); await settle(); const late = release;
+          answers["/api/event/context"] = HTTP(500, { error: "<i>" });
+          await openEventDrawer("c"); await settle(); out.error = slot();
+          late(); await settle(); out.late = slot();
+          answers["/api/event/context"] = context; requests.length = 0;
+          await retryPanel("event-context", new El("", "BUTTON")); out.asked = [...requests]; out.shown = slot();
+          answers["/api/event/context"] = HTTP(501, { error: "not installed" }); await loadEventContext("c"); out.off = slot();
+          answers["/api/event"] = HTTP(404, { error: "no such event" }); await openEventDrawer("d"); out.gone = $("ev-drawer-body").innerHTML;""")
+        self.assertIn("Loading.", out["loading"])
+        self.assertIn("ev-context", out["body"])   # the event itself is not held up
+        self.assertIn("&lt;i&gt;", out["error"])
+        self.assertIn('data-gw-value="event-context"', out["error"])
+        self.assertEqual(out["late"], out["error"])
+        self.assertEqual(out["asked"], ["/api/event/context?id=c"])
+        self.assertEqual(out["shown"].count("Not loaded."), 3)   # each unreadable part says so
+        self.assertIn("No other stored event", out["shown"])
+        for text in (out["off"], out["gone"]):
+            self.assertIn("Not loaded.", text)
+            self.assertNotIn("retry", text)
+
+    def test_trends_are_fetched_only_when_shown(self) -> None:
+        out = run_page("""
+          const count = () => { const n = requests.filter(u => u.includes("trend=1")).length; requests.length = 0; return n; };
+          $("columns-panel").items = [new El("", "BUTTON")];
+          out.none = count(); changeColumns("toggle", "trend"); await settle(); out.on = count();
+          changeColumns("up", "trend"); await settle(); out.moved = count(); changeColumns("toggle", "trend"); await settle(); out.off = count();""")
+        self.assertEqual([out[k] for k in ("none", "on", "moved", "off")], [0, 1, 0, 0])
+
+    def test_plugin_details_say_when_they_are_out_of_date(self) -> None:
+        out = run_page("""
+          answers["/api/feeds"] = { feeds: [{ tool_id: "gooseeye", status: "ONLINE", activity_7d: [0, 1], plugin_settings: [] }] };
+          await loadFeeds(); openFeedDetails("gooseeye"); out.focus = document.activeElement.id;
+          const facts = () => $("feed-facts").innerHTML;
+          out.fresh = facts(); const n = [$("feed-facts").draws, $("feed-settings").draws];
+          await loadFeeds(); out.same = String(n) === String([$("feed-facts").draws, $("feed-settings").draws]);
+          answers["/api/feeds"] = OFFLINE; await loadFeeds(); out.stale = facts(); out.open = !$("feed-details").hidden;
+          answers["/api/feeds"] = { feeds: [{ tool_id: "gooseeye", status: "ONLINE", activity_7d: [0, 1], plugin_settings: [] }] };
+          await loadFeeds(); out.back = facts() === out.fresh;
+          const field = new El("feed-set-0", "INPUT"); field.closest = sel => sel === "#feed-details" ? $("feed-details") : null;
+          field.focus(); press("Escape", field); out.stepped = document.activeElement.id; out.still = !$("feed-details").hidden;
+          const title = $("feed-details-title"); title.closest = field.closest; press("Escape", title); out.closed = $("feed-details").hidden;""")
+        self.assertEqual((out["focus"], out["stepped"]), ("feed-details-title", "feed-details-title"))
+        self.assertNotIn("Out of date.", out["fresh"])
+        self.assertIn("Out of date.", out["stale"])
+        self.assertIn('data-gw-value="feeds"', out["stale"])
+        self.assertTrue(all(out[k] for k in ("same", "open", "back", "still", "closed")), out)
+
     def test_unknown_module_status_is_said_in_needs_attention(self) -> None:
         out = run_page("out.html = $('attention-body').innerHTML;", "answers['/api/feeds'] = OFFLINE;")
         self.assertIn("Module status is unknown", out["html"])
