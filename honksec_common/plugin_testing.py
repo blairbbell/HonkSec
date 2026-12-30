@@ -201,7 +201,9 @@ class GooseWatch:
     Context manager around GooseWatch's own handlers and an empty temporary database.
 
     Needs the repository, because it loads goosewatch/web/goosewatch-web.py. A payload
-    goes through JSON first, as it would over HTTP.
+    goes through JSON first, as it would over HTTP. GooseWatch rates plugins with its
+    Python fallback here, never with an installed scorer: Capture allows no programs,
+    and a test must give the same result on every machine.
     """
 
     def __enter__(self) -> "GooseWatch":
@@ -210,6 +212,8 @@ class GooseWatch:
             if not path.is_file():
                 raise FileNotFoundError(f"{path} not found: this part of the harness needs the HonkSec repository")
         self._tmp = tempfile.TemporaryDirectory()
+        self._no_scorer = mock.patch.dict(os.environ, GOOSEWATCH_RATTLE_BIN="")
+        self._no_scorer.start()
         try:
             # A private copy of the module, so changing DB_PATH can't affect other code.
             spec = importlib.util.spec_from_file_location("goosewatch_web_for_plugin_tests", web)
@@ -222,11 +226,13 @@ class GooseWatch:
             self.web.ensure_commander_schema(self.conn)
             self.conn.commit()
         except BaseException:
+            self._no_scorer.stop()
             self._tmp.cleanup()
             raise
         return self
 
     def __exit__(self, *_exc: Any) -> None:
+        self._no_scorer.stop()
         self.conn.close()
         self._tmp.cleanup()
 
