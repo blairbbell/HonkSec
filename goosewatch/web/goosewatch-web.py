@@ -72,6 +72,15 @@ except ImportError as _exc:
     goosewatch_explain = goosewatch_plain_english = None  # type: ignore[assignment]
     print(f"[goosewatch] plain-English explanations are off: {_exc}", file=sys.stderr, flush=True)
 
+# Checks what plugins send and reads their own explanations. The honksec_common folder is next to
+# this file, or one or two folders up, as in the repository. Without it plugins work as before.
+sys.path.extend(str(p) for p in list(Path(__file__).resolve().parents)[1:3] if (p / "honksec_common").is_dir())
+try:
+    from honksec_common import plugin_contract
+except ImportError as _exc:
+    plugin_contract = None  # type: ignore[assignment]
+    print(f"[goosewatch] plugin payload checks and plugin explanations are off: {_exc}", file=sys.stderr, flush=True)
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -94,6 +103,26 @@ HALF_HOUR_SCHEDULE_TOOLS = {"birdbrain"}
 FIFTEEN_MIN_FEED_ONLINE_WINDOW_MS = 20 * 60 * 1000  # 20 minutes freshness window for 15-min sensors
 FIFTEEN_MIN_SCHEDULE_TOOLS = {"gooseeggs", "henhouse", "gooseverify", "goosesupply", "gooseedge"}
 TOOL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+def review_plugin_payload(body: Any) -> tuple[Any, Any]:
+    """
+    Check a payload for POST /api/ingest: (payload to store, plugin_contract.Report or None).
+    A missing helper, or a fault in it, must never cost an alert: the payload is then used as sent.
+    """
+    if plugin_contract is None:
+        return body, None
+    try:
+        fixed, review = plugin_contract.review_ingest(body)
+    except Exception as exc:
+        print(f"[goosewatch] plugin payload check failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+        return body, None
+    if review.contract_version is not None and review.error_count:
+        # Plugins rarely read the reply, so leave a trace here. Paths only, no values.
+        paths = ", ".join(issue["path"] for issue in review.errors[:5])
+        print(f"[goosewatch] ingest from {fixed.get('tool_id')!r}: {review.error_count} error(s), "
+              f"{review.rejected} event(s) not stored ({paths})", file=sys.stderr, flush=True)
+    return fixed, review
 
 
 def ensure_commander_schema(conn: sqlite3.Connection) -> None:
@@ -4003,6 +4032,7 @@ function toolBadgeHtml(toolId) {
 async function loadFeeds() {
   const d = await apiGet("/api/feeds");
   const feeds = d.feeds || [];
+  setPluginContracts(feeds);
   const strip = document.getElementById("module-feeds-strip");
   const sel = document.getElementById("f-tool");
   if (sel) {
@@ -4368,13 +4398,81 @@ const FLAG_INFO = {
   known_noise: ["Known noise", "ok", "It matches something marked as expected. Lowers the score."],
 };
 
-/** Readable badges for an event's flags. Plugin events keep the plugin's own flag names. */
+// What plugins say about their own flags and events: tool id -> {name, contract}. Filled by loadFeeds().
+// A Map, and Object.hasOwn below, so that a flag called "constructor" finds nothing.
+let pluginContracts = new Map();
+
+/** Remember the plugins' descriptors, and relabel badges that were drawn before they arrived. */
+function setPluginContracts(feeds) {
+  pluginContracts = new Map(feeds.filter(f => f.contract).map(f => [f.tool_id, { name: f.display_name || f.tool_id, contract: f.contract }]));
+  for (const el of document.querySelectorAll("[data-gw-flag]")) {
+    const [label, text] = pluginFlagText(el.dataset.gwTool, el.dataset.gwFlag);
+    el.textContent = label;
+    el.title = text;
+  }
+}
+
+/** The plugin's description of one of its flags, {label, meaning, check}, or null. */
+function pluginFlag(tool, flag) {
+  const plugin = pluginContracts.get(tool);
+  return plugin && Object.hasOwn(plugin.contract.flags, flag) ? plugin.contract.flags[flag] : null;
+}
+
+/** [label, tooltip] of a plugin's flag. Without a description, the flag's own name. */
+function pluginFlagText(tool, flag) {
+  const info = pluginFlag(tool, flag);
+  return info ? [info.label, info.meaning + " (" + pluginContracts.get(tool).name + ")"]
+    : [flag.replace(/[_-]+/g, " "), "Flag set by " + tool];
+}
+
+/** Flag names of an event, without "none". */
+function flagNames(ev) {
+  return String(ev.flags_csv || "").split(",").map(f => f.trim()).filter(f => f && f !== "none");
+}
+
+/** Readable badges for an event's flags. Plugins name and describe their own flags. */
 function flagBadges(ev) {
   const native = ev.source_tool === "unifi";
-  return String(ev.flags_csv || "").split(",").map(f => f.trim()).filter(f => f && f !== "none").map(f => {
-    const [label, tone, text] = (native && FLAG_INFO[f]) || [f.replace(/[_-]+/g, " "), "info", "Flag set by " + ev.source_tool];
-    return '<span class="badge flag t-' + tone + '" title="' + esc(text) + '">' + esc(label) + '</span>';
+  return flagNames(ev).map(f => {
+    if (native && FLAG_INFO[f]) {
+      const [label, tone, text] = FLAG_INFO[f];
+      return '<span class="badge flag t-' + tone + '" title="' + esc(text) + '">' + esc(label) + '</span>';
+    }
+    const [label, text] = pluginFlagText(ev.source_tool, f);
+    return '<span class="badge flag t-info" data-gw-tool="' + esc(ev.source_tool) + '" data-gw-flag="' + esc(f) + '" title="' + esc(text) + '">' + esc(label) + '</span>';
   }).join(" ");
+}
+
+/** What a plugin says about an event key: the exact entry, or else the longest one that ends in "*". */
+function pluginEventText(contract, key) {
+  if (!key) return "";
+  if (Object.hasOwn(contract.event_keys, key)) return contract.event_keys[key];
+  const match = Object.keys(contract.event_keys)
+    .filter(k => k.endsWith("*") && key.startsWith(k.slice(0, -1)))
+    .sort((a, b) => b.length - a.length)[0];
+  return match ? contract.event_keys[match] : "";
+}
+
+/**
+ * "Why this was flagged" and "What to check" for a plugin event, in the plugin's own words.
+ * Returns "" when the plugin describes nothing about this event; the caller then shows the bare flags.
+ */
+function pluginExplainHtml(ev) {
+  const plugin = pluginContracts.get(ev.source_tool);
+  if (!plugin) return "";
+  const names = [...new Set(flagNames(ev))];
+  const about = pluginEventText(plugin.contract, ev.event_code);
+  if (!about && !names.some(f => pluginFlag(ev.source_tool, f))) return "";
+  const steps = [...new Set(names.flatMap(f => (pluginFlag(ev.source_tool, f) || { check: [] }).check))];
+  return (about ? '<p>' + esc(about) + '</p>' : '')
+    + '<ul class="ev-reasons">' + names.map(f => {
+      const info = pluginFlag(ev.source_tool, f);
+      return '<li><span class="badge t-info">' + esc(pluginFlagText(ev.source_tool, f)[0]) + '</span> '
+        + (info ? esc(info.meaning) : '<span class="dim">No description from the plugin.</span>') + '</li>';
+    }).join("") + '</ul>'
+    + '<p class="dim">Explained and scored by ' + esc(plugin.name) + ', not by GooseWatch.</p>'
+    + (steps.length ? '<h3>What to check</h3><div class="ev-check"><strong>Suggested by ' + esc(plugin.name) + '</strong><ul>'
+      + steps.map(t => '<li>' + esc(t) + '</li>').join("") + '</ul></div>' : '');
 }
 
 // ---------------------------------------------------------------------------
@@ -4536,7 +4634,7 @@ function eventDetailHtml(d) {
       + '<h3>What to check</h3><div class="ev-check"><strong>' + esc(x.action.title) + '</strong><ul>' + x.action.steps.map(t => '<li>' + esc(t) + '</li>').join("") + '</ul></div>';
     if (x.service.label) html += '<h3>About the target port</h3><div><strong>' + esc(x.service.label) + '.</strong> ' + esc(x.service.note) + '</div>';
   } else {
-    html += (flags || '<span class="dim">No flags recorded.</span>')
+    html += pluginExplainHtml(ev) || (flags || '<span class="dim">No flags recorded.</span>')
       + (ev.source_tool !== "unifi" ? '<p class="dim">Scored by ' + esc(ev.source_tool) + ', which wrote the description above.</p>' : '');
   }
 
@@ -7393,7 +7491,10 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "error": "internal server error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def handle_feeds(self) -> None:
-        '''Return all registered HonkSec module feeds with live ONLINE/STALE status.'''
+        '''
+        Return all registered HonkSec module feeds with live ONLINE/STALE status.
+        "contract" is the checked descriptor in which a plugin explains its flags, or null.
+        '''
         conn = get_db()
         try:
             now_ms = int(time.time() * 1000)
@@ -7442,6 +7543,7 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                     "event_count": cnt,
                     "actionable_count": act_cnt,
                     "metadata": meta,
+                    "contract": plugin_contract.clean_descriptor(meta, tid) if plugin_contract else None,
                 })
             for tid, (cnt, act_cnt, max_ts) in sorted(live_counts.items()):
                 if tid not in seen:
@@ -7458,6 +7560,7 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                         "event_count": cnt,
                         "actionable_count": act_cnt,
                         "metadata": {},
+                        "contract": None,
                     })
             self.send_json({
                 "commander": "GooseWatch",
@@ -7474,7 +7577,11 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
         module, enriches missing device metadata from the clients table, applies
         user suppression rules, upserts into events + events_fts, and updates
         tool_feeds atomically.
+
+        The reply's "validation" field lists problems in the payload. Only a payload that
+        declares a plugin contract has bad items repaired or left out; see plugin_contract.py.
         '''
+        body, review = review_plugin_payload(body)
         tool_id = str(body.get("tool_id") or "").strip().lower()
         if not TOOL_ID_RE.match(tool_id):
             self.send_json({"error": "invalid tool_id (use lowercase alphanumeric, dash, underscore)"}, HTTPStatus.BAD_REQUEST)
@@ -7543,6 +7650,12 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                     risk_label = raw_label if raw_label in ("INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL") else _RISK_CODE_LABELS.get(risk_code, "INFO")
                     if risk_code >= 2 and risk_label == "INFO":
                         risk_label = _RISK_CODE_LABELS.get(risk_code, "MEDIUM")
+                    if review and ev_id in review.guessed_risk:
+                        # The plugin sent no readable risk: never let the stand-in lower a stored alert.
+                        old = conn.execute("SELECT risk_code FROM events WHERE event_id = ?", (ev_id,)).fetchone()
+                        if old and int(old[0] or 0) > risk_code:
+                            risk_code = min(4, int(old[0]))
+                            risk_label = _RISK_CODE_LABELS[risk_code]
                     flags_mask = max(0, min(255, int(raw_ev.get("flags_mask") or 0)))
                     raw_flags = raw_ev.get("flags_csv")
                     if not raw_flags or str(raw_flags).strip().lower() == "none":
@@ -7699,13 +7812,16 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                     ),
                 )
 
-            self.send_json({
+            reply = {
                 "ok": True,
                 "tool_id": tool_id,
                 "ingested": ingested,
                 "suppressed": suppressed,
                 "heartbeat_ms": now_ms,
-            })
+            }
+            if review:
+                reply["validation"] = review.as_dict()
+            self.send_json(reply)
         finally:
             conn.close()
 

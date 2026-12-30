@@ -78,6 +78,87 @@ except Exception:
 DISPLAY_NAME = "GooseEye Recon"
 DESCRIPTION = "Passive LAN recon sensor (DNS rDNS/NXDOMAIN, ARP churn, peer fan-out, cross-VLAN; Rattle gooseeye-audit)"
 
+# How GooseWatch explains this plugin's events. Plain data, sent in the heartbeat's metadata.
+# Fields: "Plugin descriptor" in honksec_common/README.md. Keep the flag names in step with
+# rattle/src/main.rt and _high_signal_event().
+PLUGIN_CONTRACT = {
+    "contract_version": 1,
+    "tool_id": TOOL_ID,
+    "category": "recon",
+    "heartbeat_interval_sec": 300,
+    "entity_types": ["ip", "mac", "device"],
+    "event_keys": {
+        "GOOSEEYE_RECON_*": "One device looked around the network more than usual.",
+        "GOOSEEYE_UNKNOWN_DEVICE_HONEYPOT": "A device that is not in the client list contacted a honeypot.",
+        "GOOSEEYE_UNKNOWN_DEVICE_ADMIN_PROBE": "A device that is not in the client list tried an administration port.",
+        "GOOSEEYE_EAST_WEST_ADMIN_ACCESS": "A device on an IoT, guest or work network has an open connection to an administration port.",
+    },
+    "flags": {
+        "rdns_sweep": {
+            "label": "Address name sweep",
+            "meaning": "It asked DNS for the names of many addresses, which is a quiet way to map a network.",
+            "check": ["Is a network scanner or monitoring app running on this device?"],
+        },
+        "nxdomain_burst": {
+            "label": "Many unknown names",
+            "meaning": "It looked up many names that do not exist. Guessing hostnames and some malware look like this, and so do misconfigured apps.",
+            "check": ["Look at this device's failed lookups in the DNS server's query log."],
+        },
+        "arp_sweep": {
+            "label": "Address sweep",
+            "meaning": "Many neighbor lookups on the local network got no answer, as when addresses are tried one by one.",
+            "check": ["Is a network scanner or monitoring app running on this device?"],
+        },
+        "discovery_flood": {
+            "label": "Discovery flood",
+            "meaning": "It sent an unusual amount of device discovery traffic (mDNS, SSDP, NetBIOS or SNMP).",
+            "check": ["Phones, TVs and speakers do some of this. Check whether this device is new or was changed recently."],
+        },
+        "peer_fanout": {
+            "label": "Many local peers",
+            "meaning": "It contacted an unusual number of other devices on the network.",
+            "check": ["Open this device's recent events and see which devices and ports it tried."],
+        },
+        "cross_vlan_recon": {
+            "label": "Crossed VLANs",
+            "meaning": "It tried to reach devices on other VLANs.",
+            "check": ["Should this device reach the other VLAN at all? If not, check the firewall rule between them."],
+        },
+        "new_or_unknown_dev": {
+            "label": "Unknown device",
+            "meaning": "The device is not in the client list.",
+            "check": ["Find out what the device is and who it belongs to. Name it if it is yours."],
+        },
+        "known_noise": {
+            "label": "Known noise",
+            "meaning": "It matches expected activity, such as the planned vulnerability scan or a DNS server's own lookups.",
+            "check": [],
+        },
+        "high_signal": {
+            "label": "Strong signal",
+            "meaning": "This pattern is rarely harmless, so one sighting is enough to raise it.",
+            "check": [],
+        },
+        "gooseeye_unknown_device_honeypot": {
+            "label": "Unknown device, honeypot",
+            "meaning": "A device that is not in the client list contacted a honeypot, a decoy that nothing should normally use.",
+            "check": ["Find the device now. If nobody recognizes it, take it off the network."],
+        },
+        "gooseeye_unknown_device_admin_probe": {
+            "label": "Unknown device, admin port",
+            "meaning": "A device that is not in the client list tried a port used to manage the server, controller or gateway.",
+            "check": ["Find the device. If nobody recognizes it, take it off the network.",
+                      "Check the target's login log for the same time."],
+        },
+        "gooseeye_east_west_admin_access": {
+            "label": "Admin access from inside",
+            "meaning": "A device on an IoT, guest or work network has a working connection to an administration port.",
+            "check": ["Should this device manage that machine? If not, close the port to its network.",
+                      "Check the target's login log for the same time."],
+        },
+    },
+}
+
 LOCAL_TZ = ZoneInfo(os.environ["GOOSEEYE_TZ"]) if os.environ.get("GOOSEEYE_TZ") else datetime.datetime.now().astimezone().tzinfo
 GOOSEWATCH_INGEST_URL = os.environ.get("GOOSEWATCH_INGEST_URL", "http://192.0.2.33:8095/api/ingest")
 GOOSEWATCH_DB_PATH = os.environ.get("GOOSEWATCH_DB_PATH", "/var/lib/honksec/honeypot-audit/events.db")
@@ -487,7 +568,7 @@ def push_to_goosewatch(events: list[dict], metadata: dict) -> dict:
         "display_name": DISPLAY_NAME,
         "version": VERSION,
         "description": DESCRIPTION,
-        "metadata": metadata,
+        "metadata": {**metadata, "plugin_contract": PLUGIN_CONTRACT},
         "events": events,
     }
     data = json.dumps(payload).encode("utf-8")

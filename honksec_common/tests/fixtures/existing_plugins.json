@@ -1,0 +1,280 @@
+[
+  {
+    "tool_id": "goosebeacon",
+    "display_name": "Goosebeacon",
+    "version": "1.0.0",
+    "description": "x",
+    "metadata": {},
+    "events": [
+      {
+        "event_id": "goosebeacon:1",
+        "ts_ms": 1767225600000,
+        "kind": "beacon",
+        "event_code": "GOOSEBEACON_NEW_SUSTAINED_EGRESS",
+        "title": "New external destination",
+        "message": "m",
+        "src_ip": "192.0.2.10",
+        "src_mac": "",
+        "src_name": "demo-pc",
+        "dst_ip": "updates.example.com",
+        "dst_port": 443,
+        "risk_code": 3,
+        "risk_label": "HIGH",
+        "flags_csv": "high_signal,new-sustained-egress",
+        "actionable": 1,
+        "known_noise": 0,
+        "raw_json": "{\"high_signal\": true}"
+      }
+    ]
+  },
+  {
+    "tool_id": "gooseedge",
+    "display_name": "Gooseedge",
+    "version": "1.0.0",
+    "description": "x",
+    "metadata": {},
+    "events": [
+      {
+        "id": "gooseedge:1",
+        "ts_ms": 1767225600000,
+        "kind": "edge",
+        "event_key": "new_wan_port",
+        "title": "New open port",
+        "message": "m",
+        "src_ip": "192.0.2.1",
+        "src_mac": "",
+        "src_name": "gateway",
+        "dst_ip": "192.0.2.1",
+        "risk_code": 3,
+        "risk_label": "HIGH",
+        "flags_mask": 4,
+        "flags_csv": "new_port",
+        "actionable": true,
+        "raw_json": "{}"
+      }
+    ]
+  },
+  {
+    "tool_id": "goosechain",
+    "display_name": "Goosechain",
+    "version": "1.0.0",
+    "description": "x",
+    "metadata": {
+      "entities_evaluated": 12
+    },
+    "events": [
+      {
+        "id": "goosechain:1",
+        "ts_ms": 1767225600000,
+        "kind": "chain",
+        "source_api": "goosechain",
+        "event_key": "GOOSECHAIN_MULTI_STAGE",
+        "severity": "SUPPRESSED",
+        "title": "t",
+        "message": "m",
+        "signature": "recon",
+        "policy_name": "review",
+        "src_ip": "192.0.2.10",
+        "src_mac": "02:00:00:00:00:10",
+        "src_name": "demo-pc",
+        "src_hostname": "demo-pc",
+        "src_vendor": "",
+        "src_vlan": 20,
+        "src_network": "demo",
+        "crowdsec_blocked": 0,
+        "risk_code": 0,
+        "risk_label": "INFO",
+        "flags_mask": 3,
+        "flags_csv": "multi_stage,tools:2",
+        "actionable": 0,
+        "raw_json": "{\"source_event_ids\": [\"demo:1\"]}"
+      }
+    ]
+  },
+  {
+    "tool_id": "cobrachicken",
+    "display_name": "Cobrachicken",
+    "version": "1.0.0",
+    "description": "x",
+    "metadata": {},
+    "events": [
+      {
+        "event_id": "cc:1",
+        "ts_ms": 1767225600000,
+        "kind": "edr_process",
+        "event_code": "cobrachicken_reverse_shell",
+        "severity": "CRITICAL",
+        "risk_label": "CRITICAL",
+        "risk_code": 4,
+        "actionable": 1,
+        "known_noise": 0,
+        "title": "CobraChicken CRITICAL: sh on demo-app",
+        "message": "m",
+        "src_ip": "demo-host",
+        "src_name": "demo-host",
+        "src_hostname": "demo-host",
+        "src_device": "container:demo-app",
+        "flags_csv": "reverse_shell",
+        "flags": "reverse_shell",
+        "raw_json": "{}"
+      }
+    ],
+    "heartbeat_ms": 1767225600000
+  },
+  {
+    "tool_id": "henhouse",
+    "display_name": "Henhouse",
+    "version": "1.0.0",
+    "description": "x",
+    "metadata": {},
+    "events": [
+      {
+        "id": "henhouse:1",
+        "ts_ms": 1767225600000,
+        "kind": "backup",
+        "event_key": "backup:demo",
+        "title": "t",
+        "message": "m",
+        "src_ip": "192.0.2.34",
+        "src_mac": "",
+        "src_name": "Server",
+        "src_hostname": "Server",
+        "src_device": "share:demo",
+        "dst_ip": "",
+        "risk_code": 2,
+        "risk_label": "MEDIUM",
+        "flags_mask": 0,
+        "flags_csv": "stale_backup",
+        "actionable": true,
+        "raw_json": "{}"
+      }
+    ]
+  },
+  {
+    "tool_id": "goosesentinel",
+    "display_name": "Goosesentinel",
+    "version": "1.0.0",
+    "description": "x",
+    "metadata": {},
+    "events": [
+      {
+        "id": "goosesentinel:1",
+        "ts_ms": 1767225600000,
+        "kind": "persistence",
+        "event_key": "cron_changed",
+        "title": "t",
+        "message": "m",
+        "src_ip": "192.0.2.34",
+        "src_mac": "",
+        "src_name": "Server",
+        "dst_ip": "",
+        "risk_code": 4,
+        "risk_label": "CRITICAL",
+        "flags_mask": 1,
+        "flags_csv": "persistence_tamper",
+        "actionable": 1,
+        "known_noise": 0,
+        "noise_reason": "",
+        "details": "{}"
+      }
+    ]
+  },
+  {
+    "tool_id": "pelicanbrief",
+    "display_name": "Pelicanbrief",
+    "version": "1.0.0",
+    "description": "x",
+    "metadata": {},
+    "events": [
+      {
+        "event_id": "pelicanbrief:2026-01-01",
+        "ts_ms": 1767225600000,
+        "kind": "brief",
+        "source_api": "pelicanbrief",
+        "source_tool": "pelicanbrief",
+        "event_code": "PELICANBRIEF_GREEN",
+        "severity": "INFO",
+        "risk_code": 0,
+        "risk_label": "INFO",
+        "actionable": 0,
+        "known_noise": 0,
+        "flags_mask": 0,
+        "flags_csv": "posture:A+,status:GREEN,driver:none",
+        "protocol": "report",
+        "title": "t",
+        "message": "m",
+        "raw_json": "{}"
+      }
+    ],
+    "source_tool": "pelicanbrief"
+  },
+  {
+    "tool_id": "goosesupply",
+    "display_name": "Goosesupply",
+    "version": "1.0.0",
+    "description": "x",
+    "metadata": {},
+    "events": [
+      {
+        "id": "goosesupply:trivy-summary:2026-01-01",
+        "ts_ms": 1767225600000,
+        "kind": "supply",
+        "event_key": "trivy_weekly_summary",
+        "title": "t",
+        "message": "m",
+        "src_ip": "",
+        "src_name": "Server",
+        "risk_code": 1,
+        "risk_label": "LOW",
+        "flags_mask": 0,
+        "flags_csv": "trivy_weekly_summary",
+        "actionable": 0,
+        "known_noise": 0,
+        "raw_json": "{}"
+      }
+    ]
+  },
+  {
+    "tool_id": "gooselane",
+    "display_name": "Gooselane",
+    "version": "1.0.0",
+    "description": "x",
+    "metadata": {},
+    "events": [
+      {
+        "id": "gooselane:1",
+        "ts_ms": 1767225600000,
+        "kind": "lan_pair",
+        "event_key": "GOOSELANE_UNUSUAL_PAIR",
+        "title": "t",
+        "message": "m",
+        "src_ip": "192.0.2.10",
+        "src_mac": "02:00:00:00:00:10",
+        "src_name": "demo-pc",
+        "src_vlan": 20,
+        "src_network": "demo",
+        "dst_ip": "192.0.2.20",
+        "dst_port": 445,
+        "proto": "TCP",
+        "risk_code": 1,
+        "risk_label": "LOW",
+        "flags_mask": 0,
+        "flags_csv": "gooselane_unusual_pair",
+        "actionable": 1,
+        "known_noise": 0,
+        "raw_json": "{}"
+      }
+    ],
+    "source_tool": "gooselane",
+    "status": "ONLINE"
+  },
+  {
+    "tool_id": "birdbrain",
+    "display_name": "BirdBrain",
+    "version": "1.0.0",
+    "events": [],
+    "meta": {
+      "hosts_profiled": 3
+    }
+  }
+]

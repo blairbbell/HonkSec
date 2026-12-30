@@ -261,9 +261,9 @@ Each of GooseWatch's own events has a sentence that says what happened. Click a 
 - buttons to show events from the same source, to the same target and port, or between the same two VLANs, and to create a suppression rule that is already filled in. Inbound internet events are keyed by the remote IP, because the MAC on that traffic belongs to the gateway;
 - the raw fields and log entry, under **Raw details**.
 
-The reasons, service category, and suggested action come from `honeypot-audit --explain`, so they cannot disagree with the risk level. `web/goosewatch_plain_english.py` only holds the wording. Plugin events keep their plugin's own description and flag names. A badge above the events says whether the verified scorer or the Python fallback is answering.
+The reasons, service category, and suggested action come from `honeypot-audit --explain`, so they cannot disagree with the risk level. `web/goosewatch_plain_english.py` only holds the wording. Plugin events keep their plugin's own description, flag names and score. If the plugin describes its flags ([how](../honksec_common/README.md#describe-a-plugin)), the badges and the drawer show those texts and say which plugin they come from. A badge above the events says whether the verified scorer or the Python fallback is answering.
 
-Install `goosewatch_explain.py` and `goosewatch_plain_english.py` in the same folder as `goosewatch-web.py`. Without them the dashboard still works, and shows the raw fields.
+Install `goosewatch_explain.py` and `goosewatch_plain_english.py` in the same folder as `goosewatch-web.py`. Without them the dashboard still works, and shows the raw fields. Plugin explanations and payload checks also need the [`honksec_common`](../honksec_common/README.md#using-it) folder.
 
 ### Triage controls
 
@@ -284,6 +284,8 @@ The event stream has a strip above it with actionable and total events for 24 ho
 | `GET /api/events` | Search and filter (`q`, `kind`, `risk`, `vlan`, `port`, `range`, `hide_noise`, `crowdsec_only`, `only`, `rollup`, `limit`, `offset`). `only` is a comma-separated list of `actionable`, `honeypot`, `cross_vlan`, `lateral_port`, `unknown_device`, `wan_inbound`, `port_sweep`, and `suppressed`; an event must match all of them. `src` (MAC or IP), `dst` (IP), and `dst_vlan` match exactly. `explain=1` adds an `explain` object with the plain-English text to each event (`null` for plugin events). `rollup=1` folds alerts into the GooseChain incident that lists them, if that incident matches the same filters and is at least as severe; `folded_count` says how many |
 | `GET /api/incidents` | Matching events grouped into bursts per source. Takes the filters of `/api/events`, `rollup`, `limit`, and `offset`. To list one incident's events, pass its `group`, `first_ms`, and `last_ms` to `/api/events` as `group`, `since`, and `until` |
 | `GET /api/event?id=` | One event with its explanation, and its source's history and suppression rules |
+| `POST /api/ingest` | Heartbeat and events from a plugin ([format](../README.md#goosewatch-commander-plugin-contract-post-apiingest)). The reply's `validation` field lists problems in the payload |
+| `GET /api/feeds` | Registered plugins with their status, counts and `metadata`. `contract` is the plugin's checked descriptor, or `null` |
 | `GET /api/attention` | Open HIGH/CRITICAL alerts grouped by device, with which tools agree and how the device compares with its normal (`range`, `source_tool`) |
 | `GET /api/scanners` | Top scanning devices and top probed ports |
 | `GET /api/suppressions` | List suppression rules |
