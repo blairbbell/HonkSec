@@ -131,17 +131,18 @@ The whole descriptor can be 32 KiB. An unusable part is left out and the rest is
 
 ### What GooseWatch does with bad data
 
-| Problem | No descriptor | `contract_version` 1 |
+| Problem | No descriptor, or one that is ignored | Descriptor with `contract_version` 1 |
 | --- | --- | --- |
 | Item is not an object, or has no id | Skipped | Skipped, and counted in `rejected` |
 | Number, `actionable` or `known_noise` can't be read | Whole payload refused (HTTP 400) | Field treated as not given; an unreadable `actionable` counts as 1 and `known_noise` as 0, so the event stays visible |
+| `risk_code` missing or empty | Stored with code 0, and as INFO unless a risk label was sent. Listed as a warning | The same |
 | `risk_code` can't be read | Whole payload refused | The number of `risk_label` or `severity`. If that is unusable too, HIGH, or the risk already stored for that event if it is higher |
 | `ts_ms`, port or VLAN out of range | Stored as sent | Treated as not given; for `ts_ms` that is the current time |
 | `risk_code` or `flags_mask` out of range | Nearest value | Nearest value |
 | Text that is not valid Unicode | Whole payload refused | The bad characters are replaced |
 | `risk_code` and `risk_label` disagree, long text, undescribed flag | Stored as sent | Stored as sent |
 
-Every problem is listed in the reply's `validation` field, with `error_count`, `warning_count`, `rejected`, and up to 50 `errors` and `warnings`. For payloads with a descriptor, errors are also written to GooseWatch's log. `contract_version` is `null` when none was declared, or when GooseWatch doesn't know that version; the payload is then handled as if it had no descriptor.
+Every problem is listed in the reply's `validation` field, with `error_count`, `warning_count`, `rejected`, and up to 50 `errors` and `warnings`. For payloads with a descriptor, errors are also written to GooseWatch's log. `contract_version` is `null` when there is no descriptor, or when it is ignored: GooseWatch doesn't know its version, its `tool_id` differs from the payload's, or it is larger than 32 KiB. The payload is then handled as if it had no descriptor.
 
 ### Check a payload file
 
