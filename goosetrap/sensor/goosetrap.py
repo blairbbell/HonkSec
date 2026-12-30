@@ -159,6 +159,48 @@ LOGIN_SUCCESS_CONTAINERS = frozenset(
     c.strip() for c in os.environ.get("GOOSETRAP_LOGIN_SUCCESS_CONTAINERS", "").split(",") if c.strip()
 )
 
+# The only settings that GooseWatch may show. Values of the sensitive ones never leave this
+# machine; they are listed so that the dashboard can say "configured", and so that they are
+# taken out of error texts.
+REPORTED_SETTINGS = (
+    {"name": "GOOSETRAP_WINDOW_MINUTES", "label": "Minutes of login attempts checked per run",
+     "value": WINDOW_MINUTES, "default": 15, "minimum": 1, "maximum": 1440},
+    {"name": "GOOSETRAP_WATCHED_CONTAINERS", "label": "Containers whose logs are checked", "sensitive": True},
+    {"name": "GOOSETRAP_GIT_CONTAINERS", "label": "Containers that are git services", "sensitive": True},
+    {"name": "GOOSETRAP_LOGIN_SUCCESS_CONTAINERS", "label": "Containers where any HTTP 200 is a login",
+     "sensitive": True},
+    {"name": "GOOSETRAP_REMOTE_SSH", "label": "SSH target of the server", "value": SERVER_SSH_TARGET, "sensitive": True},
+    {"name": "GOOSETRAP_INGEST_URL", "label": "GooseWatch address", "value": GOOSEWATCH_INGEST_URL, "sensitive": True},
+)
+
+
+def _load_run_report():
+    """
+    Return honksec_common's RunReport, which tells GooseWatch how a run went. Without that
+    package, return a stand-in whose methods do nothing, so the sensor works the same.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if os.path.isdir(os.path.join(root, "honksec_common")) and root not in sys.path:
+        sys.path.append(root)  # repository layout; a copy next to this file is found anyway
+    try:
+        from honksec_common.run_report import RunReport
+        return RunReport
+    except Exception:
+        class NoReport:
+            """Stands in for RunReport: every method accepts anything and returns an empty dict."""
+
+            def __init__(self, *_args, **_kwargs) -> None:
+                self.rows = 0
+
+            def __getattr__(self, _name):
+                return lambda *_args, **_kwargs: {}
+
+        return NoReport
+
+
+RunReport = _load_run_report()
+RUN = RunReport(TOOL_ID, engine="rattle", settings=REPORTED_SETTINGS)  # replaced at the start of each run
+
 # Synthetic decoy file templates — clearly synthetic non-functional markers
 # designed to never trip secret scanners while serving as realistic tripwires.
 DECOY_FILES: dict[str, str] = {
@@ -662,9 +704,11 @@ done
             timeout=30,
         )
     except Exception:
+        RUN.problem("the server's login logs could not be read")
         return stats
 
     if proc.returncode != 0:
+        RUN.problem("the server's login logs could not be read")
         return stats
 
     now_dt = datetime.now()
@@ -1043,7 +1087,18 @@ def push_to_goosewatch(
 # Main
 # ---------------------------------------------------------------------------
 def main() -> int:
-    """Entry point: check decoys (stat-only), scan 15m auth logs, classify via Rattle, ingest."""
+    """Entry point: run one cycle and report how it went. An error still ends the program."""
+    global RUN
+    RUN = RunReport(TOOL_ID, engine="rattle", settings=REPORTED_SETTINGS)
+    try:
+        return run_cycle()
+    except Exception as exc:
+        RUN.failed(exc, lambda metadata: push_to_goosewatch([], metadata))
+        raise
+
+
+def run_cycle() -> int:
+    """Check decoys (stat-only), scan 15m auth logs, classify via Rattle, ingest."""
     now_ms = int(time.time() * 1000)
     state = load_state()
     prev_decoys: dict[str, dict[str, Any]] = state.get("decoys") or {}
@@ -1051,6 +1106,9 @@ def main() -> int:
 
     local_decoys = ensure_and_stat_local_decoys(prev_decoys, is_first_run)
     server_decoys, server_reachable = stat_remote_decoys(prev_decoys, is_first_run)
+
+    if not server_reachable:
+        RUN.problem("the server could not be reached, so its decoys and login logs were not checked")
 
     curr_decoys: dict[str, dict[str, Any]] = {}
     curr_decoys.update(local_decoys)
@@ -1075,6 +1133,10 @@ def main() -> int:
     save_baseline(state, baseline, now_ms)
 
     verdicts = classify_via_rattle(candidates) if candidates else {}
+    RUN.rows = len(candidates)
+    unjudged = sum(c["id"] not in verdicts for c in candidates)
+    if unjudged:
+        RUN.problem(f"the scorer gave no verdict for {unjudged} finding(s), so they were not sent")
 
     ingest_events: list[dict[str, Any]] = []
     for c in candidates:
@@ -1133,12 +1195,13 @@ def main() -> int:
         "events_emitted": len(ingest_events),
     }
 
-    resp = push_to_goosewatch(ingest_events, metadata)
+    resp = push_to_goosewatch(ingest_events, {**metadata, **RUN.metadata()})
     # The alerts are in GooseWatch: adopt the tripped decoys' new state so they alert once.
     delivered = {tripped[e["id"]] for e in ingest_events if e["id"] in tripped}
     if delivered:
         baseline.update((key, curr_decoys[key]) for key in delivered)
         save_baseline(state, baseline, now_ms)
+    RUN.record()
     print(
         f"[goosetrap] ok: local_decoys={metadata['local_decoys_armed']} "
         f"server_decoys={metadata['server_decoys_armed']} "

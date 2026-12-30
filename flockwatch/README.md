@@ -39,3 +39,7 @@ bazel build //:flockwatch-audit
 ```bash
 flockwatch-audit --audit --summary < telemetry.tsv
 ```
+
+## Health reports
+
+Each run tells GooseWatch how it went (worked, partly worked, or failed), how long it took, and which non-sensitive settings are in use. It also records this in the local health database (`HONKSEC_HEALTH_DB`). This needs the `honksec_common` folder; without it the sensor works as before and sends only its heartbeat. Update GooseWatch before this sensor. See [Plugin health and settings](../goosewatch/README.md#plugin-health-and-settings).

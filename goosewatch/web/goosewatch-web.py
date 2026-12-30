@@ -21,6 +21,7 @@ Outputs:
   - HTTP server listening strictly on LAN IP (192.0.2.33:8095):
       GET  /                       Self-contained cyberpunk/retrowave SPA
       GET  /api/summary            KPI counts, sync status, Greenbone/CrowdSec pills
+      GET  /api/feeds              Plugins: last heartbeat, health, latest run, settings, 7-day activity
       GET  /api/attention          Open HIGH/CRITICAL alerts by device, compared with its normal
       GET  /api/telemetry          Compact 24h/7d counts, busiest sources & ports, last collector poll
       GET  /api/events             FTS5 full-text search & multi-filter event query
@@ -75,6 +76,13 @@ try:
 except ImportError as _exc:
     goosewatch_explain = goosewatch_plain_english = None  # type: ignore[assignment]
     print(f"[goosewatch] plain-English explanations are off: {_exc}", file=sys.stderr, flush=True)
+# Also optional: says whether each plugin's last run worked. Without it, the plugin cards only
+# know how recent the heartbeat is.
+try:
+    import goosewatch_plugin_health
+except ImportError as _exc:
+    goosewatch_plugin_health = None  # type: ignore[assignment]
+    print(f"[goosewatch] plugin health details are off: {_exc}", file=sys.stderr, flush=True)
 
 # Checks what plugins send and reads their own explanations. The honksec_common folder is next to
 # this file, or one or two folders up, as in the repository. Without it plugins work as before.
@@ -106,6 +114,12 @@ HALF_HOUR_FEED_ONLINE_WINDOW_MS = 45 * 60 * 1000  # 45 minutes freshness window 
 HALF_HOUR_SCHEDULE_TOOLS = {"birdbrain"}
 FIFTEEN_MIN_FEED_ONLINE_WINDOW_MS = 20 * 60 * 1000  # 20 minutes freshness window for 15-min sensors
 FIFTEEN_MIN_SCHEDULE_TOOLS = {"gooseeggs", "henhouse", "gooseverify", "goosesupply", "gooseedge"}
+# The same windows by tool id. Every other plugin gets FEED_ONLINE_WINDOW_MS.
+FEED_WINDOWS_MS = {
+    **dict.fromkeys(DAILY_SCHEDULE_TOOLS, DAILY_FEED_ONLINE_WINDOW_MS),
+    **dict.fromkeys(HALF_HOUR_SCHEDULE_TOOLS, HALF_HOUR_FEED_ONLINE_WINDOW_MS),
+    **dict.fromkeys(FIFTEEN_MIN_SCHEDULE_TOOLS, FIFTEEN_MIN_FEED_ONLINE_WINDOW_MS),
+}
 TOOL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
 
@@ -1243,6 +1257,21 @@ TELEMETRY_BUCKET_MS = 6 * 3600 * 1000
 TELEMETRY_BUCKETS = 28  # 28 x 6 hours = 7 days; the newest 4 are the last 24 hours
 
 
+def feed_activity(conn: sqlite3.Connection, now_ms: int) -> dict[str, list[int]]:
+    """Events per tool in each 6-hour step of the last 7 days, oldest first. One query on a covering index."""
+    activity: dict[str, list[int]] = {}
+    for tool, age, hits in conn.execute(
+        """
+        SELECT source_tool, MAX(0, ? - ts_ms) / ? AS age, COUNT(*)
+        FROM events WHERE +ts_ms > ? GROUP BY source_tool, age
+        """,
+        (now_ms, TELEMETRY_BUCKET_MS, now_ms - TELEMETRY_BUCKETS * TELEMETRY_BUCKET_MS),
+    ):
+        steps = activity.setdefault(tool, [0] * TELEMETRY_BUCKETS)
+        steps[TELEMETRY_BUCKETS - 1 - int(age)] = int(hits)
+    return activity
+
+
 def build_telemetry(conn: sqlite3.Connection, source_tool: str = "all") -> dict[str, Any]:
     """
     Numbers for the strip above the event stream: total and actionable events for 24h and
@@ -2051,6 +2080,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap; /* a long name puts the state on its own line */
     gap: 8px;
     margin-bottom: 5px;
   }
@@ -2111,6 +2141,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     color: #e8f7ff;
   }
   .feed-status {
+    flex-shrink: 0;
     display: inline-flex;
     align-items: center;
     gap: 5px;
@@ -2122,6 +2153,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .feed-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
   .feed-dot.online { background: #39ff14; box-shadow: 0 0 8px #39ff14; }
   .feed-dot.stale  { background: #ffb800; box-shadow: 0 0 8px #ffb800; }
+  .feed-dot.degraded { background: #ff8a3d; box-shadow: 0 0 8px #ff8a3d; }
+  .feed-dot.error  { background: #ff3b5c; box-shadow: 0 0 8px #ff3b5c; }
+  .feed-dot.unknown { background: transparent; border: 2px solid #9ba8d6; }
   .feed-stats {
     display: flex;
     align-items: baseline;
@@ -2132,6 +2166,27 @@ INDEX_HTML = r"""<!DOCTYPE html>
     margin-bottom: 4px;
   }
   .feed-desc { font-size: 0.72rem; color: #9ba8d6; line-height: 1.3; margin-bottom: 4px; }
+  .feed-why  { font-size: 0.72rem; color: #ffd27a; line-height: 1.3; margin-bottom: 4px; }
+  .feed-details-btn { margin-top: 6px; padding: 3px 10px; font-size: 0.7rem; }
+  /* Details of one plugin, below the cards */
+  .feed-details { margin-top: 12px; padding: 12px 14px; border: 1px solid rgba(0, 240, 255, 0.35); border-radius: 10px; background: rgba(10, 8, 30, 0.6); overflow-wrap: anywhere; }
+  .feed-details-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .feed-details h3 { margin: 14px 0 6px; }
+  .feed-details h2:focus { outline: none; }
+  .feed-details h2 { scroll-margin-top: 110px; } /* room for the sticky tabs */
+  .feed-spark { max-width: 260px; }
+  .feed-set-wrap { overflow-x: auto; }
+  .feed-set-wrap input, .feed-set-wrap select { width: 120px; }
+  .feed-set-bad { color: #ff8a9b; font-size: 0.75rem; }
+  .feed-lines { width: 100%; min-height: 64px; margin-top: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #e8f7ff; background: rgba(10, 8, 30, 0.8); border: 1px solid rgba(0, 240, 255, 0.35); border-radius: 8px; }
+  @media (max-width: 700px) {
+    /* One block per setting instead of a table that needs sideways scrolling. */
+    .feed-set-wrap table, .feed-set-wrap tbody, .feed-set-wrap tr, .feed-set-wrap td { display: block; }
+    .feed-set-wrap thead { display: none; }
+    .feed-set-wrap tr { padding: 8px 0; border-bottom: 1px solid rgba(0, 240, 255, 0.2); }
+    .feed-set-wrap td { padding: 2px 0; border: 0; }
+    .feed-set-wrap td[data-label]::before { content: attr(data-label) ": "; color: #9ba8d6; font-family: inherit; }
+  }
   .feed-hb   { font-size: 0.68rem; color: #7d89b8; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .b-TOOL-unifi {
     background: rgba(255, 42, 133, 0.16);
@@ -2790,6 +2845,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .skip-link { position: fixed; top: -80px; left: 12px; z-index: 10000; padding: 10px 16px; border-radius: 8px; background: var(--cyan); color: #090514; font-weight: 700; }
   .skip-link:focus { top: 12px; }
   #gw-main { scroll-margin-top: 80px; outline: none; }
+  #event-stream-panel { scroll-margin-top: 80px; outline: none; }
 
   .gw-state { font-size: 12px; line-height: 1.5; color: var(--text-dim); overflow-wrap: anywhere; }
   .gw-state strong { color: var(--text-main); }
@@ -3391,6 +3447,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
   <div class="feeds-grid" id="module-feeds-strip">
     <div class="dim">Loading connected HonkSec tool feeds...</div>
+  </div>
+  <!-- Filled by renderFeedDetails(). Two parts, so that a refresh does not clear the settings preview. -->
+  <div class="feed-details" id="feed-details" role="region" aria-labelledby="feed-details-title" hidden>
+    <div class="feed-details-head">
+      <h2 id="feed-details-title" tabindex="-1">Plugin</h2>
+      <button type="button" class="secondary" aria-label="Close plugin details" data-gw-action="feed-close">&times;</button>
+    </div>
+    <div id="feed-facts"></div>
+    <div id="feed-settings"></div>
   </div>
 </section>
 
@@ -4805,6 +4870,10 @@ document.addEventListener("keydown", function (e) {
     hideTip();
     if (document.getElementById("dossier-backdrop").classList.contains("open")) closeDossierDrawer();
     else if (escapeMenu(t)) return;
+    else if (t.closest("#feed-details")) {   // one step back: from a field to the panel, then close it
+      if (typing) focusOn(document.getElementById("feed-details-title"));
+      else closeFeedDetails();
+    }
     else if (typing) t.blur();
     else if (expandedEventId) closeEventDrawer();
     else if (security) { selectEventRow(null); if (document.activeElement) document.activeElement.blur(); }
@@ -4877,6 +4946,16 @@ document.addEventListener("click", function (e) {
   if (action === "feed-card") {
     if (d.gwView) switchView(d.gwView);
     else selectTool(d.toolId || "");
+  } else if (action === "feed-details") {
+    openFeedDetails(d.gwValue || "");
+  } else if (action === "feed-close") {
+    closeFeedDetails();
+  } else if (action === "feed-events") {
+    showFeedEvents(openFeedId, d.gwValue || "");
+  } else if (action === "feed-preview") {
+    previewSettings();
+  } else if (action === "feed-copy") {
+    copySettingLines();
   } else if (action === "filter-source") {
     filterBySource(d.gwValue || "");
   } else if (action === "toggle-incident") {
@@ -5246,11 +5325,222 @@ function toolBadgeHtml(toolId) {
   return '<span class="badge ' + cls + '">' + esc(t.toUpperCase()) + '</span>';
 }
 
+// ---------------------------------------------------------------------------
+// Plugin health: card states, the details panel, and the settings preview
+// ---------------------------------------------------------------------------
+let feedList = [];            // feeds of the last GET /api/feeds
+let feedReply = {};           // fields for all plugins: health_engine, health_db
+let openFeedId = "";          // plugin shown in the details panel
+let shownSettings = "";       // settings the preview form was built from, as JSON
+const FEED_STATES = { ONLINE: "online", DEGRADED: "degraded", ERROR: "error", STALE: "stale", UNKNOWN: "unknown" };
+const RUN_STATUS_TEXT = { ok: "Worked", degraded: "Finished, but a part did not work", error: "Failed" };
+const RUN_ENGINE_TEXT = { rattle: "Verified Rattle scorer", fallback: "Fallback (the Rattle scorer was not used)", python: "Python (this plugin has no Rattle scorer)" };
+const RUN_SOURCE_TEXT = { goosewatch: "sent by the plugin", local: "the health database on this machine" };
+const SETTING_SOURCE_TEXT = { default: "default", environment: "environment variable", flag: "command-line flag" };
+
+/** A plugin's state. Without the health helper on the server, only the heartbeat's status is known. */
+function feedState(f) {
+  const s = f.health_state || f.status;
+  return FEED_STATES[s] ? s : "UNKNOWN";
+}
+
+/** Write a run's duration, for example "850 ms" or "12.4 s". */
+function runTimeText(ms) {
+  if (ms == null) return "not reported";
+  return ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(1) + " s";
+}
+
+function openFeedDetails(toolId) {
+  if (openFeedId === toolId) { closeFeedDetails(); return; }
+  openFeedId = toolId;
+  shownSettings = "";
+  renderFeedDetails();
+  const title = document.getElementById("feed-details-title");
+  title.scrollIntoView({ block: "nearest" });
+  title.focus({ preventScroll: true });
+}
+
+function closeFeedDetails() {
+  const was = openFeedId;
+  openFeedId = "";
+  renderFeedDetails();
+  const btn = feedDetailsButton(was);
+  if (btn) btn.focus({ preventScroll: true });
+}
+
+/** The details button on a plugin's card. */
+function feedDetailsButton(toolId) {
+  return [...document.querySelectorAll('[data-gw-action="feed-details"]')].find(b => b.dataset.gwValue === toolId);
+}
+
+/** Fill the details panel. Runs after every refresh, so it leaves the settings form alone unless the settings changed. */
+function renderFeedDetails() {
+  const f = feedList.find(x => x.tool_id === openFeedId);
+  const panel = document.getElementById("feed-details");
+  document.querySelectorAll('[data-gw-action="feed-details"]').forEach(b => b.setAttribute("aria-expanded", String(!!f && b.dataset.gwValue === openFeedId)));
+  panel.hidden = !f;
+  if (!f) { shownSettings = ""; return; }
+  document.getElementById("feed-details-title").textContent = f.display_name || f.tool_id;
+  const panelState = GW_PANELS.feeds;
+  setHtml(document.getElementById("feed-facts"), (panelState.error
+    ? stateHtml("stale", "The module feeds could not be refreshed. These details are from " + clockText(panelState.updated) + ".", "feeds") : "")
+    + feedFactsHtml(f, feedReply));
+  const settings = JSON.stringify([f.tool_id, f.plugin_settings || []]);
+  if (settings !== shownSettings) {
+    shownSettings = settings;
+    setHtml(document.getElementById("feed-settings"), feedSettingsHtml(f.plugin_settings || []));
+  }
+}
+
+/** Health, latest run, activity and links of one plugin. */
+function feedFactsHtml(f, reply) {
+  const state = feedState(f), run = f.last_run || {};
+  const count = v => v == null ? "not reported" : Number(v).toLocaleString();
+  let html = '<p><span class="feed-status"><span class="feed-dot ' + FEED_STATES[state] + '"></span><strong>' + state + '</strong></span> ' + esc(f.health_reason || "") + '</p>'
+    + (f.health_next_step ? '<div class="ev-check"><strong>What to do</strong><div>' + esc(f.health_next_step) + '</div></div>' : '');
+  if (run.error) html += '<h3>' + (run.status === "error" ? "Latest error" : "What did not work") + (run.is_current ? '' : ' (from an older run)') + '</h3><div class="mono">' + esc(run.error) + '</div>';
+  const facts = [
+    ["Tool ID", f.tool_id], ["Version", f.version || "not reported"], ["Description", f.description || "none"],
+    ["Last heartbeat", f.last_heartbeat_ms ? f.last_heartbeat_local : "never"],
+    ["Last successful run", run.last_ok_local || "not reported"],
+    ["Last event", f.last_event_ms ? f.last_event_local : "none stored"],
+    ["Latest run", run.status ? RUN_STATUS_TEXT[run.status] + ", " + run.reported_local : "result not reported"],
+    ["Reported by", RUN_SOURCE_TEXT[f.health_source] || (f.last_heartbeat_ms ? "heartbeat only" : "nothing yet")],
+    ["Run duration", runTimeText(run.duration_ms)], ["Rows processed", count(run.rows_processed)],
+    ["Scoring engine", RUN_ENGINE_TEXT[run.engine] || "not reported"],
+    ["Runs every", f.declared_interval_sec ? durationText(f.declared_interval_sec * 1000) + " (declared by the plugin)" : "not declared, so GooseWatch's own limit applies"],
+    ["Late after", f.allowed_age_sec ? durationText(f.allowed_age_sec * 1000) + " without a report" : "not known"],
+  ];
+  html += '<h3>Details</h3><dl class="ev-facts">' + facts.map(x => '<dt>' + x[0] + '</dt><dd>' + esc(x[1]) + '</dd>').join("") + '</dl>';
+  if (reply.health_db && reply.health_db.status === "unreadable") html += '<p class="dim">The health database on this machine could not be read: ' + esc(reply.health_db.detail) + '.</p>';
+  if (Array.isArray(f.activity_7d)) {
+    const total = f.activity_7d.reduce((a, b) => a + b, 0);
+    html += '<h3>Events in the last 7 days</h3><div class="feed-spark">' + renderSparklineSvg(f.activity_7d, "#00f0ff", 0) + '</div>'
+      + '<div class="dim">' + total.toLocaleString() + ' events, at most ' + Math.max(0, ...f.activity_7d).toLocaleString() + ' in 6 hours. Oldest on the left. Counts events in the live database only.</div>';
+  }
+  const link = (what, text) => '<button type="button" class="secondary" data-gw-action="feed-events" data-gw-value="' + what + '">' + text + '</button>';
+  return html + '<h3>Show in the event stream</h3><div class="ev-actions">' + link("recent", "Recent events") + link("actionable", "Actionable events") + link("incidents", "Current incidents (24h)") + '</div>';
+}
+
+/** The read-only settings table with a field per setting to try another value. */
+function feedSettingsHtml(settings) {
+  let html = '<h3>Settings (read-only)</h3>';
+  if (!settings.length) return html + '<div class="dim">This plugin does not report its settings.</div>';
+  const show = v => typeof v === "boolean" ? (v ? "on" : "off") : String(v);
+  const rows = settings.map((s, i) => {
+    const name = '<td><div class="mono">' + esc(s.name) + '</div><div class="dim">' + esc(s.label) + '</div></td>';
+    if (s.sensitive) return '<tr>' + name + '<td>' + (s.configured ? "configured" : "not configured") + '</td><td colspan="3" class="dim">The value is private and is never sent here.</td></tr>';
+    const label = ' id="feed-set-' + i + '" data-setting="' + i + '" aria-label="Try a value for ' + esc(s.name) + '" aria-describedby="feed-bad-' + i + '"';
+    const words = s.kind === "choice" ? s.choices : (s.kind === "bool" ? ["1", "0"] : null);
+    const now = settingText(s.value);
+    const field = words
+      ? '<select' + label + '>' + words.map(w => '<option value="' + esc(w) + '"' + (w === now ? " selected" : "") + '>' + esc(s.kind === "bool" ? show(w === "1") : w) + '</option>').join("") + '</select>'
+      : '<input type="text" inputmode="decimal" maxlength="20"' + label + ' value="' + esc(now) + '">';
+    const range = [s.minimum != null ? "from " + s.minimum : "", s.maximum != null ? "to " + s.maximum : ""].filter(Boolean).join(" ");
+    return '<tr>' + name + '<td class="mono" data-label="In use">' + esc(show(s.value)) + '</td><td class="mono" data-label="Default">' + esc(show(s.default)) + '</td><td data-label="Comes from">' + esc(SETTING_SOURCE_TEXT[s.source] || "not reported") + '</td>'
+      + '<td data-label="Try a value">' + field + '<div class="dim">' + esc(range) + '</div><div class="feed-set-bad" id="feed-bad-' + i + '"></div></td></tr>';
+  }).join("");
+  return html + '<div class="feed-set-wrap"><table><thead><tr><th scope="col">Setting</th><th scope="col">In use</th><th scope="col">Default</th><th scope="col">Comes from</th><th scope="col">Try a value</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+    + (settings.every(s => s.sensitive) ? '' : '<div class="ev-actions" style="margin-top:8px"><button type="button" data-gw-action="feed-preview">Preview changes</button></div>'
+    + '<div class="dim">A preview only: it stays in this page and changes nothing. To use new values, add the lines to the environment of the plugin yourself.</div>')
+    + '<div id="feed-preview" role="status"></div>';
+}
+
+/** Write a setting's value the way it goes in an environment variable. */
+function settingText(value) {
+  return typeof value === "boolean" ? (value ? "1" : "0") : String(value);
+}
+
+/** Check one typed value against its setting. Returns {error} or {text}. */
+function checkSetting(s, typed) {
+  const text = String(typed).trim();
+  if (s.kind === "choice") return s.choices.includes(text) ? { text } : { error: "Choose one of the listed values." };
+  if (s.kind === "bool") return text === "1" || text === "0" ? { text } : { error: "Choose on or off." };
+  if (!(s.kind === "int" ? /^-?\d{1,15}$/ : /^-?\d{1,15}(\.\d{1,9})?$/).test(text)) return { error: s.kind === "int" ? "Enter a whole number." : "Enter a number." };
+  const n = Number(text);
+  if (s.minimum != null && n < s.minimum) return { error: "The lowest value is " + s.minimum + "." };
+  if (s.maximum != null && n > s.maximum) return { error: "The highest value is " + s.maximum + "." };
+  return { text: String(n) };
+}
+
+/** Compare typed values, by position, with the settings in use. Returns {errors, changes, lines}. */
+function settingChanges(settings, typed) {
+  const out = { errors: {}, changes: [], lines: [] };
+  settings.forEach((s, i) => {
+    if (s.sensitive || typed[i] === undefined) return;
+    // Leaving a field alone is always fine, even if the value in use is outside the limits.
+    if (String(typed[i]).trim() === settingText(s.value)) return;
+    const checked = checkSetting(s, typed[i]);
+    if (checked.error) { out.errors[i] = checked.error; return; }
+    if (checked.text === settingText(s.value)) return;
+    out.changes.push(s.name + ": " + settingText(s.value) + " to " + checked.text + (checked.text === settingText(s.default) ? " (the default)" : ""));
+    out.lines.push(s.name + "=" + checked.text);
+  });
+  return out;
+}
+
+/** Show what the typed values would change. Nothing is sent to the server. */
+function previewSettings() {
+  const settings = JSON.parse(shownSettings || "[0,[]]")[1], typed = {};
+  document.querySelectorAll("#feed-settings [data-setting]").forEach(el => { typed[el.dataset.setting] = el.value; });
+  const result = settingChanges(settings, typed);
+  for (const i in typed) {
+    const bad = result.errors[i] || "";
+    document.getElementById("feed-bad-" + i).textContent = bad;
+    document.getElementById("feed-set-" + i).setAttribute("aria-invalid", String(!!bad));
+  }
+  const wrong = Object.keys(result.errors).length;
+  if (wrong) document.getElementById("feed-set-" + Object.keys(result.errors)[0]).focus();
+  document.getElementById("feed-preview").innerHTML = wrong
+    ? '<p class="feed-set-bad">' + (wrong === 1 ? "1 value needs" : wrong + " values need") + ' a correction, marked in the table.</p>'
+    : (!result.lines.length ? '<p class="dim">No changes: these are the values in use.</p>'
+      : '<h3>What would change</h3><ul>' + result.changes.map(c => '<li class="mono">' + esc(c) + '</li>').join("") + '</ul>'
+        + '<label for="feed-lines">Environment lines to add yourself</label><textarea class="feed-lines" id="feed-lines" readonly>' + esc(result.lines.join("\n")) + '</textarea>'
+        + '<div class="ev-actions"><button type="button" class="secondary" data-gw-action="feed-copy">Copy lines</button> <span class="dim" id="feed-copied"></span></div>');
+}
+
+/** Copy the previewed lines. Browsers only offer the clipboard on HTTPS or localhost, so select the text otherwise. */
+async function copySettingLines() {
+  const box = document.getElementById("feed-lines"), note = document.getElementById("feed-copied");
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(box.value);
+    copied = true;
+  } catch (e) {
+    box.focus();
+    box.select();
+    try { copied = document.execCommand("copy"); } catch (e2) { /* the text stays selected */ }
+  }
+  note.textContent = copied ? "Copied." : "Press Ctrl+C or Cmd+C to copy the selected lines.";
+}
+
+/** Show one plugin's events: "recent" (all of 7 days), "actionable", or "incidents" of the last 24 hours. */
+function showFeedEvents(toolId, what) {
+  activeTool = toolId || "all";
+  document.getElementById("f-tool").value = activeTool;
+  for (const [, id, dflt] of URL_FIELDS) document.getElementById(id).value = dflt;
+  for (const [, id, dflt] of URL_CHECKS) document.getElementById(id).checked = dflt;
+  // "Recent" is every event, so that the number matches the sparkline.
+  if (what === "recent") document.getElementById("f-hide-noise").checked = false;
+  if (what === "incidents") document.getElementById("f-range").value = "24h";
+  clearChips();
+  if (what === "actionable") activeChips.add("actionable");
+  incidentView = what === "incidents";
+  openIncident = null;
+  showChipState();
+  renderFeedActiveState();
+  loadAll();
+  const panel = document.getElementById("event-stream-panel");
+  focusOn(panel);   // the button that was used is off the screen now
+  panel.scrollIntoView({ block: "start" });
+}
+
 async function loadFeeds() {
   const ok = await loadPanel("feeds", () => apiGet("/api/feeds"), renderFeeds, {
     failed: () => { document.getElementById("chain-callout-sub").textContent = "Unavailable: the module feeds could not be loaded."; },
   });
   if (!ok) renderAttention();   // it warns that silent modules cannot be ruled out
+  renderFeedDetails();
   return ok;
 }
 
@@ -5267,8 +5557,11 @@ function renderFeeds(d) {
   }
   const totalEvents = feeds.reduce((acc, f) => acc + Number(f.event_count || 0), 0);
   const totalAct = feeds.reduce((acc, f) => acc + Number(f.actionable_count || 0), 0);
-  const onlineCount = feeds.filter(f => f.status === "ONLINE").length;
-  attStaleFeeds = feeds.filter(f => f.status !== "ONLINE").map(f => f.display_name || f.tool_id);
+  const onlineCount = feeds.filter(f => feedState(f) === "ONLINE").length;
+  feedList = feeds;
+  feedReply = d;
+  // An unreadable health database also gives UNKNOWN, but such a plugin does report.
+  attStaleFeeds = feeds.filter(f => ["STALE", "ERROR"].includes(feedState(f)) || (feedState(f) === "UNKNOWN" && f.status !== "ONLINE")).map(f => f.display_name || f.tool_id);
   renderAttention();
   const chainFeed = feeds.find(f => f.tool_id === "goosechain");
   const chainSub = document.getElementById("chain-callout-sub");
@@ -5280,7 +5573,7 @@ function renderFeeds(d) {
         + Number(chainFeed.actionable_count || 0).toLocaleString()
         + " actionable (CRITICAL/HIGH) · "
         + Number(m.entities_evaluated || 0).toLocaleString()
-        + " entities evaluated · status: " + (chainFeed.status || "ONLINE");
+        + " entities evaluated · status: " + feedState(chainFeed);
     } else {
       chainSub.textContent = "GooseChain feed initializing...";
     }
@@ -5301,7 +5594,7 @@ function renderFeeds(d) {
     + '</div>';
 
   for (const f of feeds) {
-    const isOnline = f.status === "ONLINE";
+    const state = feedState(f);
     const isAct = activeTool === f.tool_id;
     // PelicanBrief card opens the PelicanBrief Archive tab; other cards filter the timeline.
     const tidLow = String(f.tool_id || "").toLowerCase();
@@ -5311,12 +5604,14 @@ function renderFeeds(d) {
     html += '<div class="feed-card' + (isAct ? " active" : "") + (isPb ? " pb-link" : "") + '" data-tool-id="' + esc(f.tool_id) + '" data-gw-action="feed-card"' + cardAction + '>'
       + '<div class="feed-head">'
       + '<span class="feed-title-wrap">' + gwIconTag(tidLow, "feed-icon") + '<button type="button" class="feed-name text-btn"' + (isPb || isBb ? '' : ' aria-pressed="' + isAct + '"') + '>' + esc(f.display_name || f.tool_id) + (f.version ? ' <span class="dim">v' + esc(f.version) + '</span>' : '') + '</button></span>'
-      + '<span class="feed-status"><span class="feed-dot ' + (isOnline ? "online" : "stale") + '"></span>' + esc(f.status) + '</span>'
+      + '<span class="feed-status"><span class="feed-dot ' + FEED_STATES[state] + '"></span>' + state + '</span>'
       + '</div>'
       + '<div class="feed-stats"><span>' + Number(f.event_count || 0).toLocaleString() + ' events</span><span class="dim">' + Number(f.actionable_count || 0).toLocaleString() + ' actionable</span></div>'
       + '<div class="feed-desc">' + esc(f.description || "HonkSec plugin module") + '</div>'
+      + (state !== "ONLINE" && f.health_reason ? '<div class="feed-why">' + esc(f.health_reason) + '</div>' : '')
       + '<div class="feed-hb">Heartbeat: ' + esc(f.last_heartbeat_local || "never") + '</div>'
       + (isPb ? '<div class="feed-open-hint">Tap to open the PelicanBrief Archive &rsaquo;</div>' : (isBb ? '<div class="feed-open-hint">Tap to open BirdBrain Baselines &rsaquo;</div>' : ''))
+      + '<button type="button" class="secondary feed-details-btn" data-gw-action="feed-details" data-gw-value="' + esc(f.tool_id) + '" aria-expanded="false" aria-controls="feed-details" aria-label="Details of ' + esc(f.display_name || f.tool_id) + '">Details</button>'
       + '</div>';
   }
   setHtml(strip, html + (feeds.length ? "" : stateHtml("empty", "No module has reported. Each one registers itself with its first heartbeat.")));
@@ -9058,7 +9353,8 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
 
     def handle_feeds(self) -> None:
         '''
-        Return all registered HonkSec module feeds with live ONLINE/STALE status.
+        Return all registered HonkSec module feeds. `status` is ONLINE or STALE and depends on
+        the heartbeat alone; the health_* fields also know whether the last run worked.
         "contract" is the checked descriptor in which a plugin explains its flags, or null.
         '''
         conn = get_db()
@@ -9085,11 +9381,7 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                 tid = r["tool_id"]
                 seen.add(tid)
                 hb_ms = int(r["last_heartbeat_ms"] or 0)
-                window_ms = (
-                    DAILY_FEED_ONLINE_WINDOW_MS if tid in DAILY_SCHEDULE_TOOLS
-                    else (HALF_HOUR_FEED_ONLINE_WINDOW_MS if tid in HALF_HOUR_SCHEDULE_TOOLS
-                          else (FIFTEEN_MIN_FEED_ONLINE_WINDOW_MS if tid in FIFTEEN_MIN_SCHEDULE_TOOLS else FEED_ONLINE_WINDOW_MS))
-                )
+                window_ms = FEED_WINDOWS_MS.get(tid, FEED_ONLINE_WINDOW_MS)
                 is_online = hb_ms > 0 and (now_ms - hb_ms) <= window_ms
                 cnt, act_cnt, max_ts = live_counts.get(tid, (int(r["event_count"] or 0), int(r["actionable_count"] or 0), int(r["last_event_ms"] or 0)))
                 try:
@@ -9128,10 +9420,18 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                         "metadata": {},
                         "contract": None,
                     })
+            health = {}
+            if goosewatch_plugin_health is not None:
+                health = goosewatch_plugin_health.describe_feeds(
+                    feeds, FEED_WINDOWS_MS, FEED_ONLINE_WINDOW_MS, now_ms, format_ts_local)
+            activity = feed_activity(conn, now_ms)
+            for feed in feeds:
+                feed["activity_7d"] = activity.get(feed["tool_id"], [0] * TELEMETRY_BUCKETS)
             self.send_json({
                 "commander": "GooseWatch",
                 "toolkit": "HonkSec",
                 "feeds": feeds,
+                **health,
             })
         finally:
             conn.close()
@@ -9353,6 +9653,16 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                     ''',
                     (tool_id,),
                 ).fetchone()
+                heartbeat_ms = now_ms
+                if goosewatch_plugin_health is None:
+                    # Nothing here can check these two, so they are not stored.
+                    metadata = {k: v for k, v in metadata.items() if k not in ("run_summary", "plugin_settings")}
+                else:
+                    stored = conn.execute("SELECT metadata_json FROM tool_feeds WHERE tool_id = ?", (tool_id,)).fetchone()
+                    metadata, is_heartbeat = goosewatch_plugin_health.prepare_metadata(
+                        metadata, stored[0] if stored else None, now_ms)
+                    # A plugin that reports a failed run keeps the time of its last completed one.
+                    heartbeat_ms = now_ms if is_heartbeat else 0
                 conn.execute(
                     '''
                     INSERT INTO tool_feeds (
@@ -9364,7 +9674,8 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                         display_name = excluded.display_name,
                         version = excluded.version,
                         description = excluded.description,
-                        last_heartbeat_ms = excluded.last_heartbeat_ms,
+                        last_heartbeat_ms = CASE WHEN excluded.last_heartbeat_ms > 0
+                            THEN excluded.last_heartbeat_ms ELSE tool_feeds.last_heartbeat_ms END,
                         last_event_ms = excluded.last_event_ms,
                         status = 'ONLINE',
                         event_count = excluded.event_count,
@@ -9373,7 +9684,7 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                     ''',
                     (
                         tool_id, display_name, version, description,
-                        now_ms, int(st[2] or 0),
+                        heartbeat_ms, int(st[2] or 0),
                         int(st[0] or 0), int(st[1] or 0), json.dumps(metadata),
                     ),
                 )

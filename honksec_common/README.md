@@ -6,6 +6,8 @@ Small Python modules, so that plugins can share what they know instead of each h
 | --- | --- |
 | `rattle_runner` | Runs a compiled Rattle scorer once for a whole batch, with checked columns and an explicit Python fallback |
 | `sensor_health` | Records how each plugin's last run went, and reads all of them in one query |
+| `run_report` | Says how a run went, to GooseWatch and to `sensor_health`, without ever stopping the plugin |
+| `plugin_settings` | Turns a plugin's allowlist of settings into something safe to show |
 | `entity_lookup` | Tells what other plugins already know about a device, a container or an internet address |
 | `suppressions` | Checks an event against GooseWatch's suppression rules and maintenance windows |
 | `plugin_contract` | Checks what a plugin sends to GooseWatch, and the descriptor in which it explains its own flags. GooseWatch uses it too |
@@ -56,6 +58,25 @@ for plugin in sensor_health.get_all_health(stale_after_sec={"pelicanbrief": 9360
 
 - Use status `degraded` or `error` with `error=exc` when something went wrong. Passwords, tokens and keys are removed from the text before it is stored.
 - Every plugin that writes needs write access to the folder. The file is never readable by every user; for plugins under different accounts, use a shared group and umask `002`.
+
+### Report a run to GooseWatch
+
+```python
+from honksec_common.run_report import RunReport
+run = RunReport("demo", engine="rattle", settings=(
+    {"name": "DEMO_WINDOW_MIN", "label": "Minutes checked per run", "value": 15, "default": 15,
+     "minimum": 1, "maximum": 1440},
+    {"name": "DEMO_API_KEY", "label": "Key of the demo service", "value": key, "sensitive": True},
+))
+run.problem("one log could not be read")           # makes the run degraded
+push(events, {**metadata, **run.metadata()})
+run.record()                                       # after delivery, in the local health database
+```
+
+- When an exception ends the run, call `run.failed(exc, lambda metadata: push([], metadata))` and raise it again.
+- No method raises. A plugin should also keep working if this package is missing; see `_load_run_report()` in GooseEye.
+- The value of a sensitive setting stays in the plugin. Only whether it is configured is sent.
+- GooseWatch does not count a failed run as a heartbeat. Update GooseWatch before the plugins.
 
 ### Look something up
 
@@ -131,17 +152,18 @@ The whole descriptor can be 32 KiB. An unusable part is left out and the rest is
 
 ### What GooseWatch does with bad data
 
-| Problem | No descriptor | `contract_version` 1 |
+| Problem | No descriptor, or one that is ignored | Descriptor with `contract_version` 1 |
 | --- | --- | --- |
 | Item is not an object, or has no id | Skipped | Skipped, and counted in `rejected` |
 | Number, `actionable` or `known_noise` can't be read | Whole payload refused (HTTP 400) | Field treated as not given; an unreadable `actionable` counts as 1 and `known_noise` as 0, so the event stays visible |
+| `risk_code` missing or empty | Stored with code 0, and as INFO unless a risk label was sent. Listed as a warning | The same |
 | `risk_code` can't be read | Whole payload refused | The number of `risk_label` or `severity`. If that is unusable too, HIGH, or the risk already stored for that event if it is higher |
 | `ts_ms`, port or VLAN out of range | Stored as sent | Treated as not given; for `ts_ms` that is the current time |
 | `risk_code` or `flags_mask` out of range | Nearest value | Nearest value |
 | Text that is not valid Unicode | Whole payload refused | The bad characters are replaced |
 | `risk_code` and `risk_label` disagree, long text, undescribed flag | Stored as sent | Stored as sent |
 
-Every problem is listed in the reply's `validation` field, with `error_count`, `warning_count`, `rejected`, and up to 50 `errors` and `warnings`. For payloads with a descriptor, errors are also written to GooseWatch's log. `contract_version` is `null` when none was declared, or when GooseWatch doesn't know that version; the payload is then handled as if it had no descriptor.
+Every problem is listed in the reply's `validation` field, with `error_count`, `warning_count`, `rejected`, and up to 50 `errors` and `warnings`. For payloads with a descriptor, errors are also written to GooseWatch's log. `contract_version` is `null` when there is no descriptor, or when it is ignored: GooseWatch doesn't know its version, its `tool_id` differs from the payload's, or it is larger than 32 KiB. The payload is then handled as if it had no descriptor.
 
 ### Check a payload file
 

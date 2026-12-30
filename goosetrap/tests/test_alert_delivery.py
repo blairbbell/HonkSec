@@ -53,6 +53,9 @@ class AlertDelivery(unittest.TestCase):
             classify_via_rattle=self.classify, push_to_goosewatch=self.push)
         patcher.start()
         self.addCleanup(patcher.stop)
+        health = mock.patch.dict(os.environ, {"HONKSEC_HEALTH_DB": str(Path(tmp.name) / "health.db")})
+        health.start()
+        self.addCleanup(health.stop)
 
     def push(self, events, metadata):
         """Stand in for GooseWatch's /api/ingest."""
