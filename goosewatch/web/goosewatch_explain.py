@@ -9,6 +9,7 @@ Purpose:
 
   - explain_events():  why each event got its verdict, and what to check.
   - rollup_groups():   one priority and one pattern for each group of events.
+  - trend_counts():    whether each kind of activity is new, rising, steady or falling.
   - engine_status():   whether the verified scorer or the fallback is in use.
 
 How it works:
@@ -96,6 +97,7 @@ PATTERNS = {
     4: "wan_scanner_burst",
     5: "host_sweep",
 }
+TRENDS = {0: "quiet", 1: "new", 2: "rising", 3: "falling", 4: "steady"}
 
 # Event kinds, with the same spellings that honeypot-audit accepts.
 KINDS = {
@@ -168,6 +170,11 @@ def _rollup_row(group: Mapping[str, Any]) -> tuple[int, ...]:
         _number(group.get("span_minutes"), U32_MAX, cap=True),
         _number(group.get("any_wan_inbound"), 1, cap=True),
     )
+
+
+def _trend_row(counts: Mapping[str, Any]) -> tuple[int, ...]:
+    """Turn activity counts into the numbers of a --trend row, without its id."""
+    return tuple(_number(counts.get(name), U32_MAX, cap=True) for name in ("recent", "previous", "older"))
 
 
 # -----------------------------------------------------------------------------
@@ -316,6 +323,20 @@ def _rollup_python(row: tuple[int, ...]) -> tuple[int, ...]:
     return priority, pattern, int(priority >= 3)
 
 
+def _trend_python(row: tuple[int, ...]) -> tuple[int, ...]:
+    """Answer one --trend row (specs.trend)."""
+    recent, previous, older = row
+    if recent == 0 and previous == 0:
+        return (0,)
+    if previous == 0 and older == 0:
+        return (1,)
+    if recent >= 4 and recent // 2 >= previous:
+        return (2,)
+    if previous >= 4 and previous // 2 >= recent:
+        return (3,)
+    return (4,)
+
+
 # -----------------------------------------------------------------------------
 # Verified scorer
 # -----------------------------------------------------------------------------
@@ -344,6 +365,14 @@ def _read_rollup(cols: list[str]) -> tuple[int, ...]:
     if len(cols) != 5 or cols[1:4:2] != [PRIORITIES[priority], PATTERNS[pattern]] or attention not in (0, 1):
         raise ValueError("unexpected row")
     return priority, pattern, attention
+
+
+def _read_trend(cols: list[str]) -> tuple[int, ...]:
+    """Read a --trend output row after its id. Raises on anything unexpected."""
+    trend = int(cols[0])
+    if cols[1:] != [TRENDS[trend]]:
+        raise ValueError("unexpected row")
+    return (trend,)
 
 
 def _find_binary(binary: Optional[str]) -> str:
@@ -450,6 +479,11 @@ def _describe_rollup(group: Mapping[str, Any], answer: tuple[int, ...]) -> dict[
     }
 
 
+def _describe_trend(counts: Mapping[str, Any], answer: tuple[int, ...]) -> dict[str, Any]:
+    """Name the code of a trend."""
+    return {"id": counts.get("id"), "trend_code": answer[0], "trend": TRENDS[answer[0]]}
+
+
 # -----------------------------------------------------------------------------
 # Public functions
 # -----------------------------------------------------------------------------
@@ -476,6 +510,18 @@ def rollup_groups(groups: Iterable[Mapping[str, Any]], *, binary: Optional[str] 
     columns too: anything above 0 is true.
     """
     return _answer(groups, binary, "--rollup", _rollup_row, _read_rollup, _rollup_python, _describe_rollup)
+
+
+def trend_counts(items: Iterable[Mapping[str, Any]], *, binary: Optional[str] = None) -> Batch:
+    """
+    Name the direction of several kinds of activity in one batch.
+
+    Each item is a mapping with id, recent (events in the last 24 hours), previous
+    (the 24 hours before) and older (everything earlier). "quiet" means neither of
+    the two days had any. A scorer that predates --trend leads to the fallback, and
+    engine_status() does not check for it.
+    """
+    return _answer(items, binary, "--trend", _trend_row, _read_trend, _trend_python, _describe_trend)
 
 
 # Sample rows for engine_status(): an ordinary critical event and a sweep.

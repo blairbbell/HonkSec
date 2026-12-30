@@ -234,3 +234,17 @@ priority ports targets max_risk cv lat unk wan =
     (cond (nat_eq max_risk 3 && spreading ports targets cv lat wan && unk) 4
     (cond (nat_eq max_risk 2 && spreading ports targets cv lat wan) 3
     max_risk))
+
+-- =============================================================================
+-- Trend mode
+-- -----------------------------------------------------------------------------
+-- Trends: 0=QUIET, 1=NEW, 2=RISING, 3=FALLING, 4=STEADY
+-- =============================================================================
+
+abbrev pub trend : ℕ → ℕ → ℕ → ℕ
+trend recent previous older =
+    cond (nat_eq recent 0 && nat_eq previous 0) 0
+    (cond (nat_eq previous 0 && nat_eq older 0) 1
+    (cond (leb 4 recent && leb previous (recent / 2)) 2
+    (cond (leb 4 previous && leb recent (previous / 2)) 3
+    4)))

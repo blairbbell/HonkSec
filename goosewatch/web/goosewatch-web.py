@@ -26,6 +26,7 @@ Outputs:
       GET  /api/events             FTS5 full-text search & multi-filter event query
       GET  /api/incidents          Matching events grouped into bursts per source, highest priority first
       GET  /api/event?id=          One event, explained, with its source's history and rules
+      GET  /api/event/context?id=  Related events, repeats, cached facts and GooseChain links of one event
       GET  /api/scanners           Top scanning devices & top probed ports
       GET  /api/suppressions       List user-defined noise suppression rules
       POST /api/suppressions       Create suppression rule & re-score via Rattle
@@ -71,6 +72,12 @@ try:
 except ImportError as _exc:
     goosewatch_explain = goosewatch_plain_english = None  # type: ignore[assignment]
     print(f"[goosewatch] plain-English explanations are off: {_exc}", file=sys.stderr, flush=True)
+# goosewatch_context.py adds related events, trends and links between tools. It is optional too.
+try:
+    import goosewatch_context
+except ImportError as _exc:
+    goosewatch_context = None  # type: ignore[assignment]
+    print(f"[goosewatch] related events and trends are off: {_exc}", file=sys.stderr, flush=True)
 
 # Checks what plugins send and reads their own explanations. The honksec_common folder is next to
 # this file, or one or two folders up, as in the repository. Without it plugins work as before.
@@ -674,7 +681,7 @@ def build_attention(conn: sqlite3.Connection, cutoff_ms: int, source_tool: str =
     # Read row by row in index order: only the per-device summaries stay in memory.
     rows = conn.execute(
         f"""
-        SELECT ts_ms, source_tool, event_code, title, risk_code, src_ip, src_mac, src_name,
+        SELECT event_id, ts_ms, source_tool, event_code, title, risk_code, src_ip, src_mac, src_name,
                src_hostname, src_network, src_device, wan_inbound, crowdsec_blocked,
                CASE WHEN source_tool = 'goosechain' THEN raw_json END AS chain_json
         FROM events WHERE {open_sql}
@@ -705,6 +712,7 @@ def build_attention(conn: sqlite3.Connection, cutoff_ms: int, source_tool: str =
         dev["chain_json"] = dev["chain_json"] or r["chain_json"]
         code = r["event_code"] or ""
         sig = dev["signals"].setdefault((r["source_tool"], code or r["title"]), {
+            "event_id": r["event_id"],  # the newest event of the highest risk, for the drawer
             "source_tool": r["source_tool"],
             "event_code": code,
             "title": r["title"] or code or "Alert",
@@ -1048,6 +1056,9 @@ def build_incidents(conn: sqlite3.Connection, qs: dict[str, list[str]], limit: i
             "pattern_text": pattern_text,
             "needs_attention": g["needs_attention"],
         })
+    if (qs.get("trend") or ["0"])[0] == "1":
+        # Every event of the source counts, not only those that match the filters.
+        add_trends(conn, incidents, [(None, tuple(i["group"].split("=", 1))) for i in incidents])
     return {
         "total": len(groups),
         "needs_attention": sum(g["needs_attention"] for g in groups),
@@ -1058,6 +1069,41 @@ def build_incidents(conn: sqlite3.Connection, qs: dict[str, list[str]], limit: i
         "engine": engine,
         "incidents": incidents,
     }
+
+
+def host_exposure(ip: str, gb_host: dict[str, Any]) -> dict[str, Any] | None:
+    """Exposure tier of a scanned LAN host from greenbone_exposure.py, or None if it is not installed."""
+    HoneypotWebHandler._ensure_bin_on_syspath(None)  # type: ignore[arg-type]
+    try:
+        import greenbone_exposure
+    except ImportError:
+        return None
+    return greenbone_exposure.get_host_exposure(ip, gb_host)
+
+
+def context_rules() -> Any:
+    """This file's grouping rules, in the form that goosewatch_context.py takes them."""
+    return goosewatch_context.Rules(
+        source_key=event_source_key, group_key=incident_group, group_sql=INCIDENT_GROUP_SQL,
+        gap_ms=INCIDENT_GAP_MS, in_place_tools=frozenset(NO_HISTORY_TOOLS), format_ts=format_ts_local,
+        explain=goosewatch_explain, greenbone=read_greenbone_snapshot, host_exposure=host_exposure)
+
+
+def add_trends(conn: sqlite3.Connection, rows: list[dict[str, Any]], items: list[Any]) -> None:
+    """
+    Add row["trend"] to a page of rows in one batch: 7 daily counts, their total and the
+    direction. It stays None for rows without a source, or without goosewatch_context.py.
+    """
+    found: list[Any] = [None] * len(rows)
+    if goosewatch_context is not None:
+        try:
+            found = goosewatch_context.activity(conn, items, context_rules(), int(time.time() * 1000), recent_only=True)
+        except sqlite3.Error as exc:  # the list matters more than its trend column
+            print(f"[goosewatch] trends skipped: {exc}", file=sys.stderr, flush=True)
+    for row, tally in zip(rows, found):
+        row["trend"] = tally and {
+            "days": tally["days"], "hits_7d": sum(tally["days"]),
+            "direction": tally["trend"], "in_place": tally["in_place"]}
 
 
 _ENGINE_CACHE: dict[str, Any] = {"checked": 0.0, "status": None}
@@ -1801,6 +1847,25 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .ev-rule-form input[type="text"] { flex: 1; min-width: 0; }
   .ev-drawer-body details { margin-top: 18px; }
   .ev-drawer-body summary { cursor: pointer; color: var(--cyan); font-family: var(--mono); font-size: 12px; }
+  /* Text that opens something: looks like text, works with the keyboard */
+  button.linkish {
+    padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; letter-spacing: 0;
+    text-transform: none; text-decoration: underline; text-decoration-color: rgba(0, 240, 255, 0.5);
+    text-underline-offset: 3px; cursor: pointer; box-shadow: none; overflow-wrap: anywhere;
+  }
+  button.linkish:hover { color: var(--cyan); background: none; box-shadow: none; }
+  #pin-row .chip { max-width: 100%; }
+  .ev-timeline { list-style: none; padding: 0 !important; }
+  .ev-timeline li { padding: 6px 0 6px 10px; margin: 0; border-left: 2px solid rgba(157, 78, 221, 0.45); }
+  .ev-timeline li.now { border-left-color: var(--cyan); background: rgba(0, 240, 255, 0.07); }
+  .ev-timeline li.quiet { opacity: 0.75; }
+  .ev-known { width: 100%; font-size: 12px; table-layout: fixed; }
+  .ev-known th:first-child { width: 86px; }
+  .ev-known td, .ev-known th { padding: 5px 6px; vertical-align: top; overflow-wrap: anywhere; white-space: normal; }
+  .ev-known .warn { color: #ffd166; }
+  .ev-spark { display: inline-block; width: 95px; vertical-align: middle; }
+  .ev-spark svg { height: 16px; }
+  .ev-trend { white-space: nowrap; }
   .flag { cursor: help; margin: 1px 0; }
   .t-danger { background: rgba(255, 42, 133, 0.16); color: #ff8bc0; border: 1px solid rgba(255, 42, 133, 0.6); }
   .t-warn { background: rgba(255, 183, 3, 0.14); color: #ffd166; border: 1px solid rgba(255, 183, 3, 0.55); }
@@ -3326,6 +3391,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <span id="pin-row" style="display:contents"></span>
       <span class="chip-gap"></span>
       <span class="dim kbd-hint"><kbd>/</kbd> search <kbd>j</kbd> <kbd>k</kbd> move <kbd>Enter</kbd> open <kbd>Esc</kbd> close</span>
+      <button type="button" class="chip" id="btn-trend" title="Add a column that shows how often each row repeats">Trend</button>
       <button type="button" class="chip" id="btn-density" title="One line per event">Compact</button>
     </div>
     <div class="tbl-wrap">
@@ -3339,6 +3405,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <th>Target</th>
             <th>What Happened</th>
             <th>Why It Was Flagged</th>
+            <th data-trend-col hidden title="Events of the same type, from the same tool and source">Trend, 7 Days</th>
           </tr>
         </thead>
         <tbody id="tbl-events">
@@ -3356,6 +3423,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <th>Targets</th>
             <th>Duration</th>
             <th>Last Seen</th>
+            <th data-trend-col hidden title="All stored events of the source, whatever the filters">Trend, 7 Days</th>
           </tr>
         </thead>
         <tbody id="tbl-incidents"></tbody>
@@ -3464,10 +3532,14 @@ function esc(s) {
 // View state: one-click filters, row density, and the URL that remembers them
 // ---------------------------------------------------------------------------
 const activeChips = new Set();
-// Exact filters set from the detail drawer: a source (MAC or IP), a target address, a target VLAN.
-const pins = { src: "", dst: "", dst_vlan: "" };
+// Exact filters set from the detail drawer: a source (MAC or IP), a target address, a target VLAN,
+// and a time window (since, until), which with a group is one incident's burst. "approx" only
+// labels the window as a stand-in for events that could not be matched exactly.
+const pins = { src: "", dst: "", dst_vlan: "", group: "", since: "", until: "", approx: "" };
+const NO_WINDOW = { group: "", since: "", until: "", approx: "" };
 const PIN_LABELS = { src: "Source", dst: "Target", dst_vlan: "To VLAN" };
 let compactRows = false;
+let showTrend = false;        // the optional Trend column of both tables
 let incidentView = false;     // events grouped into bursts instead of one row per event
 let openIncident = null;      // group and times of the incident whose events are listed
 let selectedEventId = null;   // row picked with j/k or a click
@@ -3496,6 +3568,8 @@ function saveViewToUrl() {
   for (const name in pins) if (pins[name]) p.set(name, pins[name]);
   if (incidentView) p.set("view", "incidents");
   if (compactRows) p.set("density", "compact");
+  if (showTrend) p.set("trend", "1");
+  if (expandedEventId) p.set("event", expandedEventId);
   const qs = p.toString().replace(/%2C/g, ",");
   try {
     history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
@@ -3521,11 +3595,14 @@ function readViewFromUrl() {
   }
   const known = [...document.querySelectorAll("[data-chip]")].map(b => b.dataset.chip);
   (p.get("only") || "").split(",").filter(c => known.includes(c)).forEach(c => activeChips.add(c));
-  for (const name in pins) pins[name] = (p.get(name) || "").slice(0, 64);
+  for (const name in pins) pins[name] = (p.get(name) || "").slice(0, 200);
+  for (const name of ["since", "until"]) if (!/^\d{1,15}$/.test(pins[name])) pins[name] = "";
   incidentView = p.get("view") === "incidents";
   let saved = "";
   try { saved = localStorage.getItem("gw-density") || ""; } catch (e) { /* storage may be blocked */ }
   compactRows = (p.get("density") || saved) === "compact";
+  try { saved = localStorage.getItem("gw-trend") || ""; } catch (e) { saved = ""; }
+  showTrend = (p.get("trend") || saved) === "1";
   showChipState();
 }
 
@@ -3534,11 +3611,22 @@ function showChipState() {
   document.getElementById("btn-density").setAttribute("aria-pressed", String(compactRows));
   document.querySelectorAll("[data-stream-view]").forEach(b => b.setAttribute("aria-pressed", String((b.dataset.streamView === "incidents") === incidentView)));
   for (const id of ["events-table", "incidents-table"]) document.getElementById(id).classList.toggle("ev-compact", compactRows);
-  document.getElementById("pin-row").innerHTML = Object.keys(pins).filter(n => pins[n]).map(n =>
-    '<button type="button" class="chip" aria-pressed="true" title="Remove this filter" data-gw-action="unpin" data-gw-value="' + n + '">'
-    + PIN_LABELS[n] + ": " + esc(pins[n]) + ' &times;</button>').join("");
+  document.getElementById("btn-trend").setAttribute("aria-pressed", String(showTrend));
+  document.querySelectorAll("[data-trend-col]").forEach(th => { th.hidden = !showTrend; });
+  const pin = (name, text) => '<button type="button" class="chip" aria-pressed="true" title="Remove this filter: ' + esc(text) + '" data-gw-action="unpin" data-gw-value="' + name + '">'
+    + esc(text) + ' &times;</button>';
+  document.getElementById("pin-row").innerHTML = Object.keys(PIN_LABELS).filter(n => pins[n]).map(n => pin(n, PIN_LABELS[n] + ": " + pins[n])).join("")
+    + (windowText() ? pin("window", windowText()) : "");
   // "Suppressed" shows exactly what this checkbox hides.
   document.getElementById("f-hide-noise").disabled = activeChips.has("suppressed");
+}
+
+/** The time window filter in words, or "" when there is none. */
+function windowText() {
+  if (!pins.group && !pins.since && !pins.until) return "";
+  const time = ms => ms ? new Date(Number(ms)).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "any time";
+  return (pins.approx ? "Approximate match: " : pins.group ? "Burst from " + pins.group.slice(pins.group.indexOf("=") + 1) + ": " : "Time: ")
+    + time(pins.since) + " to " + time(pins.until);
 }
 
 function toggleChip(name) {
@@ -3580,6 +3668,12 @@ document.querySelectorAll("[data-stream-view]").forEach(b => b.addEventListener(
   loadEvents(0);
 }));
 document.getElementById("btn-density").addEventListener("click", toggleDensity);
+document.getElementById("btn-trend").addEventListener("click", () => {
+  showTrend = !showTrend;
+  try { localStorage.setItem("gw-trend", showTrend ? "1" : "0"); } catch (e) { /* storage may be blocked */ }
+  showChipState();
+  loadEvents(currentOffset);
+});
 
 /** Selectable rows on screen: events, or incidents and the events of the open one. */
 function streamRows() {
@@ -3613,8 +3707,12 @@ function moveSelection(step) {
 
 // Keyboard triage: "/" search, j/k move, Enter open or close, Esc close, then clear.
 document.addEventListener("keydown", function (e) {
-  if (e.ctrlKey || e.metaKey || e.altKey || gwCurrentView !== "security") return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (document.getElementById("dossier-backdrop").classList.contains("open")) return;
+  if (gwCurrentView !== "security") {
+    if (e.key === "Escape") closeEventDrawer();  // the drawer also opens over the other views
+    return;
+  }
   const t = e.target;
   const typing = t.matches && t.matches("input:not([type=checkbox]), select, textarea");
   if (e.key === "Escape") {
@@ -3688,7 +3786,15 @@ document.addEventListener("click", function (e) {
   } else if (action === "incident-more") {
     loadIncidentEvents(el);
   } else if (action === "unpin") {
-    pinFilters({ [d.gwValue]: "" });
+    pinFilters(d.gwValue === "window" ? NO_WINDOW : { [d.gwValue]: "" });
+  } else if (action === "open-event") {
+    openEventFrom(d.gwValue || "");
+  } else if (action === "copy-event-link") {
+    copyEventLink(el);
+  } else if (action === "open-burst") {
+    showFiltered({ group: d.gwGroup, since: d.gwSince, until: d.gwUntil }, "", d.gwNoise !== "1");
+  } else if (action === "approx-events") {
+    showApproximate(d.gwValue || "", Number(d.gwUntil || 0));
   } else if (action === "close-event") {
     closeEventDrawer();
   } else if (action === "pivot") {
@@ -3721,15 +3827,19 @@ document.addEventListener("click", function (e) {
 
 async function openEntityView(query) {
   if (!query) return;
-  const drawer = document.getElementById("dossier-drawer");
+  const drawer = document.getElementById("dossier-backdrop");
   const titleEl = document.getElementById("dossier-title");
   const bodyEl = document.getElementById("dossier-body");
   if (!drawer || !titleEl || !bodyEl) return;
+  gwActiveDossierIp = query;  // for the button that lists its events
   titleEl.textContent = "Entity View: " + query;
+  document.getElementById("dossier-meta").textContent = "What every tool has stored about it";
   bodyEl.innerHTML = '<div class="dim">Loading 16-plugin unified entity view...</div>';
   drawer.classList.add("open");
+  document.body.style.overflow = "hidden";
   try {
     const res = await apiGet("/api/entity?q=" + encodeURIComponent(query));
+    if (gwActiveDossierIp !== query) return;  // something else was opened meanwhile
     if (!res || !res.ok) {
       bodyEl.innerHTML = '<div class="dim">Entity lookup unavailable.</div>';
       return;
@@ -3743,7 +3853,7 @@ async function openEntityView(query) {
     ).join(" ") || '<span class="dim">No events</span>';
     const cageHtml = cg.target
       ? '<div class="dossier-sec"><h4>' + gwIconTag("goosecage", "gw-mini-icon") + 'Contextual GooseCage Suggestion (Human-Confirmed)</h4>'
-        + '<div class="mono" style="font-size:0.82rem;">Target: ' + esc(cg.target) + ' (' + esc(cg.target_type || "") + ') · Role: ' + esc(cg.asset_role || "unknown") + ' · Backups: ' + (cg.backup_degraded ? 'DEGRADED' : 'HEALTHY') + '</div>'
+        + '<div class="mono" style="font-size:0.82rem;">Target: ' + esc(cg.target) + ' (' + esc(cg.target_type || "") + ') · Role: ' + esc(cg.asset_role || "unknown") + ' · Backups: ' + (cg.backup_degraded ? 'DEGRADED' : hh.known ? 'HEALTHY' : 'UNKNOWN') + '</div>'
         + '<div class="dim" style="margin:4px 0;">' + esc(cg.safety_note || "") + '</div>'
         + (cg.allowed_by_safety_blocklist
             ? '<button type="button" class="dossier-btn" data-gw-action="goosecage-quarantine" data-gw-stop="1" data-gw-ip="' + esc(cg.target_ip || "") + '" data-gw-mac="' + esc(cg.target_mac || "") + '">Review &amp; Quarantine (Confirm)</button>'
@@ -3751,12 +3861,12 @@ async function openEntityView(query) {
         + '</div>'
       : '';
     const evRows = (res.events || []).slice(0, 15).map(e =>
-      '<div class="mono" style="font-size:0.78rem; margin-bottom:4px;">[' + esc(e.ts_local || "") + '] ' + esc((e.source_tool || "").toUpperCase()) + ' ' + esc(e.risk_label || "") + ' — ' + esc(e.title || "") + '</div>'
+      '<div class="mono" style="font-size:0.78rem; margin-bottom:4px;">[' + esc(e.ts_local || "") + '] ' + esc((e.source_tool || "").toUpperCase()) + ' ' + esc(e.risk_label || "") + ' — ' + eventLinkHtml(e.event_id, e.title || "Untitled event") + '</div>'
     ).join("") || '<div class="dim">No recent events for this entity.</div>';
     bodyEl.innerHTML =
       '<div class="dossier-sec"><h4>Asset Registry Context</h4>'
-      + '<div class="mono" style="font-size:0.82rem;">Name: ' + esc(ar.name || query) + ' · Role: ' + esc(ar.role || "unknown") + ' · Criticality: ' + esc(ar.criticality || "low") + ' · VLAN: ' + Number(ar.vlan_id || 0) + ' · MAC: ' + esc(ar.mac || "-") + '</div>'
-      + '<div class="dim" style="margin-top:4px;">' + gwIconTag("henhouse", "gw-mini-icon") + 'HenHouse Backups: ' + (hh.degraded ? 'DEGRADED (' + esc((hh.degraded_targets || []).join(", ")) + ')' : 'HEALTHY') + ' · ' + gwIconTag("pelicancase", "gw-mini-icon") + 'PelicanCase Bundles: ' + Number((res.pelicancase_bundles || []).length) + '</div>'
+      + '<div class="mono" style="font-size:0.82rem;">Name: ' + esc(ar.name || query) + ' · Role: ' + esc(ar.role || "unknown") + ' · Criticality: ' + esc(ar.known && ar.criticality || "unknown") + ' · VLAN: ' + Number(ar.vlan_id || 0) + ' · MAC: ' + esc(ar.mac || "-") + '</div>'
+      + '<div class="dim" style="margin-top:4px;">' + gwIconTag("henhouse", "gw-mini-icon") + 'HenHouse Backups: ' + (hh.degraded ? 'DEGRADED (' + esc((hh.degraded_targets || []).join(", ")) + ')' : hh.known ? 'HEALTHY' : 'UNKNOWN') + ' · ' + gwIconTag("pelicancase", "gw-mini-icon") + 'PelicanCase Bundles: ' + Number((res.pelicancase_bundles || []).length) + '</div>'
       + '</div>'
       + buildGreenboneEntityCard(res, query)
       + '<div class="dossier-sec"><h4>Signals Across Plugins (' + Number(res.total_events || 0) + ' events)</h4><div>' + toolPills + '</div></div>'
@@ -4237,7 +4347,7 @@ function renderAttention() {
   body.innerHTML = stale + '<div class="att-grid">' + shown.map(a => {
     const sigs = a.signals.slice(0, 4).map(g =>
       '<div class="att-sig"><span class="badge b-' + esc(g.risk_label) + '">' + esc(g.risk_label) + '</span>'
-      + '<span class="att-sig-txt">' + esc(g.title) + ' <span class="dim">' + esc(g.source_tool)
+      + '<span class="att-sig-txt">' + eventLinkHtml(g.event_id, g.title) + ' <span class="dim">' + esc(g.source_tool)
       + (g.history ? ' · ' + esc(g.history) : '') + '</span></span>'
       + '<span class="mono dim">&times;' + Number(g.count).toLocaleString() + '</span></div>').join("");
     const rest = a.signals.length > 4 ? '<div class="dim">+' + (a.signals.length - 4) + ' more kinds of alert</div>' : '';
@@ -4262,6 +4372,11 @@ async function showAttentionEvents(term) {
   clearChips();
   document.getElementById("f-q").value = term;
   await loadEvents(0);
+  scrollToStream();
+}
+
+/** Bring the event stream on screen, below the sticky navigation. */
+function scrollToStream() {
   const nav = document.getElementById("gw-topnav");
   const y = document.getElementById("event-stream-panel").getBoundingClientRect().top + window.scrollY;
   window.scrollTo({ top: Math.max(0, y - (nav ? nav.getBoundingClientRect().height + 12 : 0)), behavior: "auto" });
@@ -4333,7 +4448,36 @@ function eventRowHtml(ev) {
     + '<td><div class="mono">' + esc(dstTxt) + '</div><div class="dim">' + esc(protoTxt) + '</div></td>'
     + '<td>' + (say ? '<div class="ev-say">' + esc(say) + '</div><div class="dim ev-raw">' : '<div>') + esc(rawTxt) + '</div></td>'
     + '<td>' + badges + '</td>'
+    + (showTrend ? trendCellHtml(ev.trend) : "")
     + '</tr>';
+}
+
+const TREND_TEXT = {
+  new: ["▲ new", "warn", "First stored in the last 24 hours"],
+  rising: ["▲ rising", "warn", "At least twice as many in the last 24 hours as in the 24 hours before"],
+  falling: ["▼ falling", "ok", "At most half as many in the last 24 hours as in the 24 hours before"],
+  steady: ["● steady", "info", "No clear change between the last 24 hours and the 24 hours before"],
+  quiet: ["– quiet", "info", "None in the last 48 hours"],
+};
+
+/** The direction of activity as a badge: a sign and a word, never colour alone. */
+function trendBadgeHtml(direction) {
+  const [label, tone, text] = TREND_TEXT[direction] || [];
+  return label ? '<span class="badge flag t-' + tone + '" title="' + esc(text) + '">' + label + '</span>' : "";
+}
+
+/** One row's Trend cell: a line of 7 daily counts, their total, and the direction. */
+function trendCellHtml(t) {
+  if (!t) return '<td class="dim ev-trend" title="No source was recorded, or trends are not available">-</td>';
+  if (t.in_place) return '<td class="dim ev-trend" title="This tool updates one entry in place, so repeats are not stored">one entry</td>';
+  const days = t.days.map(Number);
+  return '<td class="ev-trend"><span class="ev-spark" role="img" aria-label="Events per day, oldest first: ' + days.join(", ") + '" title="Per day, oldest first: ' + days.join(", ") + '">'
+    + renderSparklineSvg(days, "#00f0ff", 0) + '</span> <span class="mono">×' + Number(t.hits_7d).toLocaleString() + '</span> ' + trendBadgeHtml(t.direction) + '</td>';
+}
+
+/** A title that opens its event in the drawer, or plain text when the event is not known. */
+function eventLinkHtml(eventId, title) {
+  return eventId ? '<button type="button" class="linkish" data-gw-action="open-event" data-gw-value="' + esc(eventId) + '">' + esc(title) + '</button>' : esc(title);
 }
 
 async function loadEvents(offset) {
@@ -4355,6 +4499,7 @@ async function loadEvents(offset) {
     only: [...activeChips].join(","),
     ...pins,
     explain: "1",
+    trend: showTrend ? "1" : "0",
     limit: String(PAGE_LIMIT),
     offset: String(currentOffset),
   });
@@ -4376,7 +4521,7 @@ async function loadEvents(offset) {
 
   const tbody = document.getElementById("tbl-events");
   if (!d.events || d.events.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="7" class="dim">No matching events. Try a longer time range, fewer one-click filters, or unchecking Hide suppressed.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="' + (showTrend ? 8 : 7) + '" class="dim">No matching events. Try a longer time range, fewer one-click filters, or unchecking Hide suppressed.</td></tr>';
     return;
   }
 
@@ -4513,7 +4658,7 @@ async function loadIncidents(params, request) {
   const tbody = document.getElementById("tbl-incidents");
   const hadFocus = tbody.contains(document.activeElement);
   tbody.innerHTML = list.map(incidentRowHtml).join("")
-    || '<tr><td colspan="8" class="dim">No matching incidents. Try a longer time range or fewer filters.</td></tr>';
+    || '<tr><td colspan="' + (showTrend ? 9 : 8) + '" class="dim">No matching incidents. Try a longer time range or fewer filters.</td></tr>';
   const again = openIncident && [...streamRows()].find(r => r.dataset.gwValue === openIncident);
   openIncident = null;
   if (again) toggleIncident(again);
@@ -4536,7 +4681,8 @@ function incidentRowHtml(i) {
     + '<td class="inc-num">' + ports + '</td>'
     + '<td class="inc-num">' + (i.target ? esc(i.target) : Number(i.distinct_targets) || "-") + '</td>'
     + '<td class="inc-num">' + durationText(i.last_ms - i.first_ms) + '</td>'
-    + '<td class="inc-num" title="' + esc(i.last_local) + '">' + attAgo(i.last_ms, Date.now()) + '</td></tr>';
+    + '<td class="inc-num" title="' + esc(i.last_local) + '">' + attAgo(i.last_ms, Date.now()) + '</td>'
+    + (showTrend ? trendCellHtml(i.trend) : "") + '</tr>';
 }
 
 /** Open or close an incident's list of events. One is open at a time. */
@@ -4550,7 +4696,7 @@ function toggleIncident(row) {
   row.setAttribute("aria-expanded", "true");
   const detail = document.createElement("tr");
   detail.className = "inc-events";
-  detail.innerHTML = '<td colspan="8"><table class="ev-compact"><tbody></tbody></table>'
+  detail.innerHTML = '<td colspan="' + (showTrend ? 9 : 8) + '"><table class="ev-compact"><tbody></tbody></table>'
     + '<button type="button" class="secondary" data-gw-action="incident-more">Loading...</button></td>';
   Object.assign(detail.dataset, { group: row.dataset.group, since: row.dataset.since, until: row.dataset.until, hits: row.dataset.hits });
   row.after(detail);
@@ -4598,6 +4744,7 @@ function closeEventDrawer() {
   expandedEventId = null;
   drawerEvent = null;
   document.getElementById("ev-drawer").classList.remove("open");
+  saveViewToUrl();
   if (selectedEventId) selectEventRow(selectedEventId, true);
 }
 
@@ -4605,19 +4752,195 @@ async function openEventDrawer(eventId) {
   expandedEventId = eventId;
   const body = document.getElementById("ev-drawer-body");
   document.getElementById("ev-drawer").classList.add("open");
+  saveViewToUrl();
   let d;
   try {
     d = await apiGet("/api/event?id=" + encodeURIComponent(eventId));
   } catch (err) {
     if (expandedEventId !== eventId) return;
     drawerEvent = null;
-    body.innerHTML = '<p>Could not load this event: ' + esc(String(err)) + '</p>';
+    body.innerHTML = String(err).includes("HTTP 404")
+      ? '<p>This event is no longer stored in the live database. It may have been archived or deleted.</p>'
+      : '<p>Could not load this event: ' + esc(String(err)) + '</p>';
     return;
   }
   if (expandedEventId !== eventId) return;  // another event was opened meanwhile
   drawerEvent = d.event;
   body.innerHTML = eventDetailHtml(d);
   body.scrollTop = 0;
+  loadEventContext(eventId);
+}
+
+/** Open an event from outside its own row: a link in a panel, another drawer, or the address. */
+function openEventFrom(eventId) {
+  if (!eventId) return;
+  closeDossierDrawer();
+  if ([...streamRows()].some(r => r.dataset.gwValue === eventId)) selectEventRow(eventId, false);
+  openEventDrawer(eventId).then(() => {
+    if (expandedEventId === eventId) document.getElementById("ev-drawer-title").focus({ preventScroll: true });
+  });
+}
+
+/** The event named in a query string, or "". The server checks whether it exists. */
+function eventFromSearch(search) {
+  const id = (new URLSearchParams(search).get("event") || "").trim();
+  return id.length <= 300 ? id : "";
+}
+
+/** Address that opens one event and keeps the filters and the #view of the current one. */
+function eventDeepLink(href, eventId) {
+  const url = new URL(href);
+  url.searchParams.set("event", eventId);
+  return url.toString();
+}
+
+/** Copy the open event's address. Browsers allow the clipboard on https or localhost only, so there is a fallback. */
+async function copyEventLink(btn) {
+  if (!drawerEvent) return;
+  const link = eventDeepLink(location.href, drawerEvent.event_id);
+  const status = document.getElementById("ev-link-status");
+  try {
+    await navigator.clipboard.writeText(link);
+    status.textContent = "Link copied.";
+  } catch (e) {
+    status.innerHTML = 'Copy this link: <input type="text" readonly aria-label="Link to this event" style="width:100%">';
+    const box = status.querySelector("input");
+    box.value = link;
+    box.focus();
+    box.select();
+    try { if (document.execCommand("copy")) { status.textContent = "Link copied."; btn.focus(); } } catch (_) { /* the text stays selected */ }
+  }
+}
+
+/** Fill the drawer's context part. It loads after the event, so a slow or missing lookup never holds the drawer up. */
+async function loadEventContext(eventId) {
+  let html;
+  try {
+    html = eventContextHtml(await apiGet("/api/event/context?id=" + encodeURIComponent(eventId)), drawerEvent);
+  } catch (err) {
+    html = '<p class="dim">' + (String(err).includes("HTTP 501")
+      ? 'Related events are off: goosewatch_context.py is not installed next to the web server.'
+      : 'Could not load related events: ' + esc(String(err))) + '</p>';
+  }
+  const slot = document.getElementById("ev-context");
+  if (slot && expandedEventId === eventId) slot.innerHTML = html;
+}
+
+const WHY_RELATED = { source: "same source", target: "same target", container: "same container", device: "same device or share" };
+const KNOWN_ROWS = [["identity", "Identity"], ["exposure", "Exposure"], ["vulnerabilities", "Known flaws"], ["intelligence", "Reputation"]];
+const NOT_READ = '<div class="dim">This part could not be read.</div>';
+
+/** The drawer's context part, from GET /api/event/context. A part that is null failed on its own. */
+function eventContextHtml(c, ev) {
+  const num = v => Number(v || 0).toLocaleString();
+  const plural = (n, word) => num(n) + " " + word + (Number(n) === 1 ? "" : "s");
+  const line = (e, extra) => '<div class="dim mono">' + esc(e.ts_local) + '</div>'
+    + toolBadgeHtml(e.source_tool) + ' <span class="badge b-' + esc(e.risk_label) + '">' + esc(e.risk_label) + '</span> '
+    + eventLinkHtml(e.event_id, e.title) + (extra ? '<div class="dim">' + extra + '</div>' : '');
+  const list = events => '<ul class="ev-timeline">' + events.map(e => '<li>' + line(e) + '</li>').join("") + '</ul>';
+
+  // Repeats of this type of event
+  let html = '<h3>How often this happens</h3>';
+  const s = c.repeats && c.repeats.summary;
+  if (!c.repeats) html += NOT_READ;
+  else if (!s) html += '<div class="dim">No source was recorded, so repeats cannot be counted.</div>';
+  else if (s.in_place) html += '<div class="dim">' + esc(ev.source_tool) + ' updates one entry in place, so repeats are not stored.</div>';
+  else {
+    html += '<div>' + (s.is_first ? '<span class="badge t-warn">First stored occurrence</span> ' : '') + trendBadgeHtml(s.trend) + '</div>'
+      + '<dl class="ev-facts"><dt>Last 24h</dt><dd>' + num(s.hits_24h) + '</dd><dt>24h before</dt><dd>' + num(s.hits_previous_24h) + '</dd>'
+      + '<dt>First</dt><dd>' + attAgo(s.first_ms, c.now_ms) + '</dd><dt>Last</dt><dd>' + attAgo(s.last_ms, c.now_ms) + '</dd>'
+      + '<dt>Stored</dt><dd>' + num(s.hits_total) + '</dd></dl>'
+      + '<div class="dim">Same type of event, from the same tool and source.</div>';
+  }
+  html += '<div class="dim">Counts cover the events currently stored in the live database. Older events may have been archived.</div>';
+
+  // Cached facts about both sides
+  html += '<h3>What is already known</h3>';
+  const k = c.known;
+  if (!k) html += NOT_READ;
+  else if (!k.source && !k.target) html += '<div class="dim">This event names no address or container.</div>';
+  else {
+    const sides = [["Source", k.source], ["Target", k.target]].filter(p => p[1]);
+    const when = v => typeof v === "number" ? attAgo(v, c.now_ms) : v;
+    html += '<table class="ev-known"><thead><tr><th></th>' + sides.map(p => '<th scope="col">' + p[0] + '<div class="dim mono">' + esc(p[1].label) + '</div></th>').join("") + '</tr></thead><tbody>'
+      + KNOWN_ROWS.map(([key, label]) => '<tr><th scope="row">' + label + '</th>' + sides.map(p => {
+        const f = p[1].facts[key];
+        return f.value
+          ? '<td class="' + (f.tone === "warn" ? "warn" : "") + '">' + esc(f.value) + '<div class="dim">' + (f.recorded ? 'recorded ' + esc(when(f.recorded)) : 'time not recorded') + '</div></td>'
+          : '<td class="dim">unknown</td>';
+      }).join("") + '</tr>').join("") + '</tbody></table>'
+      + '<div class="dim">Unknown means that nothing is stored. It does not mean safe.'
+      + (k.lookup_installed ? '' : ' The honksec_common helper is not installed, so most of this cannot be looked up.') + '</div>';
+  }
+
+  // GooseChain, in both directions, and the burst
+  html += '<h3>Part of</h3>';
+  const g = c.chain;
+  if (!g) html += NOT_READ;
+  else if (g.role === "incident") {
+    html += (g.events.length ? '<div>Events that this GooseChain incident lists:</div>' + list(g.events) : '<div class="dim">None of the events that this incident lists are stored.</div>')
+      + (g.missing ? '<div class="dim">' + plural(g.missing, "listed event") + (Number(g.missing) === 1 ? ' is' : ' are') + ' no longer stored.</div>' : '')
+      + (g.maybe_incomplete ? '<div class="dim">This list may be incomplete: GooseChain stores at most 10 events per incident' + (g.event_count ? ', and this one counted ' + num(g.event_count) : '') + '.</div>' : '');
+    const entity = ev.src_ip || ev.src_mac || ev.src_name;
+    if (entity) html += '<div class="ev-actions" style="margin-top:6px">' + approxButtonHtml(entity, ev.ts_ms, "Show related activity (approximate)") + '</div>';
+  } else {
+    html += g.events.length ? '<div>GooseChain incidents that list this event:</div>' + list(g.events)
+      : '<div class="dim">No stored GooseChain incident lists this event. An incident names at most 10 events, so it can belong to a larger one.</div>';
+  }
+  const b = c.burst;
+  if (b && b.hits > 1) {
+    html += '<div class="ev-actions" style="margin-top:6px"><button type="button" class="secondary" data-gw-action="open-burst" data-gw-group="' + esc(b.group) + '" data-gw-since="' + Number(b.first_ms)
+      + '" data-gw-until="' + Number(b.last_ms) + '" data-gw-noise="' + (b.suppressed ? 1 : 0) + '">Show this burst: ' + (b.capped ? "at least " : "") + plural(b.hits, "event") + ' over ' + durationText(b.last_ms - b.first_ms) + '</button></div>';
+  }
+
+  // Timeline
+  html += '<h3>Around the same time</h3>';
+  const r = c.related;
+  if (!r) return html + NOT_READ;
+  const hidden = (n, side) => n ? '<li class="dim">' + num(n) + ' more ' + side + '</li>' : '';
+  const item = e => '<li class="' + (e.known_noise ? "quiet" : "") + '">'
+    + line(e, e.why.map(w => esc(WHY_RELATED[w] || w)).join(", ") + (e.known_noise ? " · suppressed" : "")) + '</li>';
+  const isBefore = e => e.ts_ms < ev.ts_ms || (e.ts_ms === ev.ts_ms && e.event_id < ev.event_id);
+  if (!r.events.length) return html + '<div class="dim">No other stored event within ' + num(r.window_hours) + ' hours shares its source, target or container.</div>';
+  return html + '<ul class="ev-timeline">' + hidden(r.more_before, "earlier") + r.events.filter(isBefore).map(item).join("")
+    + '<li class="now"><strong>This event</strong> <span class="dim mono">' + esc(ev.ts_local) + '</span></li>'
+    + r.events.filter(e => !isBefore(e)).map(item).join("") + hidden(r.more_after, "later") + '</ul>'
+    + '<div class="dim">From all tools, up to ' + num(r.window_hours) + ' hours before and after.</div>';
+}
+
+/** Button for the events of one source in the 24 hours up to a time, when the exact events are not known. */
+function approxButtonHtml(entity, untilMs, text, cls) {
+  return '<button type="button" class="' + (cls || "secondary") + '" data-gw-action="approx-events" data-gw-value="' + esc(entity) + '" data-gw-until="' + Number(untilMs || 0) + '">' + esc(text) + '</button>';
+}
+
+/** Show the last 24 hours of one source up to a time, labelled as an approximation. */
+function showApproximate(entity, untilMs) {
+  const exact = /^[0-9.]+$|:.*:/.test(entity);  // an IP or MAC address; anything else is searched as text
+  const day = 24 * 3600 * 1000;
+  showFiltered({ src: exact ? entity : "", since: untilMs ? String(untilMs - day) : "", until: untilMs ? String(untilMs) : "", approx: "1" }, exact ? "" : entity, false);
+}
+
+/** Replace every filter with these, and bring the event list on screen from any view. */
+async function showFiltered(values, search, hideNoise) {
+  for (const id of ["f-kind", "f-risk", "f-vlan"]) document.getElementById(id).value = "all";
+  document.getElementById("f-q").value = search;
+  document.getElementById("f-port").value = "";
+  document.getElementById("f-range").value = "all";
+  document.getElementById("f-hide-noise").checked = hideNoise;
+  document.getElementById("f-cs-only").checked = false;
+  document.getElementById("f-rollup").checked = false;
+  clearChips();
+  Object.assign(pins, values);
+  incidentView = false;
+  const otherTool = activeTool !== "all";
+  activeTool = "all";
+  document.getElementById("f-tool").value = "all";
+  renderFeedActiveState();
+  showChipState();
+  closeDossierDrawer();
+  if (gwCurrentView !== "security") switchView("security");
+  await (otherTool ? loadAll() : loadEvents(0));
+  scrollToStream();
 }
 
 function eventDetailHtml(d) {
@@ -4659,9 +4982,12 @@ function eventDetailHtml(d) {
     + '<h3>Act</h3><div class="ev-actions">'
     + '<button type="button" data-gw-action="rule-form">Create suppression rule</button>'
     + (ev.src_ip && gwDossierIps.has(ev.src_ip) ? '<button type="button" class="secondary" data-gw-action="dossier" data-gw-value="' + esc(ev.src_ip) + '">Open attacker dossier</button>' : '')
+    + (ev.src_ip || ev.src_mac || ev.src_device ? '<button type="button" class="secondary" data-gw-action="entity-view" data-gw-value="' + esc(ev.src_ip || ev.src_mac || ev.src_device) + '">Open entity view</button>' : '')
+    + '<button type="button" class="secondary" data-gw-action="copy-event-link">Copy link</button>'
     + '<button type="button" class="secondary" data-gw-action="pelicancase-capture" data-gw-ip="' + esc(ev.src_ip) + '" data-gw-mac="' + esc(ev.src_mac) + '" data-gw-event-id="' + esc(ev.event_id) + '">PelicanCase triage</button>'
     + (ev.src_mac || ev.src_ip ? '<button type="button" class="danger" data-gw-action="goosecage-quarantine" data-gw-ip="' + esc(ev.src_ip) + '" data-gw-mac="' + esc(ev.src_mac) + '">GooseCage quarantine</button>' : '')
-    + '</div><div id="ev-rule-slot"></div>';
+    + '</div><div id="ev-link-status" class="dim" role="status"></div><div id="ev-rule-slot"></div>'
+    + '<div id="ev-context"><p class="dim">Loading related events...</p></div>';
 
   let raw = ev.raw_json || "{}";
   try { raw = JSON.stringify(JSON.parse(raw), null, 2); } catch (_) {}
@@ -4683,6 +5009,7 @@ function pivotFromEvent(what) {
   document.getElementById("f-q").value = "";
   document.getElementById("f-port").value = "";
   clearChips();
+  if (gwCurrentView !== "security") switchView("security");
   // A suppressed event would otherwise vanish from its own results.
   if (ev.known_noise) document.getElementById("f-hide-noise").checked = false;
   if (what === "source") {
@@ -4920,6 +5247,7 @@ async function loadAll() {
 }
 
 readViewFromUrl();
+if (eventFromSearch(location.search)) openEventDrawer(eventFromSearch(location.search));
 loadAll();
 
 
@@ -5196,6 +5524,27 @@ function pbListHtml(items, emptyText) {
     }
     return '<li>' + esc(it) + '</li>';
   }).join("");
+}
+
+/** A device or address that opens its entity view. */
+function entityLinkHtml(entity, label) {
+  const text = label || entity || "";
+  if (!entity || entity === "unknown") return esc(text);
+  return '<button type="button" class="linkish" data-gw-action="entity-view" data-gw-value="' + esc(entity) + '">' + esc(text) + '</button>';
+}
+
+/**
+ * Summary cell of a GooseChain row in an archived brief. It opens the stored event, or an
+ * approximate filter when the event is gone or could not be matched.
+ */
+function briefChainHtml(c, generatedMs) {
+  const title = c.title || c.message || "GooseChain incident";
+  const link = c.link || {};
+  if (link.event_id) {
+    return eventLinkHtml(link.event_id, title) + (link.state === "updated" ? '<div class="dim">GooseChain has updated this incident since the brief.</div>' : '');
+  }
+  return esc(title) + '<div class="dim">' + (link.state === "gone" ? 'The original event is no longer stored. ' : '')
+    + (c.entity && c.entity !== "unknown" ? approxButtonHtml(c.entity, c.ts_ms || generatedMs, "Show its events from that day (approximate)", "linkish") : '') + '</div>';
 }
 
 /** Badge class for a risk label such as CRITICAL / HIGH / MEDIUM. */
@@ -5533,8 +5882,8 @@ function renderPelicanBrief(d) {
     : chains.map(c => '<tr>'
         + '<td class="mono">' + esc(c.ts_local || "") + '</td>'
         + '<td>' + pbRiskBadge(c.risk_label) + '</td>'
-        + '<td class="mono">' + esc(c.entity || "") + '</td>'
-        + '<td>' + esc(c.title || c.message || "") + '</td>'
+        + '<td class="mono">' + entityLinkHtml(c.entity) + '</td>'
+        + '<td>' + briefChainHtml(c, pbNum(d.generated_ms)) + '</td>'
         + '</tr>').join(""));
 
   // GooseIntel external attacker dossiers (clickable -> Attacker Dossier Drawer).
@@ -5569,7 +5918,7 @@ function renderPelicanBrief(d) {
   pbHtml("pb-devices-body", devs.length === 0
     ? '<tr><td colspan="4" class="dim">None recorded.</td></tr>'
     : devs.map(v => '<tr>'
-        + '<td class="mono">' + esc(v.label || v.src_ip || "") + '</td>'
+        + '<td class="mono">' + entityLinkHtml(v.src_ip || v.label, v.label) + '</td>'
         + '<td class="mono">' + pbNum(v.event_count).toLocaleString() + '</td>'
         + '<td class="mono">' + pbNum(v.actionable_count) + '</td>'
         + '<td>' + pbRiskBadge(v.max_risk_label) + '</td>'
@@ -6024,6 +6373,8 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                 self.handle_incidents(qs)
             elif path == "/api/event":
                 self.handle_event_detail(qs)
+            elif path == "/api/event/context":
+                self.handle_event_context(qs)
             elif path == "/api/scanners":
                 self.handle_scanners(qs)
             elif path == "/api/suppressions":
@@ -6419,6 +6770,11 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                 rep = json.loads(row["report_json"] or "{}")
             except Exception:
                 rep = {}
+            if goosewatch_context is not None:
+                try:
+                    goosewatch_context.link_brief_chains(conn, rep)
+                except (sqlite3.Error, TypeError, ValueError) as exc:  # the brief itself matters more
+                    print(f"[goosewatch] brief rows are not linked: {exc}", file=sys.stderr, flush=True)
             self.send_json({
                 "commander": "GooseWatch",
                 "module": "PelicanBrief",
@@ -8001,13 +8357,14 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-        henhouse_health = {"degraded": False, "degraded_targets": []}
+        henhouse_health = {"known": False, "degraded": False, "degraded_targets": []}
         hh_path = Path(os.environ.get("GOOSECHAIN_HENHOUSE_STATE", "/var/lib/honksec/henhouse/state.json"))
         if hh_path.is_file():
             try:
                 hdata = json.loads(hh_path.read_text(encoding="utf-8"))
                 bh = hdata.get("backup_health") or {}
                 henhouse_health = {
+                    "known": bool(bh),
                     "degraded": bool(bh.get("degraded", False)),
                     "degraded_targets": list(bh.get("degraded_targets") or []),
                 }
@@ -8120,6 +8477,9 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
             reply = {"total": total, "folded_count": folded, "events": events}
             if (qs.get("explain") or ["0"])[0] == "1":
                 reply["explain_engine"] = explain_rows(conn, events)
+            if (qs.get("trend") or ["0"])[0] == "1":
+                rules = context_rules() if goosewatch_context is not None else None
+                add_trends(conn, events, [goosewatch_context.event_item(ev, rules) for ev in events] if rules else [])
             self.send_json(reply)
         finally:
             conn.close()
@@ -8151,6 +8511,23 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                 "now_ms": int(time.time() * 1000),
                 "source": source_context(conn, ev),
             })
+        finally:
+            conn.close()
+
+    def handle_event_context(self, qs: dict[str, list[str]]) -> None:
+        """GET /api/event/context?id=...: how one event relates to what every tool has stored."""
+        if goosewatch_context is None:
+            self.send_json({"error": "goosewatch_context.py is not installed next to the web server"},
+                           HTTPStatus.NOT_IMPLEMENTED)
+            return
+        conn = get_db()
+        try:
+            row = conn.execute("SELECT * FROM events WHERE event_id = ?", ((qs.get("id") or [""])[0],)).fetchone()
+            if row is None:
+                self.send_json({"error": "no such event"}, HTTPStatus.NOT_FOUND)
+                return
+            self.send_json(goosewatch_context.event_context(
+                conn, dict(row), context_rules(), DB_PATH, int(time.time() * 1000)))
         finally:
             conn.close()
 

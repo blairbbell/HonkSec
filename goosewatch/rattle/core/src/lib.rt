@@ -4,8 +4,9 @@
 //! Purpose:
 //!   Formally verified, panic-free, terminating (#![total]) risk classification
 //!   core for UniFi honeypot hits, IPS alerts, firewall blocks, and blocked
-//!   traffic flows. Also explains stored verdicts (explain mode) and scores
-//!   groups of related events (rollup mode).
+//!   traffic flows. Also explains stored verdicts (explain mode), scores
+//!   groups of related events (rollup mode), and names the direction of
+//!   repeated activity (trend mode).
 //! 
 //! Security & Verification Invariants:
 //!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop
@@ -531,6 +532,40 @@ pub fn incident_priority(
 }
 
 // =============================================================================
+// Trend mode: is one kind of activity new, rising, steady or falling?
+// =============================================================================
+
+/// Trend codes (proved bounded in 0..=4).
+pub const TREND_QUIET: u8 = 0;
+pub const TREND_NEW: u8 = 1;
+pub const TREND_RISING: u8 = 2;
+pub const TREND_FALLING: u8 = 3;
+pub const TREND_STEADY: u8 = 4;
+
+/// Compares the last 24 hours (recent) with the 24 hours before (previous).
+/// `older` counts everything before those two days, so that activity which
+/// returns after a pause is not called new. A change counts only from 4 events
+/// up and at least a doubling or halving; anything smaller is steady. Halving
+/// instead of doubling keeps the arithmetic free of overflow.
+pub fn activity_trend(recent: u32, previous: u32, older: u32) -> u8
+    ensures { result ≡ specs.trend recent previous older }
+    ensures bounded { result ≤ 4 }
+    ensures never_seen_before { result ≡ 1 → older ≡ 0 }
+{
+    if recent == 0 && previous == 0 {
+        TREND_QUIET
+    } else if previous == 0 && older == 0 {
+        TREND_NEW
+    } else if recent >= 4 && recent / 2 >= previous {
+        TREND_RISING
+    } else if previous >= 4 && previous / 2 >= recent {
+        TREND_FALLING
+    } else {
+        TREND_STEADY
+    }
+}
+
+// =============================================================================
 // Tests: worked examples, run by `bazel test //...`
 // =============================================================================
 
@@ -568,4 +603,17 @@ fn raises_only_internal_sweeps()
     assert!(incident_priority(6, 1, RISK_INFO, false, false, false, false) == RISK_INFO);
     assert!(incident_pattern(9, 6, 1, false, false, 5, false) == PATTERN_PORT_SWEEP);
     assert!(incident_pattern(9, 6, 1, false, false, 5, true) == PATTERN_WAN_SCANNER_BURST);
+}
+
+/// Small counts are not a trend, and a return after a pause is not new.
+#[test]
+fn names_the_direction_of_activity()
+    panics_only_if { ⊤ }
+{
+    assert!(activity_trend(0, 0, 9) == TREND_QUIET);
+    assert!(activity_trend(1, 0, 0) == TREND_NEW);
+    assert!(activity_trend(1, 0, 9) == TREND_STEADY);
+    assert!(activity_trend(4, 2, 0) == TREND_RISING);
+    assert!(activity_trend(2, 4, 0) == TREND_FALLING);
+    assert!(activity_trend(5, 3, 0) == TREND_STEADY);
 }

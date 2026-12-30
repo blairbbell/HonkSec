@@ -7,9 +7,10 @@
 //!   Command-line interface wrapping the formally verified #![total] Rattle
 //!   core (honeypot_audit_core). Reads tab-separated security event records
 //!   from stdin or --input PATH, classifies every record via the proved core
-//!   functions, and emits tab-separated risk verdicts on stdout. Two further
-//!   modes explain stored verdicts (--explain) and score groups of related
-//!   events (--rollup). Every mode reads a whole batch in one run.
+//!   functions, and emits tab-separated risk verdicts on stdout. Three
+//!   further modes explain stored verdicts (--explain), score groups of related
+//!   events (--rollup) and name the direction of activity (--trend). Every mode
+//!   reads a whole batch in one run.
 //!
 //! --classify input (10 columns per line; blank lines and # comments skipped):
 //!   event_id\tkind\tsrc_vlan\tdst_vlan\tdst_port\twan_inbound\tunknown_device\tport_sweep\tips_high_sev\tknown_noise
@@ -29,7 +30,14 @@
 //! --rollup output (6 columns per line):
 //!   group_id\tincident_priority\tpriority_label\tpattern_code\tpattern\tneeds_attention
 //!
-//! In --explain and --rollup, counts and minutes above the u32 limit are capped
+//! --trend input (4 columns per line; the counts are for the last 24 hours, the
+//! 24 hours before that, and everything earlier):
+//!   id\trecent\tprevious\tolder
+//!
+//! --trend output (3 columns per line):
+//!   id\ttrend_code\ttrend
+//!
+//! In --explain, --rollup and --trend, counts and minutes above the u32 limit are capped
 //! to it, so a very large group is still scored.
 //!
 //! Safety & Security Model:
@@ -44,7 +52,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::process;
 
-const VERSION: &str = "1.1.0";
+const VERSION: &str = "1.2.0";
 
 /// What to do with the input rows.
 #[derive(Clone, Copy, PartialEq)]
@@ -52,6 +60,7 @@ enum Mode {
     Classify,
     Explain,
     Rollup,
+    Trend,
 }
 
 /// Parsed CLI configuration.
@@ -96,12 +105,14 @@ fn print_usage() {
     println!("  honeypot-audit --classify [--input PATH] [--summary]");
     println!("  honeypot-audit --explain  [--input PATH] [--summary]");
     println!("  honeypot-audit --rollup   [--input PATH] [--summary]");
+    println!("  honeypot-audit --trend    [--input PATH] [--summary]");
     println!("  honeypot-audit --help | --version");
     println!();
     println!("OPTIONS:");
     println!("  --classify        Read 10-column event TSV (stdin or --input) and emit 6-column verdict TSV");
     println!("  --explain         Read 9-column stored-verdict TSV and emit 10-column reason and action TSV");
     println!("  --rollup          Read 10-column event-group TSV and emit 6-column incident TSV");
+    println!("  --trend           Read 4-column activity-count TSV and emit 3-column trend TSV");
     println!("  --input PATH      Read event TSV from PATH instead of stdin");
     println!("  --summary         Print aggregate counts to stderr when done");
     println!("  -V, --version     Show version");
@@ -111,7 +122,7 @@ fn print_usage() {
 /// Records the chosen mode, refusing two different ones.
 fn choose_mode(current: Option<Mode>, wanted: Mode) -> Result<Option<Mode>, String> {
     match current {
-        Some(m) if m != wanted => Err("choose only one of --classify, --explain, --rollup".to_string()),
+        Some(m) if m != wanted => Err("choose only one of --classify, --explain, --rollup, --trend".to_string()),
         _ => Ok(Some(wanted)),
     }
 }
@@ -141,6 +152,9 @@ fn parse_args() -> Result<Config, String> {
             }
             "--rollup" => {
                 mode = choose_mode(mode, Mode::Rollup)?;
+            }
+            "--trend" => {
+                mode = choose_mode(mode, Mode::Trend)?;
             }
             "--summary" => {
                 summary = true;
@@ -511,7 +525,33 @@ fn rollup_row(cols: &[&str]) -> Option<String> {
     ))
 }
 
-/// Runs --explain or --rollup over every line. Malformed rows are counted and
+/// Name of a verified trend (0..=4).
+fn trend_name(code: u8) -> &'static str {
+    match code {
+        honeypot_audit_core::TREND_QUIET => "quiet",
+        honeypot_audit_core::TREND_NEW => "new",
+        honeypot_audit_core::TREND_RISING => "rising",
+        honeypot_audit_core::TREND_FALLING => "falling",
+        honeypot_audit_core::TREND_STEADY => "steady",
+        _ => "unknown",
+    }
+}
+
+/// Names the direction of one kind of activity. Returns None if the row is malformed.
+fn trend_row(cols: &[&str]) -> Option<String> {
+    if cols.len() < 4 {
+        return None;
+    }
+    let recent = parse_count(cols[1])?;
+    let previous = parse_count(cols[2])?;
+    let older = parse_count(cols[3])?;
+
+    // Invoke the formally verified #![total] Rattle core function.
+    let trend = honeypot_audit_core::activity_trend(recent, previous, older);
+    Some(format!("{}\t{}\t{}", cols[0].trim(), trend, trend_name(trend)))
+}
+
+/// Runs --explain, --rollup or --trend over every line. Malformed rows are counted and
 /// skipped with a warning, like in --classify.
 fn process_rows<R: BufRead, W: Write>(
     mode: Mode,
@@ -526,7 +566,11 @@ fn process_rows<R: BufRead, W: Write>(
             continue;
         }
         let cols: Vec<&str> = line.split('\t').collect();
-        let row = if mode == Mode::Explain { explain_row(&cols) } else { rollup_row(&cols) };
+        let row = match mode {
+            Mode::Explain => explain_row(&cols),
+            Mode::Trend => trend_row(&cols),
+            _ => rollup_row(&cols),
+        };
         match row {
             Some(text) => {
                 counts.total += 1;
