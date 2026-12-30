@@ -1822,9 +1822,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     white-space: nowrap;
   }
 
-  .b-CRITICAL { background: rgba(255, 42, 133, 0.22); color: #ff69ad; border: 1px solid var(--magenta); box-shadow: 0 0 10px rgba(255, 42, 133, 0.45); }
+  .b-CRITICAL, .b-CRIT { background: rgba(255, 42, 133, 0.22); color: #ff69ad; border: 1px solid var(--magenta); box-shadow: 0 0 10px rgba(255, 42, 133, 0.45); }
   .b-HIGH     { background: rgba(255, 107, 53, 0.22); color: #ff9d73; border: 1px solid var(--high-orange); }
-  .b-MEDIUM   { background: rgba(255, 183, 3, 0.18);  color: #ffd166; border: 1px solid var(--amber); }
+  .b-MEDIUM, .b-MED { background: rgba(255, 183, 3, 0.18);  color: #ffd166; border: 1px solid var(--amber); }
   .b-LOW      { background: rgba(0, 240, 255, 0.14);  color: var(--cyan); border: 1px solid rgba(0, 240, 255, 0.5); }
   .b-INFO     { background: rgba(157, 78, 221, 0.14); color: var(--violet-soft); border: 1px solid rgba(157, 78, 221, 0.35); }
   .b-CS       { background: rgba(57, 255, 20, 0.16);  color: var(--kaiju-green); border: 1px solid var(--kaiju-green); box-shadow: 0 0 8px rgba(57, 255, 20, 0.3); }
@@ -1836,7 +1836,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   tr.ev-alert-3 td { background: rgba(255, 107, 53, 0.08); }
   tr.ev-alert-4 td:first-child { box-shadow: inset 4px 0 0 var(--magenta); }
   tr.ev-alert-3 td:first-child { box-shadow: inset 4px 0 0 var(--high-orange); }
-  tr.ev-quiet td { opacity: 0.72; }
+  tr.ev-quiet td { opacity: 0.85; }  /* lower than this and dim text drops under 4.5:1 */
   tr.ev-quiet:hover td { opacity: 1; }
 
   /* Telemetry strip, one-click filters, and row density of the event stream */
@@ -2466,6 +2466,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   @media (max-width: 720px) { .pb-hero { grid-template-columns:1fr; } }
   .pb-grade-box { display:flex; flex-direction:column; align-items:center; justify-content:center; padding:14px; border-radius:10px; background:rgba(8,12,24,0.85); border:1px solid rgba(0,240,255,0.25); text-align:center; }
   .pb-grade-val { font-size:2.6rem; font-weight:900; line-height:1; letter-spacing:0.04em; }
+  .pb-grade-UNKNOWN { color: var(--text-dim); }
   .pb-grade-GREEN { color:#39ff14; text-shadow:0 0 16px rgba(57,255,20,0.5); }
   .pb-grade-AMBER { color:#ffd166; text-shadow:0 0 16px rgba(255,209,102,0.5); }
   .pb-grade-ORANGE { color:#ff8c42; text-shadow:0 0 16px rgba(255,140,66,0.55); }
@@ -2771,9 +2772,62 @@ INDEX_HTML = r"""<!DOCTYPE html>
     .dossier-foot { padding: 10px 14px; }
     .dossier-btn { width: 100%; text-align: center; }
   }
+
+  /* =========================================================================
+     Panel states, refresh bar, and accessibility
+     ========================================================================= */
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  :focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  tr:focus-visible { outline-offset: -2px; }
+  .skip-link { position: fixed; top: -80px; left: 12px; z-index: 10000; padding: 10px 16px; border-radius: 8px; background: var(--cyan); color: #090514; font-weight: 700; }
+  .skip-link:focus { top: 12px; }
+  #gw-main { scroll-margin-top: 80px; outline: none; }
+
+  .gw-state { font-size: 12px; line-height: 1.5; color: var(--text-dim); overflow-wrap: anywhere; }
+  .gw-state strong { color: var(--text-main); }
+  .kv .gw-state strong { display: inline; font-family: inherit; font-size: inherit; text-transform: none; }
+  .gw-state button { margin-left: 6px; padding: 4px 10px; }
+  .gw-state-error, .gw-state-stale { padding: 8px 12px; border: 1px solid var(--amber); border-left-width: 4px; border-radius: 8px; background: rgba(255, 183, 3, 0.08); color: var(--text-main); }
+  .gw-state-error { border-color: var(--magenta); background: rgba(255, 42, 133, 0.1); }
+  .gw-notice { margin-bottom: 10px; }
+  .gw-notice:empty { display: none; }
+  [aria-busy="true"] { cursor: progress; }
+
+  .gw-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 14px; font-size: 12px; color: var(--text-dim); }
+  .gw-toolbar label { display: inline-flex; align-items: center; gap: 6px; }
+  .gw-toolbar .push { margin-left: auto; }
+  .new-data { position: sticky; top: 70px; z-index: 50; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; padding: 8px 12px; border: 1px solid var(--cyan); border-radius: 8px; background: #10213a; font-size: 12px; }
+  .new-data[hidden] { display: none; }
+  @media (max-width: 720px) { .new-data { top: 126px; } }  /* the navigation has two rows there */
+
+  /* Buttons that read as plain text: they give keyboards and screen readers a real control. */
+  .text-btn, .text-btn:hover { padding: 0; border: 0; border-radius: 4px; background: none; box-shadow: none; transform: none; color: inherit; font: inherit; letter-spacing: inherit; text-align: left; text-transform: inherit; white-space: inherit; }
+
+  .gw-tip { position: fixed; z-index: 10001; max-width: min(320px, calc(100vw - 16px)); padding: 8px 10px; border: 1px solid var(--cyan); border-radius: 8px; background: #0b0618; color: var(--text-main); font-size: 12px; line-height: 1.4; pointer-events: none; }
+  .gw-help { width: min(520px, calc(100vw - 24px)); padding: 18px 20px; border: 1px solid var(--border-cyan); border-radius: 12px; background: #0d0620; color: var(--text-main); font-size: 13px; }
+  .gw-help::backdrop { background: rgba(5, 6, 15, 0.78); }
+  .gw-help h2 { margin: 0 0 12px; font-size: 16px; }
+  .gw-help dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0 0 14px; }
+  .gw-help dd { margin: 0; }
+  .gw-help kbd { padding: 1px 7px; border: 1px solid var(--border-neon); border-radius: 4px; font-family: var(--mono); font-size: 12px; }
+  .gw-help .toggle-lbl { margin-bottom: 14px; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+    button:hover, .feed-card:hover { transform: none; }
+  }
 </style>
 </head>
 <body>
+<a class="skip-link" href="#gw-main" data-gw-action="skip">Skip to main content</a>
 <div class="wrap">
   <!-- Sticky top navigation: Security Ops / PelicanBrief / FlockWatch (always visible, phone friendly) -->
   <nav class="gw-topnav" id="gw-topnav" aria-label="GooseWatch views">
@@ -2782,6 +2836,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <button type="button" class="gw-nav-btn" id="nav-btn-birdbrain" onclick="switchView('birdbrain')"><img class="gw-nav-icon" src="/static/icons/birdbrain.png" alt="">BirdBrain</button>
     <button type="button" class="gw-nav-btn" id="nav-btn-flockwatch" onclick="switchView('flockwatch')"><img class="gw-nav-icon" src="/static/icons/flockwatch.png" alt="">FlockWatch</button>
   </nav>
+
+  <section class="gw-toolbar" aria-label="Refresh and keyboard settings">
+    <label>Auto-refresh
+      <select id="auto-secs" onchange="setAutoRefresh(this.value)">
+        <option value="0">Off</option>
+        <option value="30">Every 30 seconds</option>
+        <option value="60">Every minute</option>
+        <option value="300">Every 5 minutes</option>
+      </select>
+    </label>
+    <button type="button" class="secondary" id="auto-pause" onclick="toggleAutoPause()" hidden>Pause</button>
+    <span id="refresh-info"></span>
+    <button type="button" class="secondary push" onclick="openHelp()">Keyboard shortcuts</button>
+  </section>
 
   <!-- HERO BANNER WITH INLINE RETROWAVE GODZILLA + CYBER-GOOSE + CYBER-PELICAN SVG -->
   <header class="hero">
@@ -2911,6 +2979,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
   </header>
 
+  <main id="gw-main" tabindex="-1">
   <!-- FLOCKWATCH COMPACT HEALTH STRIP & VIEW SWITCHER -->
   <section class="fw-strip" id="fw-health-strip">
     <div class="fw-strip-left">
@@ -2920,7 +2989,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <span class="fw-pill" id="fw-strip-ram">RAM Avail: --</span>
       <span class="fw-pill" id="fw-strip-temp">Temp: --</span>
       <span class="fw-pill" id="fw-strip-db">DB/WAL: --</span>
-      <span class="fw-pill ok" id="fw-strip-flags">0 hung · 0 retry loops</span>
+      <span class="fw-pill" id="fw-strip-flags">Flags: --</span>
     </div>
     <div class="view-tabs">
       <button class="view-tab active" id="tab-btn-security" onclick="switchView('security')">Security Ops</button>
@@ -2988,15 +3057,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <table class="dense">
           <thead>
             <tr>
-              <th>Resource</th>
-              <th>Kind</th>
-              <th>Classification</th>
-              <th>Severity</th>
-              <th>Avg / p95 ms (24h)</th>
-              <th>RSS MB</th>
-              <th>HB Age</th>
-              <th>Fail / Rst 1h</th>
-              <th>Action</th>
+              <th scope="col">Resource</th>
+              <th scope="col">Kind</th>
+              <th scope="col">Classification</th>
+              <th scope="col">Severity</th>
+              <th scope="col">Avg / p95 ms (24h)</th>
+              <th scope="col">RSS MB</th>
+              <th scope="col">HB Age</th>
+              <th scope="col">Fail / Rst 1h</th>
+              <th scope="col">Action</th>
             </tr>
           </thead>
           <tbody id="fw-resources-body">
@@ -3015,11 +3084,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <table class="dense">
           <thead>
             <tr>
-              <th>Timestamp</th>
-              <th>Resource</th>
-              <th>Action</th>
-              <th>Outcome</th>
-              <th>Detail</th>
+              <th scope="col">Timestamp</th>
+              <th scope="col">Resource</th>
+              <th scope="col">Action</th>
+              <th scope="col">Outcome</th>
+              <th scope="col">Detail</th>
             </tr>
           </thead>
           <tbody id="fw-heals-body">
@@ -3054,7 +3123,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <section class="pb-hero">
       <div class="pb-grade-box">
         <div class="dim" style="font-size:0.74rem; text-transform:uppercase; letter-spacing:0.08em;">Posture Grade</div>
-        <div class="pb-grade-val pb-grade-GREEN" id="pb-grade">--</div>
+        <div class="pb-grade-val pb-grade-UNKNOWN" id="pb-grade">--</div>
         <div class="mono" style="margin-top:6px; font-size:0.85rem;" id="pb-status">STATUS: --</div>
         <div class="dim mono" style="margin-top:4px; font-size:0.78rem;" id="pb-score">Threat Score: -- / 100</div>
       </div>
@@ -3118,11 +3187,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <table class="dense">
             <thead>
               <tr>
-                <th>Host</th>
-                <th>Findings</th>
-                <th>Max CVSS</th>
-                <th>Open Ports</th>
-                <th>Top Active Finding</th>
+                <th scope="col">Host</th>
+                <th scope="col">Findings</th>
+                <th scope="col">Max CVSS</th>
+                <th scope="col">Open Ports</th>
+                <th scope="col">Top Active Finding</th>
               </tr>
             </thead>
             <tbody id="pb-gb-body"><tr><td colspan="5" class="dim">No High/Medium findings.</td></tr></tbody>
@@ -3140,13 +3209,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <table class="dense">
           <thead>
             <tr>
-              <th>Module</th>
-              <th>Total 24h</th>
-              <th>Critical</th>
-              <th>High</th>
-              <th>Medium</th>
-              <th>Low / Info</th>
-              <th>Actionable</th>
+              <th scope="col">Module</th>
+              <th scope="col">Total 24h</th>
+              <th scope="col">Critical</th>
+              <th scope="col">High</th>
+              <th scope="col">Medium</th>
+              <th scope="col">Low / Info</th>
+              <th scope="col">Actionable</th>
             </tr>
           </thead>
           <tbody id="pb-tools-body"><tr><td colspan="7" class="dim">Loading...</td></tr></tbody>
@@ -3163,7 +3232,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <div class="tbl-wrap">
           <table class="dense">
             <thead>
-              <tr><th>Time</th><th>Risk</th><th>Entity</th><th>Summary</th></tr>
+              <tr><th scope="col">Time</th><th scope="col">Risk</th><th scope="col">Entity</th><th scope="col">Summary</th></tr>
             </thead>
             <tbody id="pb-chains-body"><tr><td colspan="4" class="dim">None in 24h window.</td></tr></tbody>
           </table>
@@ -3178,7 +3247,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <div class="tbl-wrap">
           <table class="dense">
             <thead>
-              <tr><th>IP &amp; ASN</th><th>Score</th><th>Local Impact</th><th>Attribution &amp; Verdict</th></tr>
+              <tr><th scope="col">IP &amp; ASN</th><th scope="col">Score</th><th scope="col">Local Impact</th><th scope="col">Attribution &amp; Verdict</th></tr>
             </thead>
             <tbody id="pb-intel-body"><tr><td colspan="4" class="dim">No external dossiers.</td></tr></tbody>
           </table>
@@ -3194,7 +3263,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="tbl-wrap">
         <table class="dense">
           <thead>
-            <tr><th>Device / IP</th><th>Events (24h)</th><th>Actionable</th><th>Max Risk</th></tr>
+            <tr><th scope="col">Device / IP</th><th scope="col">Events (24h)</th><th scope="col">Actionable</th><th scope="col">Max Risk</th></tr>
           </thead>
           <tbody id="pb-devices-body"><tr><td colspan="4" class="dim">None recorded.</td></tr></tbody>
         </table>
@@ -3213,7 +3282,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
       <div class="pb-controls">
-        <input type="search" id="bb-search" class="bb-search" placeholder="Filter host IP, name, VLAN..." oninput="bbRenderProfilesTable()" />
+        <input type="search" id="bb-search" class="bb-search" aria-label="Filter host profiles" placeholder="Filter host IP, name, VLAN..." oninput="bbRenderProfilesTable()" />
         <button type="button" class="chip" data-density-toggle title="Smaller rows in every table">Compact</button>
         <button class="btn" onclick="loadBirdBrain()">Refresh</button>
       </div>
@@ -3238,7 +3307,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="kpi">
         <div class="kpi-label">Learning / Frozen</div>
         <div class="kpi-val green" id="bb-kpi-maturity">--</div>
-        <div class="kpi-sub" id="bb-kpi-suppress">0 suppress-eligible</div>
+        <div class="kpi-sub" id="bb-kpi-suppress">-- suppress-eligible</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">Pending Drift</div>
@@ -3256,23 +3325,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="panel-head" style="flex-wrap:wrap; gap:8px;">
         <h2>DRIFT CANDIDATES (ANTI-POISONING REVIEW QUEUE)</h2>
         <div class="bb-filter-row">
-          <button type="button" class="bb-pill-btn active" id="bb-df-pending" onclick="setBbDriftFilter('pending')">Pending</button>
-          <button type="button" class="bb-pill-btn" id="bb-df-approved" onclick="setBbDriftFilter('approved')">Approved</button>
-          <button type="button" class="bb-pill-btn" id="bb-df-dismissed" onclick="setBbDriftFilter('dismissed')">Dismissed</button>
-          <button type="button" class="bb-pill-btn" id="bb-df-all" onclick="setBbDriftFilter('all')">All</button>
+          <button type="button" class="bb-pill-btn active" aria-pressed="true" id="bb-df-pending" onclick="setBbDriftFilter('pending')">Pending</button>
+          <button type="button" class="bb-pill-btn" aria-pressed="false" id="bb-df-approved" onclick="setBbDriftFilter('approved')">Approved</button>
+          <button type="button" class="bb-pill-btn" aria-pressed="false" id="bb-df-dismissed" onclick="setBbDriftFilter('dismissed')">Dismissed</button>
+          <button type="button" class="bb-pill-btn" aria-pressed="false" id="bb-df-all" onclick="setBbDriftFilter('all')">All</button>
         </div>
       </div>
       <div class="tbl-wrap">
         <table class="dense">
           <thead>
             <tr>
-              <th>Host</th>
-              <th>Type</th>
-              <th>Observed Value</th>
-              <th>Detail</th>
-              <th>Hits</th>
-              <th>Status</th>
-              <th>Action</th>
+              <th scope="col">Host</th>
+              <th scope="col">Type</th>
+              <th scope="col">Observed Value</th>
+              <th scope="col">Detail</th>
+              <th scope="col">Hits</th>
+              <th scope="col">Status</th>
+              <th scope="col">Action</th>
             </tr>
           </thead>
           <tbody id="bb-drift-body"><tr><td colspan="7" class="dim">Loading drift candidates...</td></tr></tbody>
@@ -3289,13 +3358,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <table class="dense">
           <thead>
             <tr>
-              <th>Host / VLAN</th>
-              <th>Maturity</th>
-              <th>24h Schedule (local time)</th>
-              <th>Baseline Footprint</th>
-              <th>24h Vol</th>
-              <th>Score / Class</th>
-              <th>Baseline Lock</th>
+              <th scope="col">Host / VLAN</th>
+              <th scope="col">Maturity</th>
+              <th scope="col">24h Schedule (local time)</th>
+              <th scope="col">Baseline Footprint</th>
+              <th scope="col">24h Vol</th>
+              <th scope="col">Score / Class</th>
+              <th scope="col">Baseline Lock</th>
             </tr>
           </thead>
           <tbody id="bb-profiles-body"><tr><td colspan="7" class="dim">Loading host fingerprints...</td></tr></tbody>
@@ -3396,9 +3465,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="filters">
-      <input id="f-q" type="text" maxlength="200" placeholder="Search device, IP, MAC, vendor, signature, policy, flag..." oninput="debounceSearch()">
-      <select id="f-tool" onchange="onToolFilterChange()"><option value="all">All Modules</option></select>
-      <select id="f-kind" onchange="loadEvents(0)">
+      <input id="f-q" aria-label="Search events" type="text" maxlength="200" placeholder="Search device, IP, MAC, vendor, signature, policy, flag..." oninput="debounceSearch()">
+      <select id="f-tool" aria-label="Module" onchange="onToolFilterChange()"><option value="all">All Modules</option></select>
+      <select id="f-kind" aria-label="Kind" onchange="loadEvents(0)">
         <option value="all">Kind: All</option>
         <option value="honeypot">Honeypot</option>
         <option value="recon">Recon (GooseEye)</option>
@@ -3415,7 +3484,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <option value="firewall">Firewall Block</option>
         <option value="flow">Traffic Flow</option>
       </select>
-      <select id="f-risk" onchange="loadEvents(0)">
+      <select id="f-risk" aria-label="Risk" onchange="loadEvents(0)">
         <option value="all">Risk: All</option>
         <option value="4">CRITICAL (4)</option>
         <option value="3">HIGH (3)</option>
@@ -3423,11 +3492,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <option value="1">LOW (1)</option>
         <option value="0">INFO (0)</option>
       </select>
-      <select id="f-vlan" onchange="loadEvents(0)">
+      <select id="f-vlan" aria-label="Source VLAN" onchange="loadEvents(0)">
         <option value="all">VLAN: All</option>
       </select>
-      <input id="f-port" type="number" min="0" max="65535" placeholder="Dst Port (e.g. 22)" onchange="loadEvents(0)">
-      <select id="f-range" onchange="loadAll()">
+      <input id="f-port" aria-label="Target port" type="number" min="0" max="65535" placeholder="Dst Port (e.g. 22)" onchange="loadEvents(0)">
+      <select id="f-range" aria-label="Time range" onchange="loadAll()">
         <option value="24h">Last 24h</option>
         <option value="7d" selected>Last 7 days</option>
         <option value="30d">Last 30 days</option>
@@ -3461,11 +3530,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <table>
           <thead>
             <tr>
-              <th>Device / Source</th>
-              <th>VLAN</th>
-              <th>Hits</th>
-              <th>Ports</th>
-              <th>Max Risk</th>
+              <th scope="col">Device / Source</th>
+              <th scope="col">VLAN</th>
+              <th scope="col">Hits</th>
+              <th scope="col">Ports</th>
+              <th scope="col">Max Risk</th>
             </tr>
           </thead>
           <tbody id="tbl-scanners">
@@ -3484,10 +3553,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <table>
           <thead>
             <tr>
-              <th>Port</th>
-              <th>Service</th>
-              <th>Hits</th>
-              <th>Sources</th>
+              <th scope="col">Port</th>
+              <th scope="col">Service</th>
+              <th scope="col">Hits</th>
+              <th scope="col">Sources</th>
             </tr>
           </thead>
           <tbody id="tbl-ports">
@@ -3548,6 +3617,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="stream-menu" id="columns-panel" hidden></div>
+    <div class="new-data" id="new-data" hidden>
+      <span>New data available. The list was left as it is while you read.</span>
+      <button type="button" class="secondary" data-gw-action="show-new">Show it</button>
+    </div>
     <div class="tbl-wrap">
       <table id="events-table">
         <thead><tr id="events-head"></tr></thead>
@@ -3579,13 +3652,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <table>
         <thead>
           <tr>
-            <th>ID</th>
-            <th>Source MAC / IP</th>
-            <th>Kind</th>
-            <th>Port</th>
-            <th>Policy Match</th>
-            <th>Note</th>
-            <th>Action</th>
+            <th scope="col">ID</th>
+            <th scope="col">Source MAC / IP</th>
+            <th scope="col">Kind</th>
+            <th scope="col">Port</th>
+            <th scope="col">Policy Match</th>
+            <th scope="col">Note</th>
+            <th scope="col">Action</th>
           </tr>
         </thead>
         <tbody id="tbl-rules">
@@ -3596,6 +3669,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </section>
 
   </div>
+  </main>
 
   <footer style="margin-top:20px;padding-top:12px;border-top:1px solid rgba(157,78,221,0.28);display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;font-family:var(--mono);font-size:11px;color:var(--text-dim);">
     <span><strong style="color:var(--cyan)">GOOSEWATCH</strong> // KAIJU GRID &middot; Powered by Server Rattle <span style="color:var(--magenta)">#![total]</span> zero-axiom core</span>
@@ -3605,20 +3679,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
 
 <!-- EVENT DETAIL DRAWER -->
-<aside class="ev-drawer" id="ev-drawer" aria-labelledby="ev-drawer-title">
+<div class="ev-drawer" id="ev-drawer" role="dialog" aria-labelledby="ev-drawer-title">
   <div class="ev-drawer-head">
     <h2 id="ev-drawer-title" tabindex="-1">Event</h2>
     <button type="button" class="secondary" aria-label="Close details" data-gw-action="close-event">&times;</button>
   </div>
   <div class="ev-drawer-body" id="ev-drawer-body"></div>
-</aside>
+</div>
 
 <!-- GOOSEINTEL EXTERNAL ATTACKER DOSSIER DRAWER -->
 <div id="dossier-backdrop" class="dossier-backdrop" role="dialog" aria-modal="true" aria-labelledby="dossier-title" onclick="if(event.target===this) closeDossierDrawer()">
   <div class="dossier-drawer">
     <div class="dossier-head">
       <div style="min-width:0;">
-        <div id="dossier-title" class="dossier-ip">--</div>
+        <div id="dossier-title" class="dossier-ip" role="heading" aria-level="2" tabindex="-1">--</div>
         <div id="dossier-meta" class="dossier-meta">Loading passive dossier...</div>
       </div>
       <button type="button" class="dossier-close" aria-label="Close dossier" onclick="closeDossierDrawer()">&times;</button>
@@ -3632,6 +3706,27 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 </div>
+
+<!-- KEYBOARD SHORTCUT HELP -->
+<dialog class="gw-help" id="gw-help" aria-labelledby="gw-help-title">
+  <h2 id="gw-help-title">Keyboard shortcuts</h2>
+  <dl>
+    <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>Security Ops, PelicanBrief, BirdBrain, FlockWatch</dd>
+    <dt><kbd>/</kbd></dt><dd>Search (Security Ops and BirdBrain)</dd>
+    <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>Next or previous event or incident</dd>
+    <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Previous or next page of the event stream</dd>
+    <dt><kbd>Enter</kbd></dt><dd>Open or close the selected row</dd>
+    <dt><kbd>Esc</kbd></dt><dd>Close the open drawer, then clear the selection</dd>
+    <dt><kbd>?</kbd></dt><dd>Show this help</dd>
+  </dl>
+  <label class="toggle-lbl"><input type="checkbox" id="keys-on" onchange="setKeysOn(this.checked)" checked> Use single-key shortcuts (Enter, Esc and Tab always work)</label>
+  <div><button type="button" onclick="document.getElementById('gw-help').close()">Close</button></div>
+</dialog>
+
+<!-- Read out by screen readers: refresh results, errors, result counts -->
+<div class="sr-only" id="gw-live" role="status" aria-live="polite"></div>
+<!-- Tooltip text for keyboard focus and tap. Hidden from screen readers, which read the title itself. -->
+<div class="gw-tip" id="gw-tip" aria-hidden="true" hidden></div>
 
 <script>
 // ============================================================================
@@ -3657,6 +3752,367 @@ function esc(s) {
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;")
     .replace(/\\/g, "&#92;");
+}
+
+// ---------------------------------------------------------------------------
+// Panel states: loading, no data yet, filtered out, error, stale
+//
+// Every panel loads through loadPanel(). Until the first answer its bodies say
+// "Loading". If a request fails, a notice with a Retry button appears above the
+// panel. Data that was already on screen stays there and is marked stale, so a
+// failed request never looks like "no events" or "all clear".
+// ---------------------------------------------------------------------------
+// name: used in messages. bodies: ids of the elements that hold the data.
+// at: selector of the element the notice goes above (default: the first body).
+// load: repeats this panel's request only.
+const GW_PANELS = {
+  attention: { name: "Needs Attention", bodies: ["attention-body"], load: () => loadAttention() },
+  feeds: { name: "Module feeds", bodies: ["module-feeds-strip"], load: () => loadFeeds() },
+  cage: { name: "GooseCage audit", bodies: ["goosecage-audit-list"], load: () => loadCageAudit() },
+  cases: { name: "PelicanCase bundles", bodies: ["pelicancase-bundle-list"], load: () => loadTriageBundles() },
+  summary: { name: "Summary counts", bodies: [], at: "#view-security > .kpi-row", load: () => loadSummary() },
+  telemetry: { name: "Event counts", bodies: ["tel-strip"], load: () => loadTelemetry() },
+  scanners: { name: "Top scanners and ports", bodies: ["tbl-scanners", "tbl-ports"], at: "#view-security > .split", load: () => loadScanners() },
+  events: { name: "Event stream", bodies: ["tbl-events"], load: () => loadEvents(currentOffset) },
+  rules: { name: "Suppression rules", bodies: ["tbl-rules"], load: () => loadRules() },
+  flockwatch: { name: "FlockWatch", bodies: ["fw-resources-body", "fw-heals-body"], at: "#fw-health-strip", load: () => loadFlockWatch() },
+  birdbrain: { name: "BirdBrain baselines", bodies: ["bb-profiles-body"], at: "#bb-mode-banner", load: () => loadBirdBrainProfiles() },
+  drift: { name: "BirdBrain drift queue", bodies: ["bb-drift-body"], load: () => loadBirdBrainDrift() },
+  briefs: { name: "PelicanBrief archive", bodies: [], at: "#view-pelicanbrief .pb-hero", load: () => loadPelicanBriefsList() },
+  brief: { name: "PelicanBrief", bodies: ["pb-concerns", "pb-actions", "pb-tools-body", "pb-chains-body", "pb-intel-body", "pb-devices-body"],
+    at: "#view-pelicanbrief .pb-hero", load: () => loadPelicanBriefDate(pbWantedDate) },
+  greenbone: { name: "Greenbone snapshot", bodies: [], at: "#pb-gb-summary", load: () => loadGreenboneSnapshot() },
+  // The drawers show their own states, so these entries only serve the Retry button.
+  "event-drawer": { name: "Event details", bodies: ["ev-drawer-title"], load: () => openEventDrawer(expandedEventId) },
+  "dossier-drawer": { name: "Dossier", bodies: ["dossier-title"], load: () => openDossierDrawer(gwActiveDossierIp) },
+  "entity-drawer": { name: "Entity view", bodies: ["dossier-title"], load: () => openEntityView(gwActiveDossierIp) },
+};
+const STATE_LABELS = { loading: "Loading.", empty: "No data yet.", filtered: "Nothing matches.", error: "Error.", stale: "Out of date.", unloaded: "Not loaded." };
+
+/** One shared look for every state. The label is text, so colour is never the only sign. */
+function stateHtml(kind, text, retryKey) {
+  return '<div class="gw-state gw-state-' + kind + '"><strong>' + STATE_LABELS[kind] + '</strong> ' + esc(text || "")
+    + (retryKey ? ' <button type="button" class="secondary" data-gw-action="retry" data-gw-value="' + esc(retryKey) + '">Retry</button>' : '') + '</div>';
+}
+
+/** The same state inside a panel body, wrapped to suit a table, a list, or a plain box. */
+function stateInside(el, kind, text, retryKey) {
+  const html = stateHtml(kind, text, retryKey);
+  if (el.tagName === "TBODY") return '<tr><td colspan="' + el.closest("table").querySelectorAll("thead th").length + '">' + html + '</td></tr>';
+  return el.tagName === "UL" ? "<li>" + html + "</li>" : html;
+}
+
+function showState(id, kind, text) {
+  const el = document.getElementById(id);
+  setHtml(el, stateInside(el, kind, text));
+}
+
+/** Say why a panel has no rows: nothing is stored at all, or the filters leave everything out. */
+function showEmpty(id, filteredText) {
+  if (gwAnyEvents === false) showState(id, "empty", "No events have been stored. They appear here after the collector or a module reports.");
+  else showState(id, "filtered", filteredText);
+}
+
+let gwAnyEvents = null;   // whether any event is stored; null until something needed to know
+
+/** Ask once whether any event is stored. Called only when an answer came back empty. */
+async function checkAnyEvents() {
+  if (gwAnyEvents) return;
+  try {
+    gwAnyEvents = Number((await apiGet("/api/events?range=all&hide_noise=0&limit=1")).total) > 0;
+  } catch (e) { gwAnyEvents = null; }
+}
+
+/** Identify a control across a redraw by its tag, id, and data attributes. */
+function controlKey(el) {
+  return el.tagName + "#" + (el.id || "") + JSON.stringify({ ...el.dataset }) + (el.getAttribute("onclick") || "");
+}
+
+/**
+ * Set an element's HTML only if it changed, and keep keyboard focus on the same
+ * control when it did. Returns whether anything was redrawn.
+ */
+function setHtml(el, html) {
+  if (el._gwHtml === html && el._gwFirst === el.firstChild) return false;
+  const active = document.activeElement;
+  const inside = active && active !== el && el.contains(active);
+  const alike = () => [...el.querySelectorAll(active.tagName)].filter(n => controlKey(n) === key);
+  const key = inside ? controlKey(active) : "";
+  const at = inside ? alike().indexOf(active) : 0;
+  el.innerHTML = html;
+  el._gwHtml = html;
+  el._gwFirst = el.firstChild;
+  if (inside) focusOn(alike()[at] || alike()[0] || el);
+  return true;
+}
+
+/** Refill a list of options, but not while the operator has it open or focused. */
+function setOptions(sel, html) {
+  if (document.activeElement === sel && sel._gwHtml !== undefined) return;
+  setHtml(sel, html);
+}
+
+/** Focus an element without scrolling; plain elements are made focusable first. */
+function focusOn(el) {
+  if (!el) return;
+  if (el.tabIndex < 0) el.tabIndex = -1;
+  el.focus({ preventScroll: true });
+}
+
+function clockText(ms) {
+  return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+/** Set or clear the notice above a panel. The element is created on first use. */
+function setNotice(key, html) {
+  const p = GW_PANELS[key];
+  if (!p.notice) {
+    if (!html) return;
+    const body = document.getElementById(p.bodies[0]);
+    const at = p.at ? document.querySelector(p.at) : body.closest(".tbl-wrap") || body;
+    p.notice = document.createElement("div");
+    p.notice.className = "gw-notice";
+    at.before(p.notice);
+  }
+  p.notice._gwHtml = null;   // always redraw: a Retry button may read "Retrying..."
+  setHtml(p.notice, html);
+}
+
+/**
+ * Load one panel. Never rejects, so one failing panel cannot stop the others.
+ * @param {string} key  Entry in GW_PANELS.
+ * @param {() => Promise<any>} fetchData
+ * @param {(data: any) => any} render  Return false when the new data was not put on screen.
+ * @param {{view?: string, failed?: () => void}} [opts]  view: what was asked for (filters, a date), so
+ *   data kept from another view is labelled. failed: called when nothing was ever loaded.
+ * @returns {Promise<boolean>} false if this request failed.
+ */
+async function loadPanel(key, fetchData, render, opts) {
+  const p = GW_PANELS[key], o = opts || {}, view = o.view || "";
+  const request = p.request = (p.request || 0) + 1;
+  const busy = on => p.bodies.forEach(id => document.getElementById(id).setAttribute("aria-busy", String(on)));
+  if (!p.updated) p.bodies.forEach(id => showState(id, "loading"));
+  busy(true);
+  try {
+    const data = await fetchData();
+    if (request !== p.request) return true;   // a newer request decides what is shown
+    if (render(data) !== false) {
+      p.updated = Date.now();
+      p.view = view;
+    }
+    if (p.error) announce(p.name + " loaded again.");
+    p.error = "";
+    setNotice(key, "");
+  } catch (err) {
+    if (request !== p.request) return true;
+    if (!p.error) announceFailure(p.name);
+    p.error = String(err && err.message || err);
+    if (p.updated) {
+      setNotice(key, stateHtml("stale", p.name + " could not be refreshed. " + p.error + " Showing data from " + clockText(p.updated) + "."
+        + (view !== p.view ? " It was loaded before your last change, so it may not match what you selected." : ""), key));
+    } else {
+      p.bodies.forEach(id => showState(id, "unloaded"));
+      setNotice(key, stateHtml("error", p.name + " could not be loaded. " + p.error, key));
+      if (o.failed) o.failed();
+    }
+  }
+  busy(false);
+  return !p.error;
+}
+
+/** Retry button: repeat only this panel's request, and keep the keyboard where it was. */
+async function retryPanel(key, btn) {
+  const p = GW_PANELS[key];
+  if (!p) return;
+  btn.textContent = "Retrying...";
+  await p.load();
+  // The button is gone after a success. Continue from the panel instead of the top of the page.
+  if (!document.activeElement || document.activeElement === document.body) {
+    focusOn(document.getElementById(p.bodies[0]) || document.querySelector(p.at));
+  }
+}
+
+// Screen reader messages are collected briefly, so one refresh is read as one message.
+const liveTexts = new Set(), liveFailures = new Set();
+let liveTimer = null;
+
+function announce(text) {
+  if (text) liveTexts.add(text);
+  clearTimeout(liveTimer);
+  liveTimer = setTimeout(() => {
+    const failed = liveFailures.size ? "Could not load: " + [...liveFailures].join(", ") + "." : "";
+    document.getElementById("gw-live").textContent = [failed, ...liveTexts].filter(Boolean).join(" ");
+    liveTexts.clear();
+    liveFailures.clear();
+  }, 400);
+}
+
+function announceFailure(name) {
+  liveFailures.add(name);
+  announce("");
+}
+
+// ---------------------------------------------------------------------------
+// Auto-refresh: off unless the operator turns it on in this browser
+// ---------------------------------------------------------------------------
+const AUTO_SECONDS = [30, 60, 300];
+let autoSeconds = 0;
+let autoPaused = false;
+let autoTimer = null;
+let autoRunning = false;
+let lastRefresh = 0;      // when the last refresh finished
+
+/** Remember a browser preference. Storage may be blocked, and then it lasts until reload. */
+function savePreference(name, value) {
+  try { localStorage.setItem(name, value); } catch (e) { /* storage may be blocked */ }
+}
+
+function readPreference(name) {
+  try { return localStorage.getItem(name) || ""; } catch (e) { return ""; }
+}
+
+function setAutoRefresh(seconds) {
+  autoSeconds = AUTO_SECONDS.includes(Number(seconds)) ? Number(seconds) : 0;
+  autoPaused = false;
+  savePreference("gw-auto-refresh", String(autoSeconds));
+  scheduleAutoRefresh();
+}
+
+function toggleAutoPause() {
+  autoPaused = !autoPaused;
+  scheduleAutoRefresh();
+}
+
+/** Start the countdown again, unless auto-refresh is off, paused, running, or the tab is hidden. */
+function scheduleAutoRefresh() {
+  clearTimeout(autoTimer);
+  autoTimer = null;
+  showRefreshInfo();
+  if (!autoSeconds || autoPaused || autoRunning || document.hidden) return;
+  autoTimer = setTimeout(runAutoRefresh, Math.max(0, lastRefresh + autoSeconds * 1000 - Date.now()));
+}
+
+async function runAutoRefresh() {
+  autoRunning = true;
+  await refreshInPlace();
+  autoRunning = false;
+  finishRefresh();
+}
+
+/** Note the time of a refresh and count down to the next one. */
+function finishRefresh() {
+  lastRefresh = Date.now();
+  scheduleAutoRefresh();
+}
+
+function showRefreshInfo() {
+  const btn = document.getElementById("auto-pause");
+  btn.hidden = !autoSeconds;
+  btn.textContent = autoPaused ? "Resume" : "Pause";
+  document.getElementById("auto-secs").value = String(autoSeconds);
+  const failed = Object.values(GW_PANELS).filter(p => p.error).length;
+  document.getElementById("refresh-info").textContent = [
+    autoPaused ? "Paused" : "",
+    lastRefresh ? "Last refresh " + clockText(lastRefresh) : "",
+    failed ? failed + (failed === 1 ? " panel" : " panels") + " could not be loaded" : "",
+  ].filter(Boolean).join(" · ");
+}
+
+/** Refresh what is on screen. Filters, page, selection, focus, and open drawers stay as they are. */
+function refreshInPlace() {
+  const jobs = [loadFlockWatch()];   // its strip is above every view
+  if (gwCurrentView === "security") {
+    jobs.push(loadFeeds(), loadCageAndTriage(), loadSummary(), loadTelemetry(), loadAttention(), loadScanners(), loadEvents(), loadRules());
+  } else if (gwCurrentView === "birdbrain") {
+    jobs.push(loadBirdBrain());
+  } else if (gwCurrentView === "pelicanbrief") {
+    jobs.push(loadPelicanBriefsList());
+  }
+  return Promise.all(jobs);
+}
+
+document.addEventListener("visibilitychange", scheduleAutoRefresh);
+
+// ---------------------------------------------------------------------------
+// Tooltips on keyboard focus and tap. The mouse keeps the browser's own title tooltip.
+// ---------------------------------------------------------------------------
+let lastPointer = "";     // "touch", "mouse" or "pen"
+let tipFor = null;        // element whose tooltip is shown
+
+function showTip(el) {
+  const tip = document.getElementById("gw-tip");
+  tipFor = el;
+  tip.textContent = el.title;
+  tip.hidden = false;
+  const r = el.getBoundingClientRect(), t = tip.getBoundingClientRect();
+  tip.style.left = Math.max(8, Math.min(r.left, innerWidth - t.width - 8)) + "px";
+  tip.style.top = (r.bottom + t.height + 14 < innerHeight ? r.bottom + 6 : Math.max(8, r.top - t.height - 6)) + "px";
+}
+
+function hideTip() {
+  tipFor = null;
+  document.getElementById("gw-tip").hidden = true;
+}
+
+document.addEventListener("pointerdown", e => { lastPointer = e.pointerType; hideTip(); }, true);
+// Focusing an element can scroll it into view, so its tooltip moves along instead of closing.
+document.addEventListener("scroll", () => { if (tipFor && tipFor === document.activeElement) showTip(tipFor); else hideTip(); }, true);
+document.addEventListener("focusout", hideTip);
+document.addEventListener("focusin", e => {
+  if (e.target.title && e.target.matches(":focus-visible")) showTip(e.target);
+});
+document.addEventListener("click", e => {
+  const el = lastPointer === "touch" && e.target.closest ? e.target.closest("[title]") : null;
+  if (!el) return;
+  showTip(el);
+  // Tapping a badge explains the badge. Tapping the rest of the row still opens it.
+  if (!e.target.closest("button, a, label")) e.stopPropagation();
+}, true);
+
+// ---------------------------------------------------------------------------
+// Keyboard help and drawers
+// ---------------------------------------------------------------------------
+let keysOn = true;        // single-key shortcuts; Enter, Esc and Tab always work
+
+function setKeysOn(on) {
+  keysOn = on;
+  savePreference("gw-single-keys", on ? "on" : "off");
+}
+
+/** The browser's own modal dialog: it holds Tab, closes on Esc, and gives focus back. */
+function openHelp() {
+  document.getElementById("keys-on").checked = keysOn;
+  document.getElementById("gw-help").showModal();
+}
+
+/** The drawer on top, or null. A dossier can lie over the event drawer. */
+function topDrawer() {
+  if (document.getElementById("dossier-backdrop").classList.contains("open")) return document.querySelector(".dossier-drawer");
+  return expandedEventId ? document.getElementById("ev-drawer") : null;
+}
+
+/** Keep Tab and Shift+Tab inside the open drawer. */
+function keepTabInDrawer(e) {
+  const box = topDrawer();
+  if (!box) return;
+  const items = [...box.querySelectorAll('a[href], button, input, select, textarea, summary, [tabindex="0"]')]
+    .filter(el => !el.disabled && el.getClientRects().length);
+  const at = items.indexOf(document.activeElement);
+  const inside = box.contains(document.activeElement);
+  // A focused heading is inside but not in the list; the browser moves on from it correctly.
+  if (inside && (e.shiftKey ? at > 0 : at < items.length - 1)) return;
+  e.preventDefault();
+  if (items.length) items[e.shiftKey ? items.length - 1 : 0].focus();
+}
+
+/** Give focus back to the control that opened a drawer, also if a refresh has redrawn it. */
+function returnFocus(opener) {
+  if (!opener || opener === document.body) return false;
+  const el = opener.isConnected ? opener
+    : [...document.querySelectorAll(opener.tagName)].find(n => controlKey(n) === controlKey(opener));
+  if (!el || !el.getClientRects().length) return false;
+  el.focus({ preventScroll: true });
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -3815,10 +4271,10 @@ function renderFilterRow() {
   const row = document.getElementById("filter-row");
   const found = activeFilters();
   row.hidden = !found.length;
-  row.innerHTML = found.length ? '<span class="dim">Filters</span>' + found.map(([name, text]) =>
+  setHtml(row, found.length ? '<span class="dim">Filters</span>' + found.map(([name, text]) =>
     '<button type="button" class="chip" aria-pressed="true" title="Remove this filter" data-gw-action="unfilter" data-gw-value="' + esc(name) + '">'
     + esc(text) + ' &times;</button>').join("")
-    + '<button type="button" class="chip" data-gw-action="clear-filters">Clear all filters</button>' : "";
+    + '<button type="button" class="chip" data-gw-action="clear-filters">Clear all filters</button>' : "");
 }
 
 /** Put one filter back to its default and reload. */
@@ -4136,8 +4592,8 @@ function importViews(text, store) {
 
 /** Buttons that open each view with one click. */
 function renderViewChips() {
-  document.getElementById("view-chips").innerHTML = [...PRESET_VIEWS, ...viewStore.views].map(v =>
-    '<button type="button" class="chip" aria-pressed="' + isViewOnScreen(v) + '" data-gw-action="view-apply" data-gw-value="' + esc(v.name) + '" title="' + esc(v.name) + '">' + esc(v.name) + '</button>').join("");
+  setHtml(document.getElementById("view-chips"), [...PRESET_VIEWS, ...viewStore.views].map(v =>
+    '<button type="button" class="chip" aria-pressed="' + isViewOnScreen(v) + '" data-gw-action="view-apply" data-gw-value="' + esc(v.name) + '" title="' + esc(v.name) + '">' + esc(v.name) + '</button>').join(""));
 }
 
 /** Draw the view buttons and the list in the manage panel. */
@@ -4150,7 +4606,9 @@ function renderViews() {
     + button("default", v.name, v.name === viewStore.default ? "Stop using as default" : "Set as default")
     + button("copy", v.name, "Duplicate")
     + (own ? button("rename", v.name, "Rename") + button("update", v.name, "Replace with screen") + button("delete", v.name, "Delete") : "") + '</div>';
-  document.getElementById("view-list").innerHTML = viewStore.views.map(v => row(v, true)).join("") + PRESET_VIEWS.map(v => row(v, false)).join("");
+  const list = document.getElementById("view-list");
+  list._gwHtml = null;   // draw it even when nothing changed, to drop an open name field or a delete that was asked for
+  setHtml(list, viewStore.views.map(v => row(v, true)).join("") + PRESET_VIEWS.map(v => row(v, false)).join(""));
 }
 
 /** Save what is on screen as a new view, or explain why its name or filters cannot be saved. */
@@ -4195,13 +4653,18 @@ function viewAction(what, name, el) {
   } else if (what === "rename") {
     const form = document.createElement("form");
     form.innerHTML = '<input type="text" maxlength="' + MAX_VIEW_NAME + '" aria-label="New name"><button type="submit" class="chip">Save name</button>';
+    form.dataset.name = name;
     form.firstChild.value = name;
-    form.addEventListener("submit", e => { e.preventDefault(); renameView(name, form.firstChild.value); });
+    form.addEventListener("submit", e => {
+      e.preventDefault();
+      if (renameView(name, form.firstChild.value)) focusRename(cleanViewName(form.firstChild.value));
+    });
     el.parentElement.firstChild.replaceChildren(form);
     form.firstChild.focus();
   } else if (what === "delete" && !el.dataset.armed) {
     el.dataset.armed = "1";   // deleting cannot be undone, so it takes a second click
     el.textContent = "Click again to delete";
+    el.setAttribute("aria-label", "Click again to delete: " + name);
   } else {
     changeViews(store => {
       const view = findView(name, store);
@@ -4228,6 +4691,29 @@ function viewAction(what, name, el) {
       return { ok: 'Deleted "' + view.name + '".' };
     });
   }
+}
+
+/** Put the focus on a view's Rename button, after its name field is gone. */
+function focusRename(name) {
+  focusOn([...document.querySelectorAll('#view-list [data-gw-action="view-rename"]')].find(b => b.dataset.gwValue === name));
+}
+
+/** Esc inside the views or columns panel: drop an open name field, else close the panel. False when el is not in one. */
+function escapeMenu(el) {
+  const panel = el.closest(".stream-menu");
+  const btn = panel ? document.querySelector('[data-gw-action="menu"][data-gw-value="' + panel.id + '"]')
+    : el.closest('[data-gw-action="menu"][aria-expanded="true"]');
+  if (!btn) return false;
+  const field = el.closest("#view-list form");
+  if (field) {
+    const name = field.dataset.name;
+    renderViews();
+    focusRename(name);
+  } else {
+    toggleMenu(btn);
+    focusOn(btn);
+  }
+  return true;
 }
 
 /** Open or close the views or columns panel. One is open at a time. */
@@ -4276,10 +4762,13 @@ function streamRows() {
 /** Highlight one event row; with focus, also bring it on screen for keyboard and screen readers. */
 function selectEventRow(eventId, focus) {
   selectedEventId = eventId;
-  for (const row of streamRows()) {
+  const rows = [...streamRows()];
+  const tabStop = rows.find(r => r.dataset.gwValue === eventId) || rows[0];   // Tab reaches one row; j and k reach the rest
+  for (const row of rows) {
     const on = row.dataset.gwValue === eventId;
     row.classList.toggle("ev-sel", on);
-    row.tabIndex = on ? 0 : -1;
+    row.tabIndex = row === tabStop ? 0 : -1;
+    row.querySelectorAll("span[title], div[title]").forEach(b => { b.tabIndex = on ? 0 : -1; });   // tooltips of the selected row
     if (on && focus) {
       // Keep the row clear of the sticky navigation, whose height depends on the window width.
       row.style.scrollMargin = (document.getElementById("gw-topnav").offsetHeight + 12) + "px 0 24px";
@@ -4298,41 +4787,61 @@ function moveSelection(step) {
   if (expandedEventId && rows[next].dataset.gwAction === "toggle-drawer") openEventDrawer(selectedEventId);  // an open drawer follows the selection
 }
 
-// Keyboard triage: "/" search, j/k move, Enter open or close, Esc close, then clear.
+/** Whether a key press belongs to a field instead of a shortcut. */
+function isTyping(el) {
+  return Boolean(el && el.matches && el.matches("input:not([type=checkbox]), select, textarea, [contenteditable]"));
+}
+
+// Shortcuts of all views; openHelp() lists them. Esc, Enter and Tab work even when single keys are off.
 document.addEventListener("keydown", function (e) {
-  if (e.ctrlKey || e.metaKey || e.altKey || gwCurrentView !== "security") return;
-  if (document.getElementById("dossier-backdrop").classList.contains("open")) return;
+  // AltGr counts as Ctrl+Alt, and some keyboard layouts need it to type [ and ].
+  if ((e.ctrlKey || e.metaKey || e.altKey) && !(e.getModifierState && e.getModifierState("AltGraph"))) return;
+  if (document.getElementById("gw-help").open) return;
+  if (e.key === "Tab") { keepTabInDrawer(e); return; }
   const t = e.target;
-  const typing = t.matches && t.matches("input:not([type=checkbox]), select, textarea");
+  const typing = isTyping(t);
+  const security = gwCurrentView === "security";
   if (e.key === "Escape") {
-    if (typing) t.blur();
+    hideTip();
+    if (document.getElementById("dossier-backdrop").classList.contains("open")) closeDossierDrawer();
+    else if (escapeMenu(t)) return;
+    else if (typing) t.blur();
     else if (expandedEventId) closeEventDrawer();
-    else { selectEventRow(null); if (document.activeElement) document.activeElement.blur(); }
-  } else if (typing) {
+    else if (security) { selectEventRow(null); if (document.activeElement) document.activeElement.blur(); }
     return;
-  } else if (e.key === "/") {
+  }
+  if (typing || document.getElementById("dossier-backdrop").classList.contains("open")) return;
+  if (e.key === "Enter") {
+    if (!security || t.closest("button, a, summary, input")) return;
+    const row = t.closest("#event-stream-panel tr.clickable") || [...streamRows()].find(r => r.dataset.gwValue === selectedEventId);
+    if (row) { e.preventDefault(); row.click(); }
+    return;
+  }
+  if (!keysOn) return;
+  if (e.key === "?") {
     e.preventDefault();
-    document.getElementById("f-q").focus();
-    document.getElementById("f-q").select();
-  } else if (e.key === "j" || e.key === "k") {
+    openHelp();
+  } else if (/^[1-9]$/.test(e.key) && GW_VIEWS[e.key - 1]) {
+    switchView(GW_VIEWS[e.key - 1]);
+    focusOn(document.getElementById("nav-btn-" + gwCurrentView));
+  } else if (e.key === "/" && (security || gwCurrentView === "birdbrain")) {
+    e.preventDefault();
+    const box = document.getElementById(security ? "f-q" : "bb-search");
+    box.focus();
+    box.select();
+  } else if (security && (e.key === "j" || e.key === "k")) {
     moveSelection(e.key === "j" ? 1 : -1);
-  } else if (e.key === "Enter" && selectedEventId && !t.closest("button, a, summary")) {
-    e.preventDefault();
-    const row = [...streamRows()].find(r => r.dataset.gwValue === selectedEventId);
-    if (row) row.click();
+  } else if (security && (e.key === "]" || e.key === "[")) {
+    pageStep(e.key === "]" ? 1 : -1);
   }
 });
 
 /** Strip above the event stream: counts, trend, busiest sources and ports, last poll. */
-async function loadTelemetry() {
-  const el = document.getElementById("tel-strip");
-  let d;
-  try {
-    d = await apiGet("/api/telemetry?source_tool=" + encodeURIComponent(activeTool));
-  } catch (err) {
-    el.innerHTML = '<span class="dim">Counts are unavailable: ' + esc(String(err)) + '</span>';
-    return;
-  }
+function loadTelemetry() {
+  return loadPanel("telemetry", () => apiGet("/api/telemetry?source_tool=" + encodeURIComponent(activeTool)), renderTelemetry, { view: activeTool });
+}
+
+function renderTelemetry(d) {
   const engine = d.engine || {};
   const engineText = engine.engine === "rattle" ? "Verified scorer active" : engine.engine === "python" ? "Python fallback in use" : "Explanations off";
   const num = v => Number(v || 0).toLocaleString();
@@ -4347,14 +4856,14 @@ async function loadTelemetry() {
   const sources = (d.top_sources || []).map(s => chip("filter-source", s.search, "Show events from " + s.search, s.label + " ×" + num(s.hits))).join("");
   const ports = (d.top_ports || []).map(p => chip("filter-port", p.dst_port, "Show events for port " + p.dst_port, (p.service ? p.service + " " : "") + p.dst_port + " ×" + num(p.hits))).join("");
   const none = '<span class="dim">none</span>';
-  el.innerHTML = '<span class="tel-item"><span class="dim">24h</span><b>' + num(d.actionable_24h) + '</b> actionable of ' + num(d.total_24h) + '</span>'
+  setHtml(document.getElementById("tel-strip"), '<span class="tel-item"><span class="dim">24h</span><b>' + num(d.actionable_24h) + '</b> actionable of ' + num(d.total_24h) + '</span>'
     + '<span class="tel-item"><span class="dim">7d</span><b>' + num(d.actionable_7d) + '</b> actionable of ' + num(d.total_7d)
     + '<svg width="' + trend.length * 4 + '" height="18" role="img" aria-label="' + label + '"><title>' + label + '</title>' + bars + '</svg></span>'
     + '<span class="tel-item"><span class="dim">Busiest sources, 24h</span>' + (sources || none) + '</span>'
     + '<span class="tel-item"><span class="dim">Busiest ports, 24h</span>' + (ports || none) + '</span>'
-    + '<span class="tel-item" title="' + esc(engine.detail || "Explanations come from the formally verified Rattle scorer") + '"><span class="badge ' + (engine.engine === "rattle" ? "t-ok" : "t-warn") + '">' + engineText + '</span></span>'
+    + '<span class="tel-item" tabindex="0" title="' + esc(engine.detail || "Explanations come from the formally verified Rattle scorer") + '"><span class="badge ' + (engine.engine === "rattle" ? "t-ok" : "t-warn") + '">' + engineText + '</span></span>'
     + '<span class="tel-item tel-poll dim' + (d.poll_stale ? " stale" : "") + '">'
-    + (d.last_poll_ms ? "Last poll " + attAgo(d.last_poll_ms, d.now_ms) + (d.poll_stale ? ", later than expected" : "") : "The collector has not polled yet") + '</span>';
+    + (d.last_poll_ms ? "Last poll " + attAgo(d.last_poll_ms, d.now_ms) + (d.poll_stale ? ", later than expected" : "") : "The collector has not polled yet") + '</span>');
 }
 
 // Delegated click handler for dynamically rendered rows/cards/buttons that carry data.
@@ -4390,6 +4899,13 @@ document.addEventListener("click", function (e) {
     viewAction(action.slice(5), d.gwValue || "", el);
   } else if (action === "export-events") {
     exportEvents(d.gwValue);
+  } else if (action === "retry") {
+    retryPanel(d.gwValue, el);
+  } else if (action === "show-new") {
+    loadEvents(currentOffset).then(() => focusOn(document.getElementById(incidentView ? "tbl-incidents" : "tbl-events")));
+  } else if (action === "skip") {
+    e.preventDefault();   // the address hash selects a view, so it must not become #gw-main
+    document.getElementById("gw-main").focus();
   } else if (action === "close-event") {
     closeEventDrawer();
   } else if (action === "pivot") {
@@ -4422,19 +4938,14 @@ document.addEventListener("click", function (e) {
 
 async function openEntityView(query) {
   if (!query) return;
-  const drawer = document.getElementById("dossier-drawer");
-  const titleEl = document.getElementById("dossier-title");
   const bodyEl = document.getElementById("dossier-body");
-  if (!drawer || !titleEl || !bodyEl) return;
-  titleEl.textContent = "Entity View: " + query;
-  bodyEl.innerHTML = '<div class="dim">Loading 16-plugin unified entity view...</div>';
-  drawer.classList.add("open");
+  gwActiveDossierIp = query;
+  const request = showDossierPanel("Entity View: " + query, "What every module knows about this device or address");
+  setHtml(bodyEl, stateHtml("loading", "Fetching the unified entity view."));
   try {
     const res = await apiGet("/api/entity?q=" + encodeURIComponent(query));
-    if (!res || !res.ok) {
-      bodyEl.innerHTML = '<div class="dim">Entity lookup unavailable.</div>';
-      return;
-    }
+    if (request !== dossierRequest) return;  // the drawer has moved on to something else
+    if (!res || !res.ok) throw new Error("The entity lookup is unavailable.");
     const ar = res.asset_registry || {};
     const hh = res.henhouse_health || {};
     const cg = res.suggested_cage_action || {};
@@ -4454,7 +4965,7 @@ async function openEntityView(query) {
     const evRows = (res.events || []).slice(0, 15).map(e =>
       '<div class="mono" style="font-size:0.78rem; margin-bottom:4px;">[' + esc(e.ts_local || "") + '] ' + esc((e.source_tool || "").toUpperCase()) + ' ' + esc(e.risk_label || "") + ' — ' + esc(e.title || "") + '</div>'
     ).join("") || '<div class="dim">No recent events for this entity.</div>';
-    bodyEl.innerHTML =
+    setHtml(bodyEl,
       '<div class="dossier-sec"><h4>Asset Registry Context</h4>'
       + '<div class="mono" style="font-size:0.82rem;">Name: ' + esc(ar.name || query) + ' · Role: ' + esc(ar.role || "unknown") + ' · Criticality: ' + esc(ar.criticality || "low") + ' · VLAN: ' + Number(ar.vlan_id || 0) + ' · MAC: ' + esc(ar.mac || "-") + '</div>'
       + '<div class="dim" style="margin-top:4px;">' + gwIconTag("henhouse", "gw-mini-icon") + 'HenHouse Backups: ' + (hh.degraded ? 'DEGRADED (' + esc((hh.degraded_targets || []).join(", ")) + ')' : 'HEALTHY') + ' · ' + gwIconTag("pelicancase", "gw-mini-icon") + 'PelicanCase Bundles: ' + Number((res.pelicancase_bundles || []).length) + '</div>'
@@ -4462,9 +4973,9 @@ async function openEntityView(query) {
       + buildGreenboneEntityCard(res, query)
       + '<div class="dossier-sec"><h4>Signals Across Plugins (' + Number(res.total_events || 0) + ' events)</h4><div>' + toolPills + '</div></div>'
       + cageHtml
-      + '<div class="dossier-sec"><h4>Recent Unified Timeline</h4>' + evRows + '</div>';
+      + '<div class="dossier-sec"><h4>Recent Unified Timeline</h4>' + evRows + '</div>');
   } catch (err) {
-    bodyEl.innerHTML = '<div class="dim">Entity view error: ' + esc(String(err)) + '</div>';
+    if (request === dossierRequest) setHtml(bodyEl, stateHtml("error", "This entity could not be loaded. " + err.message, "entity-drawer"));
   }
 }
 
@@ -4577,44 +5088,47 @@ async function triggerGreenboneTargetedScan(ip, dryRun) {
   }
 }
 
+let cageCount = "--", caseCount = "--";   // for the line in the panel header
+
+function showCageStatus() {
+  document.getElementById("cage-triage-status").textContent = "GooseCage actions: " + cageCount + " · PelicanCase bundles: " + caseCount;
+}
+
+/** Turn a 200 answer that reports a failure into an error, so it is not shown as an empty list. */
+async function apiGetOk(url) {
+  const d = await apiGet(url);
+  if (!d.ok) throw new Error(d.error || "GooseWatch could not answer.");
+  return d;
+}
+
+function loadCageAudit() {
+  return loadPanel("cage", () => apiGetOk("/api/goosecage/status"), d => {
+    const hist = d.history || [];
+    cageCount = hist.length;
+    showCageStatus();
+    setHtml(document.getElementById("goosecage-audit-list"), hist.length
+      ? hist.slice(0, 5).map(h =>
+        '<div class="mono" style="font-size:0.78rem; margin-bottom:4px;">[' + esc(h.action || "") + '] ' + esc(h.target || "") + ' &mdash; ' + esc(h.message || "") + (h.dry_run ? ' (DRY-RUN)' : '') + '</div>'
+      ).join("")
+      : stateHtml("empty", "0 containment actions recorded (safety blocklist active: " + Number(d.protected_infra_count || 0) + " infra IPs, " + Number(d.protected_container_count || 0) + " containers protected)."));
+  }, { failed: showCageStatus });
+}
+
+function loadTriageBundles() {
+  return loadPanel("cases", () => apiGetOk("/api/pelicancase/list"), d => {
+    const bundles = d.bundles || [];
+    caseCount = bundles.length;
+    showCageStatus();
+    setHtml(document.getElementById("pelicancase-bundle-list"), bundles.length
+      ? bundles.slice(0, 5).map(b =>
+        '<div class="mono" style="font-size:0.78rem; margin-bottom:4px;"><a href="/api/pelicancase/download?file=' + encodeURIComponent(b.filename) + '" style="color:#00f0ff;">' + esc(b.filename) + '</a> (' + Number(b.size_bytes || 0).toLocaleString() + ' B)</div>'
+      ).join("")
+      : stateHtml("empty", 'No triage bundles captured. Click "PelicanCase triage" on any event drawer.'));
+  }, { failed: showCageStatus });
+}
+
 async function loadCageAndTriage() {
-  const statusEl = document.getElementById("cage-triage-status");
-  const cageEl = document.getElementById("goosecage-audit-list");
-  const pcEl = document.getElementById("pelicancase-bundle-list");
-  if (!cageEl || !pcEl) return;
-  try {
-    const [cageRes, pcRes] = await Promise.all([
-      apiGet("/api/goosecage/status").catch(() => null),
-      apiGet("/api/pelicancase/list").catch(() => null),
-    ]);
-    if (cageRes && cageRes.ok) {
-      const hist = cageRes.history || [];
-      if (!hist.length) {
-        cageEl.innerHTML = '<span class="dim">0 containment actions recorded (safety blocklist active: ' + Number(cageRes.protected_infra_count || 0) + ' infra IPs, ' + Number(cageRes.protected_container_count || 0) + ' containers protected).</span>';
-      } else {
-        cageEl.innerHTML = hist.slice(0, 5).map(h =>
-          '<div class="mono" style="font-size:0.78rem; margin-bottom:4px;">[' + esc(h.action || "") + '] ' + esc(h.target || "") + ' &mdash; ' + esc(h.message || "") + (h.dry_run ? ' (DRY-RUN)' : '') + '</div>'
-        ).join("");
-      }
-    }
-    if (pcRes && pcRes.ok) {
-      const bundles = pcRes.bundles || [];
-      if (!bundles.length) {
-        pcEl.innerHTML = '<span class="dim">No triage bundles captured yet. Click "PelicanCase Triage" on any event drawer.</span>';
-      } else {
-        pcEl.innerHTML = bundles.slice(0, 5).map(b =>
-          '<div class="mono" style="font-size:0.78rem; margin-bottom:4px;"><a href="/api/pelicancase/download?file=' + encodeURIComponent(b.filename) + '" style="color:#00f0ff;">' + esc(b.filename) + '</a> (' + Number(b.size_bytes || 0).toLocaleString() + ' B)</div>'
-        ).join("");
-      }
-    }
-    if (statusEl) {
-      const bCnt = (pcRes && pcRes.bundles) ? pcRes.bundles.length : 0;
-      const hCnt = (cageRes && cageRes.history) ? cageRes.history.length : 0;
-      statusEl.textContent = "GooseCage actions: " + hCnt + " · PelicanCase bundles: " + bCnt;
-    }
-  } catch (err) {
-    if (statusEl) statusEl.textContent = "Status unavailable";
-  }
+  return (await Promise.all([loadCageAudit(), loadTriageBundles()])).every(Boolean);
 }
 
 async function capturePelicanCase(ip, mac, eventId) {
@@ -4720,6 +5234,8 @@ function renderFeedActiveState() {
   document.querySelectorAll(".feed-card").forEach(el => {
     const tid = el.getAttribute("data-tool-id") || "all";
     el.classList.toggle("active", tid === activeTool);
+    const btn = el.querySelector(".feed-name[aria-pressed]");
+    if (btn) btn.setAttribute("aria-pressed", String(tid === activeTool));
   });
 }
 
@@ -4731,15 +5247,22 @@ function toolBadgeHtml(toolId) {
 }
 
 async function loadFeeds() {
-  const d = await apiGet("/api/feeds");
+  const ok = await loadPanel("feeds", () => apiGet("/api/feeds"), renderFeeds, {
+    failed: () => { document.getElementById("chain-callout-sub").textContent = "Unavailable: the module feeds could not be loaded."; },
+  });
+  if (!ok) renderAttention();   // it warns that silent modules cannot be ruled out
+  return ok;
+}
+
+function renderFeeds(d) {
   const feeds = d.feeds || [];
   setPluginContracts(feeds);
   const strip = document.getElementById("module-feeds-strip");
   const sel = document.getElementById("f-tool");
   if (sel) {
     const prev = activeTool;
-    sel.innerHTML = '<option value="all">All Modules</option>'
-      + feeds.map(f => '<option value="' + esc(f.tool_id) + '">' + esc(f.display_name || f.tool_id) + ' (' + Number(f.event_count || 0).toLocaleString() + ')</option>').join("");
+    setOptions(sel, '<option value="all">All Modules</option>'
+      + feeds.map(f => '<option value="' + esc(f.tool_id) + '">' + esc(f.display_name || f.tool_id) + ' (' + Number(f.event_count || 0).toLocaleString() + ')</option>').join(""));
     sel.value = prev;
   }
   const totalEvents = feeds.reduce((acc, f) => acc + Number(f.event_count || 0), 0);
@@ -4769,7 +5292,7 @@ async function loadFeeds() {
 
   let html = '<div class="feed-card' + (activeTool === "all" ? " active" : "") + '" data-tool-id="all" onclick="selectTool(\'all\')">'
     + '<div class="feed-head">'
-    + '<span class="feed-title-wrap">' + gwIconTag("goosewatch", "feed-icon") + '<span class="feed-name">ALL MODULES</span></span>'
+    + '<span class="feed-title-wrap">' + gwIconTag("goosewatch", "feed-icon") + '<button type="button" class="feed-name text-btn" aria-pressed="' + (activeTool === "all") + '">ALL MODULES</button></span>'
     + '<span class="feed-status"><span class="feed-dot online"></span>COMMANDER</span>'
     + '</div>'
     + '<div class="feed-stats"><span>' + totalEvents.toLocaleString() + ' events</span><span class="dim">' + totalAct.toLocaleString() + ' actionable</span></div>'
@@ -4787,7 +5310,7 @@ async function loadFeeds() {
     const cardAction = isPb ? ' data-gw-view="pelicanbrief"' : (isBb ? ' data-gw-view="birdbrain"' : '');
     html += '<div class="feed-card' + (isAct ? " active" : "") + (isPb ? " pb-link" : "") + '" data-tool-id="' + esc(f.tool_id) + '" data-gw-action="feed-card"' + cardAction + '>'
       + '<div class="feed-head">'
-      + '<span class="feed-title-wrap">' + gwIconTag(tidLow, "feed-icon") + '<span class="feed-name">' + esc(f.display_name || f.tool_id) + (f.version ? ' <span class="dim">v' + esc(f.version) + '</span>' : '') + '</span></span>'
+      + '<span class="feed-title-wrap">' + gwIconTag(tidLow, "feed-icon") + '<button type="button" class="feed-name text-btn"' + (isPb || isBb ? '' : ' aria-pressed="' + isAct + '"') + '>' + esc(f.display_name || f.tool_id) + (f.version ? ' <span class="dim">v' + esc(f.version) + '</span>' : '') + '</button></span>'
       + '<span class="feed-status"><span class="feed-dot ' + (isOnline ? "online" : "stale") + '"></span>' + esc(f.status) + '</span>'
       + '</div>'
       + '<div class="feed-stats"><span>' + Number(f.event_count || 0).toLocaleString() + ' events</span><span class="dim">' + Number(f.actionable_count || 0).toLocaleString() + ' actionable</span></div>'
@@ -4796,8 +5319,7 @@ async function loadFeeds() {
       + (isPb ? '<div class="feed-open-hint">Tap to open the PelicanBrief Archive &rsaquo;</div>' : (isBb ? '<div class="feed-open-hint">Tap to open BirdBrain Baselines &rsaquo;</div>' : ''))
       + '</div>';
   }
-  strip.innerHTML = html;
-  loadCageAndTriage();
+  setHtml(strip, html + (feeds.length ? "" : stateHtml("empty", "No module has reported. Each one registers itself with its first heartbeat.")));
 }
 
 function filterKillChainIncidents() {
@@ -4838,14 +5360,47 @@ function filterByPort(port) {
   loadEvents(0);
 }
 
+const API_TIMEOUT_MS = 30000;
+
+/** GET JSON. Rejects with an Error whose message can be shown to the operator (escape it first). */
 async function apiGet(url) {
-  const r = await fetch(url, { cache: "no-store" });
-  if (!r.ok) throw new Error("HTTP " + r.status);
-  return r.json();
+  const { body } = await apiFetch(url, r => r.text());
+  let data;
+  try { data = JSON.parse(body); } catch (e) { data = null; }
+  if (data === null) throw new Error("GooseWatch sent an answer that could not be read (invalid JSON).");
+  return data;
 }
 
-async function loadSummary() {
-  const d = await apiGet("/api/summary?source_tool=" + encodeURIComponent(activeTool));
+/** GET a URL with the time limit and error messages of every panel. read() takes the body of a good answer. */
+async function apiFetch(url, read) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), API_TIMEOUT_MS);
+  let r, body;
+  try {
+    r = await fetch(url, { cache: "no-store", signal: stop.signal });
+    body = await (r.ok ? read(r) : r.text());   // the time limit covers the body too
+  } catch (err) {
+    throw new Error(stop.signal.aborted
+      ? "GooseWatch did not answer within " + API_TIMEOUT_MS / 1000 + " seconds."
+      : "GooseWatch could not be reached. Check the network and that the service is running.");
+  } finally {
+    clearTimeout(timer);
+  }
+  if (r.ok) return { r, body };
+  let why = "";
+  try { why = JSON.parse(body).error; } catch (e) { /* not from the API */ }
+  throw new Error((r.status === 403 ? "This address is not allowed to read it" : "GooseWatch answered with an error")
+    + " (HTTP " + r.status + (typeof why === "string" && why ? ": " + why : "") + ").");
+}
+
+function loadSummary() {
+  return loadPanel("summary", () => apiGet("/api/summary?source_tool=" + encodeURIComponent(activeTool)), renderSummary, {
+    view: activeTool,
+    failed: () => { document.getElementById("pill-sync").textContent = "Sync: unknown"; },
+  });
+}
+
+function renderSummary(d) {
   document.getElementById("kpi-total").textContent = Number(d.total_events || 0).toLocaleString();
   document.getElementById("kpi-hp").textContent = Number(d.honeypot_hits || 0).toLocaleString();
   document.getElementById("kpi-act").textContent = Number(d.actionable_events || 0).toLocaleString();
@@ -4880,7 +5435,6 @@ async function loadSummary() {
 }
 
 let attData = null;       // last /api/attention response
-let attError = "";        // set when the last load failed (never shown as "all clear")
 let attShowAll = false;
 let attStaleFeeds = [];   // modules not reporting, filled by loadFeeds()
 const ATT_COLLAPSED = 6;
@@ -4893,25 +5447,20 @@ function attAgo(ms, nowMs) {
 }
 
 async function loadAttention() {
-  const rng = document.getElementById("f-range").value;
-  try {
-    attData = await apiGet("/api/attention?range=" + encodeURIComponent(rng) + "&source_tool=" + encodeURIComponent(activeTool));
-    attError = "";
-  } catch (err) {
-    attData = null;
-    attError = String(err);
-  }
-  renderAttention();
+  const query = "range=" + encodeURIComponent(document.getElementById("f-range").value) + "&source_tool=" + encodeURIComponent(activeTool);
+  return loadPanel("attention", async () => {
+    const d = await apiGet("/api/attention?" + query);
+    if (!(d.devices || []).length) await checkAnyEvents();
+    return d;
+  }, d => { attData = d; renderAttention(); }, {
+    view: query,
+    failed: () => { document.getElementById("attention-sub").textContent = "Unavailable"; },
+  });
 }
 
 function renderAttention() {
   const body = document.getElementById("attention-body");
   const sub = document.getElementById("attention-sub");
-  if (attError) {
-    sub.textContent = "Unavailable";
-    body.innerHTML = '<div class="dim">Could not load alerts (' + esc(attError) + '). Check the event stream below.</div>';
-    return;
-  }
   if (!attData) return;
   const d = attData;
   const devs = d.devices || [];
@@ -4920,11 +5469,15 @@ function renderAttention() {
   sub.textContent = rangeTxt + " · " + Number(d.critical || 0).toLocaleString() + " critical, "
     + Number(d.high || 0).toLocaleString() + " high · " + Number(d.other_events || 0).toLocaleString() + " other events";
   // A silent module can hide an alert, so say it before the cards.
-  const stale = attStaleFeeds.length
+  const stale = GW_PANELS.feeds.error
+    ? '<div class="att-stale"><strong>Module status is unknown</strong>, so this list may be incomplete.</div>'
+    : attStaleFeeds.length
     ? '<div class="att-stale"><strong>Not reporting</strong>, so this list may be incomplete: ' + esc(attStaleFeeds.join(", ")) + '</div>'
     : '';
   if (!devs.length) {
-    body.innerHTML = stale + '<div class="att-clear"><strong>No open critical or high alerts</strong> in this window.</div>';
+    setHtml(body, stale + (gwAnyEvents === false
+      ? stateHtml("empty", "No events have been stored, so there is nothing to judge.")
+      : '<div class="att-clear"><strong>No open critical or high alerts</strong> in this window.</div>'));
     return;
   }
   const shown = attShowAll ? devs : devs.slice(0, ATT_COLLAPSED);
@@ -4935,7 +5488,7 @@ function renderAttention() {
       + (attShowAll ? "Show fewer" : "Show " + (devs.length - ATT_COLLAPSED) + " more") + '</button> ';
   }
   if (total > devs.length) more += '<span class="dim">' + (total - devs.length) + ' more sources are only in the event stream.</span>';
-  body.innerHTML = stale + '<div class="att-grid">' + shown.map(a => {
+  setHtml(body, stale + '<div class="att-grid">' + shown.map(a => {
     const sigs = a.signals.slice(0, 4).map(g =>
       '<div class="att-sig"><span class="badge b-' + esc(g.risk_label) + '">' + esc(g.risk_label) + '</span>'
       + '<span class="att-sig-txt">' + esc(g.title) + ' <span class="dim">' + esc(g.source_tool)
@@ -4951,7 +5504,7 @@ function renderAttention() {
       + '<div class="att-sigs">' + sigs + rest + '</div>'
       + '<div class="att-foot"><button type="button" class="secondary" data-gw-action="attention-events" data-gw-value="' + esc(a.search) + '">Show events</button></div>'
       + '</article>';
-  }).join("") + '</div>' + (more ? '<div style="margin-top:10px;">' + more + '</div>' : '');
+  }).join("") + '</div>' + (more ? '<div style="margin-top:10px;">' + more + '</div>' : ''));
 }
 
 /** Filter the event stream to one source and bring it on screen. */
@@ -4966,46 +5519,59 @@ async function showAttentionEvents(term) {
   const nav = document.getElementById("gw-topnav");
   const y = document.getElementById("event-stream-panel").getBoundingClientRect().top + window.scrollY;
   window.scrollTo({ top: Math.max(0, y - (nav ? nav.getBoundingClientRect().height + 12 : 0)), behavior: "auto" });
+  focusOn(document.getElementById("event-stream-panel"));   // the keyboard continues where the page went
 }
 
-async function loadScanners() {
+function loadScanners() {
   const rng = document.getElementById("f-range").value;
   const hideNoise = document.getElementById("f-hide-noise").checked ? "1" : "0";
-  const d = await apiGet("/api/scanners?range=" + encodeURIComponent(rng) + "&hide_noise=" + hideNoise + "&source_tool=" + encodeURIComponent(activeTool));
+  const query = "range=" + encodeURIComponent(rng) + "&hide_noise=" + hideNoise + "&source_tool=" + encodeURIComponent(activeTool);
+  return loadPanel("scanners", async () => {
+    const d = await apiGet("/api/scanners?" + query);
+    if (!(d.scanners || []).length || !(d.ports || []).length) await checkAnyEvents();
+    return d;
+  }, renderScanners, { view: query });
+}
 
+function renderScanners(d) {
   const sBody = document.getElementById("tbl-scanners");
   if (!d.scanners || d.scanners.length === 0) {
-    sBody.innerHTML = '<tr><td colspan="5" class="dim">No scanning devices in this window.</td></tr>';
+    showEmpty("tbl-scanners", "No scanning devices in this window. Try a longer time range.");
   } else {
-    sBody.innerHTML = d.scanners.map(s => {
+    setHtml(sBody, d.scanners.map(s => {
       const label = s.src_name || s.src_hostname || s.src_ip || s.src_mac || "unknown";
       const sub = [s.src_ip, s.src_vendor].filter(Boolean).join(" · ");
       const csBadge = s.crowdsec_hits > 0 ? ' <span class="badge b-CS">CrowdSec</span>' : "";
       const vlanTxt = s.src_vlan ? ("VLAN " + s.src_vlan) : (s.wan_inbound ? "WAN" : "-");
       return '<tr class="clickable" data-gw-action="filter-source" data-gw-value="' + esc(s.src_ip || s.src_mac) + '">'
-        + '<td><div class="mono">' + esc(label) + csBadge + '</div><div class="dim">' + esc(sub) + '</div></td>'
+        + '<td><div class="mono"><button type="button" class="text-btn" aria-label="Show events from ' + esc(label) + '">' + esc(label) + '</button>' + csBadge + '</div><div class="dim">' + esc(sub) + '</div></td>'
         + '<td class="mono">' + esc(vlanTxt) + '</td>'
         + '<td class="mono">' + Number(s.hits).toLocaleString() + '</td>'
         + '<td class="mono">' + Number(s.distinct_ports) + '</td>'
         + '<td><span class="badge b-' + esc(s.max_risk_label) + '">' + esc(s.max_risk_label) + '</span></td>'
         + '</tr>';
-    }).join("");
+    }).join(""));
   }
 
   const pBody = document.getElementById("tbl-ports");
   if (!d.ports || d.ports.length === 0) {
-    pBody.innerHTML = '<tr><td colspan="4" class="dim">No destination ports recorded in this window.</td></tr>';
+    showEmpty("tbl-ports", "No destination ports recorded in this window. Try a longer time range.");
   } else {
-    pBody.innerHTML = d.ports.map(p => {
+    setHtml(pBody, d.ports.map(p => {
       const lat = p.is_lateral ? ' <span class="badge b-HIGH">LATERAL</span>' : "";
-      return '<tr class="clickable" onclick="filterByPort(' + Number(p.dst_port) + ')">'
-        + '<td class="mono">' + Number(p.dst_port) + lat + '</td>'
+      return '<tr class="clickable" data-gw-action="filter-port" data-gw-value="' + Number(p.dst_port) + '">'
+        + '<td class="mono"><button type="button" class="text-btn" aria-label="Show events for port ' + Number(p.dst_port) + '">' + Number(p.dst_port) + '</button>' + lat + '</td>'
         + '<td>' + esc(p.service || "-") + '</td>'
         + '<td class="mono">' + Number(p.hits).toLocaleString() + '</td>'
         + '<td class="mono">' + Number(p.unique_sources) + '</td>'
         + '</tr>';
-    }).join("");
+    }).join(""));
   }
+}
+
+/** Text of a row as a button, for screen readers and voice control. Its click bubbles to the row. */
+function rowButton(text, attrs) {
+  return '<button type="button" class="text-btn" tabindex="-1"' + (attrs || "") + '>' + esc(text) + '</button>';
 }
 
 /** Badges of the last default column: who blocked it, why it is quiet, and its flags. */
@@ -5034,7 +5600,7 @@ function eventTargetCell(ev) {
 function eventWhatCell(ev) {
   const raw = [ev.policy_name || ev.signature, ev.title].filter((t, i, all) => t && all.indexOf(t) === i).join(" · ") || "-";
   const say = ev.explain ? ev.explain.summary : "";
-  return '<td>' + (say ? '<div class="ev-say">' + esc(say) + '</div><div class="dim ev-raw">' : '<div>') + esc(raw) + '</div></td>';
+  return '<td>' + (say ? '<div class="ev-say">' + rowButton(say) + '</div><div class="dim ev-raw">' + esc(raw) : '<div>' + rowButton(raw)) + '</div></td>';
 }
 
 /** A cell with one plain value, or "-" when there is none. */
@@ -5063,7 +5629,7 @@ const COLUMNS = {
     { id: "priority", label: "Priority", sorts: { priority: "Priority" }, cell: i => '<td><span class="badge b-' + esc(i.priority_label) + '">' + esc(i.priority_label) + '</span>'
       + (i.priority !== i.max_risk ? '<div class="dim">highest event: ' + esc(i.max_risk_label) + '</div>' : '') + '</td>' },
     { id: "source", label: "Source", cell: incidentSourceCell },
-    { id: "what", label: "What Happened", cell: i => '<td><div title="' + esc(i.pattern_text) + '">' + esc(i.hits > 1 && i.pattern_label || i.title) + '</div><div class="dim">' + esc((i.hits > 1 && i.pattern_label ? i.title + " · " : "") + i.tools.join(", ")) + '</div></td>' },
+    { id: "what", label: "What Happened", cell: i => '<td><div title="' + esc(i.pattern_text) + '">' + rowButton(i.hits > 1 && i.pattern_label || i.title, ' aria-expanded="false"') + '</div><div class="dim">' + esc((i.hits > 1 && i.pattern_label ? i.title + " · " : "") + i.tools.join(", ")) + '</div></td>' },
     { id: "hits", label: "Events", sorts: { hits: "Events" }, cell: i => '<td class="inc-num">' + Number(i.hits).toLocaleString() + '</td>' },
     { id: "ports", label: "Ports", sorts: { ports: "Ports" }, cell: incidentPortsCell },
     { id: "targets", label: "Targets", sorts: { targets: "Targets" }, cell: i => '<td class="inc-num">' + (i.target ? esc(i.target) : Number(i.distinct_targets) || "-") + '</td>' },
@@ -5124,6 +5690,7 @@ function renderTableHeads() {
     const again = document.querySelector("#" + streamTable() + '-head [data-gw-value="' + used.dataset.gwValue + '"]');
     if (again) again.focus();
   }
+  matchRowsToHeader();
 }
 
 /** Name of the table on screen: "events" or "incidents". */
@@ -5185,7 +5752,9 @@ function changeColumns(what, id) {
   const same = panel.querySelector('[data-gw-action="column-' + what + '"]' + (id ? '[data-gw-value="' + id + '"]' : ""));
   const box = panel.querySelector('input[data-gw-value="' + id + '"]:not(:disabled)');
   (same && !same.disabled ? same : box || panel.querySelector("button:not(:disabled)")).focus();
-  loadEvents(currentOffset);
+  saveViewToUrl();
+  renderViewChips();
+  announce("Columns: " + visibleColumns[table].map(c => COLUMNS[table].find(x => x.id === c).label).join(", ") + ".");
 }
 
 /** One event as a table row, used by the event list and inside an open incident. */
@@ -5227,35 +5796,85 @@ async function exportEvents(format) {
   params.set("format", format);
   showNotice("Preparing the export...");
   try {
-    const r = await fetch("/api/events/export?" + params.toString(), { cache: "no-store" });
-    if (!r.ok) throw new Error("HTTP " + r.status);
+    const { r, body } = await apiFetch("/api/events/export?" + params.toString(), r => r.blob());
     const done = Number(r.headers.get("X-Exported")), total = Number(r.headers.get("X-Total-Matching"));
     const name = /filename="([\w.-]+)"/.exec(r.headers.get("Content-Disposition") || "");
-    saveFile(await r.blob(), name ? name[1] : "goosewatch-events." + format);
+    saveFile(body, name ? name[1] : "goosewatch-events." + format);
     showNotice(done < total
       ? "Exported the first " + done.toLocaleString() + " of " + total.toLocaleString() + " matching events. That is the limit, so narrow the filters to get the rest."
       : "Exported all " + total.toLocaleString() + " matching events.");
   } catch (err) {
-    showNotice("The export failed: " + err.message);
+    showNotice("Nothing was exported. " + err.message);
   }
 }
 
+// What the event stream shows: the filters and page it was asked for, its rows as text, the
+// table and columns they were drawn with, and a function that draws them again.
+let streamShown = { view: "", rows: "", table: "", cols: "", draw: null };
+
+/** True while a redraw would move what the operator is reading or working on. */
+function streamInUse() {
+  const body = document.getElementById("tbl-" + streamTable());
+  const selection = window.getSelection ? window.getSelection() : null;
+  return Boolean(expandedEventId || selectedEventId || openIncident || currentOffset > 0
+    || body.contains(document.activeElement)
+    || (selection && !selection.isCollapsed && body.contains(selection.anchorNode))
+    || body.getBoundingClientRect().top < document.getElementById("gw-topnav").offsetHeight);
+}
+
+/**
+ * Whether freshly loaded rows should be left off the screen. Only an auto-refresh
+ * of the same filters and page is held back, and only while the list is in use.
+ */
+function holdStream(inPlace, view, rows) {
+  const same = rows === streamShown.rows;
+  const hold = inPlace && view === streamShown.view && streamInUse();
+  const notice = document.getElementById("new-data");
+  if (hold && !same && notice.hidden) announce("New data available in the event stream.");
+  notice.hidden = !hold || same;
+  return hold;
+}
+
+/** Draw the rows on screen again when their columns changed, so they always match the header. */
+function matchRowsToHeader() {
+  const cols = streamShown.draw ? visibleColumns[streamShown.table].join(",") : "";
+  if (cols === streamShown.cols) return;
+  streamShown.cols = cols;
+  streamShown.draw();
+}
+
+/** Load one page of the event stream. Without an offset, refresh the current page in place. */
 async function loadEvents(offset) {
-  currentOffset = Math.max(0, offset);
+  const inPlace = offset === undefined;
+  if (!inPlace) currentOffset = Math.max(0, offset);
   saveViewToUrl();
   renderFilterRow();
   renderViewChips();
   const request = ++eventsRequest;
+  const table = streamTable();
   const fold = document.getElementById("f-rollup").checked;
-  const params = streamParams(incidentView ? "incidents" : "events");
+  const params = streamParams(table);
   params.set("explain", "1");
   params.set("limit", String(PAGE_LIMIT));
   params.set("offset", String(currentOffset));
 
-  if (incidentView) return loadIncidents(params, request);
+  const view = table + "?" + params.toString();
+  return loadPanel("events", async () => {
+    const d = await apiGet("/api/" + view);
+    if (request === eventsRequest && !Number(d.total)) await checkAnyEvents();
+    return d;
+  }, d => {
+    const rows = d.incidents || d.events || [];
+    const text = JSON.stringify(rows);
+    if (holdStream(inPlace, view, text)) return document.getElementById("new-data").hidden;
+    const draw = () => table === "incidents" ? renderIncidents(d, params) : renderEvents(d, fold);
+    streamShown = { view, rows: text, table, cols: visibleColumns[table].join(","), draw };
+    draw();
+    if (!inPlace) announce(document.getElementById("events-count-lbl").textContent + ". " + document.getElementById("pager-info").textContent + ".");
+  }, { view });
+}
 
-  const d = await apiGet("/api/events?" + params.toString());
-  if (request !== eventsRequest) return;
+function renderEvents(d, fold) {
   document.getElementById("events-table").hidden = false;
   document.getElementById("incidents-table").hidden = true;
   lastTotalMatched = Number(d.total || 0);
@@ -5269,14 +5888,14 @@ async function loadEvents(offset) {
 
   const tbody = document.getElementById("tbl-events");
   if (!d.events || d.events.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="' + visibleColumns.events.length + '" class="dim">No matching events. Try a longer time range, fewer one-click filters, or unchecking Hide suppressed.</td></tr>';
+    showEmpty("tbl-events", "No events match these filters. Try a longer time range, fewer one-click filters, or unchecking Hide suppressed.");
     return;
   }
 
   const html = d.events.map(eventRowHtml).join("");
   const hadFocus = tbody.contains(document.activeElement);
   tbody.innerHTML = html;
-  selectEventRow(selectedEventId, hadFocus);
+  selectEventRow(selectedEventId, hadFocus && selectedEventId);
 }
 
 // Flags of GooseWatch's own events: [label, colour, what it means]. Text for the tooltips.
@@ -5329,10 +5948,10 @@ function flagBadges(ev) {
   return flagNames(ev).map(f => {
     if (native && FLAG_INFO[f]) {
       const [label, tone, text] = FLAG_INFO[f];
-      return '<span class="badge flag t-' + tone + '" title="' + esc(text) + '">' + esc(label) + '</span>';
+      return '<span tabindex="-1" class="badge flag t-' + tone + '" title="' + esc(text) + '">' + esc(label) + '</span>';
     }
     const [label, text] = pluginFlagText(ev.source_tool, f);
-    return '<span class="badge flag t-info" data-gw-tool="' + esc(ev.source_tool) + '" data-gw-flag="' + esc(f) + '" title="' + esc(text) + '">' + esc(label) + '</span>';
+    return '<span tabindex="-1" class="badge flag t-info" data-gw-tool="' + esc(ev.source_tool) + '" data-gw-flag="' + esc(f) + '" title="' + esc(text) + '">' + esc(label) + '</span>';
   }).join(" ");
 }
 
@@ -5382,9 +6001,7 @@ function durationText(ms) {
 }
 
 /** Fill the table with incidents. Called by loadEvents() with the same filters. */
-async function loadIncidents(params, request) {
-  const d = await apiGet("/api/incidents?" + params.toString());
-  if (request !== eventsRequest) return;
+function renderIncidents(d, params) {
   params.delete("offset");
   params.delete("limit");
   params.delete("sort");   // sorts incidents; an incident's own events stay newest first
@@ -5407,12 +6024,12 @@ async function loadIncidents(params, request) {
 
   const tbody = document.getElementById("tbl-incidents");
   const hadFocus = tbody.contains(document.activeElement);
-  tbody.innerHTML = list.map(incidentRowHtml).join("")
-    || '<tr><td colspan="' + visibleColumns.incidents.length + '" class="dim">No matching incidents. Try a longer time range or fewer filters.</td></tr>';
+  tbody.innerHTML = list.map(incidentRowHtml).join("");
+  if (!list.length) showEmpty("tbl-incidents", "No incidents match these filters. Try a longer time range or fewer filters.");
   const again = openIncident && [...streamRows()].find(r => r.dataset.gwValue === openIncident);
   openIncident = null;
   if (again) toggleIncident(again);
-  selectEventRow(selectedEventId, hadFocus);
+  selectEventRow(selectedEventId, hadFocus && selectedEventId);
 }
 
 /** Incident source cell: name, then address and where it came from. */
@@ -5431,23 +6048,24 @@ function incidentPortsCell(i) {
 /** One incident as a table row. */
 function incidentRowHtml(i) {
   const cls = i.needs_attention ? " ev-alert-" + Number(i.priority) : (i.priority <= 1 ? " ev-quiet" : "");
-  return '<tr class="clickable' + cls + '" aria-expanded="false" data-gw-action="toggle-incident" data-gw-value="' + esc(i.group + "@" + i.last_ms) + '"'
+  return '<tr class="clickable' + cls + '" data-gw-action="toggle-incident" data-gw-value="' + esc(i.group + "@" + i.last_ms) + '"'
     + ' data-group="' + esc(i.group) + '" data-since="' + Number(i.first_ms) + '" data-until="' + Number(i.last_ms) + '" data-hits="' + Number(i.hits) + '">'
     + rowCells("incidents", i) + '</tr>';
 }
 
 /** Open or close an incident's list of events. One is open at a time. */
 function toggleIncident(row) {
-  const wasOpen = row.getAttribute("aria-expanded") === "true";
+  const wasOpen = Boolean(row.nextElementSibling && row.nextElementSibling.matches(".inc-events"));
   document.querySelectorAll("#tbl-incidents > tr.inc-events").forEach(r => r.remove());
-  document.querySelectorAll("#tbl-incidents > tr[aria-expanded=true]").forEach(r => r.setAttribute("aria-expanded", "false"));
+  document.querySelectorAll("#tbl-incidents > tr > td [aria-expanded=true]").forEach(r => r.setAttribute("aria-expanded", "false"));
   selectEventRow(row.dataset.gwValue, false);
   openIncident = wasOpen ? null : row.dataset.gwValue;
   if (wasOpen) return;
-  row.setAttribute("aria-expanded", "true");
+  row.querySelector("[aria-expanded]").setAttribute("aria-expanded", "true");
   const detail = document.createElement("tr");
   detail.className = "inc-events";
-  detail.innerHTML = '<td colspan="' + visibleColumns.incidents.length + '"><table class="ev-compact"><tbody></tbody></table>'
+  const heads = visibleColumns.events.map(id => '<th scope="col"' + (id === "source" ? ' class="c-source"' : '') + '>' + esc(COLUMNS.events.find(c => c.id === id).label) + '</th>').join("");
+  detail.innerHTML = '<td colspan="' + visibleColumns.incidents.length + '"><table class="ev-compact" aria-label="Events of this incident"><thead class="sr-only"><tr>' + heads + '</tr></thead><tbody></tbody></table>'
     + '<button type="button" class="secondary" data-gw-action="incident-more">Loading...</button></td>';
   Object.assign(detail.dataset, { group: row.dataset.group, since: row.dataset.since, until: row.dataset.until, hits: row.dataset.hits });
   row.after(detail);
@@ -5473,6 +6091,8 @@ async function loadIncidentEvents(btn) {
     btn.textContent = "Show more (" + left.toLocaleString() + " left)";
   } catch (err) {
     btn.textContent = "Could not load the events. Try again";
+    btn.title = err.message;
+    announceFailure("events of this incident");
   }
   btn.disabled = false;
 }
@@ -5490,37 +6110,45 @@ function toggleDrawer(eventId) {
   });
 }
 
+let drawerOpener = null;  // control that opened the drawer, to give focus back
+
 function closeEventDrawer() {
   if (!expandedEventId) return;
   expandedEventId = null;
   drawerEvent = null;
   document.getElementById("ev-drawer").classList.remove("open");
+  // Opened from the stream: go to the selected row, which j and k may have moved since.
+  const elsewhere = drawerOpener && !document.getElementById("event-stream-panel").contains(drawerOpener);
+  if (elsewhere && returnFocus(drawerOpener)) return;
   if (selectedEventId) selectEventRow(selectedEventId, true);
 }
 
 async function openEventDrawer(eventId) {
+  if (!expandedEventId) drawerOpener = document.activeElement;
   expandedEventId = eventId;
+  drawerEvent = null;
   const body = document.getElementById("ev-drawer-body");
+  setHtml(body, stateHtml("loading", "Fetching the event."));
   document.getElementById("ev-drawer").classList.add("open");
   let d;
   try {
     d = await apiGet("/api/event?id=" + encodeURIComponent(eventId));
   } catch (err) {
     if (expandedEventId !== eventId) return;
-    drawerEvent = null;
-    body.innerHTML = '<p>Could not load this event: ' + esc(String(err)) + '</p>';
+    setHtml(body, stateHtml("error", "This event could not be loaded. " + err.message, "event-drawer"));
+    announceFailure("event details");
     return;
   }
   if (expandedEventId !== eventId) return;  // another event was opened meanwhile
   drawerEvent = d.event;
-  body.innerHTML = eventDetailHtml(d);
+  setHtml(body, eventDetailHtml(d));
   body.scrollTop = 0;
 }
 
 function eventDetailHtml(d) {
   const ev = d.event, x = ev.explain, src = d.source;
   const button = (value, text) => '<button type="button" class="secondary" data-gw-action="pivot" data-gw-value="' + value + '">' + text + '</button>';
-  const flags = flagBadges(ev);
+  const flags = flagBadges(ev).replace(/tabindex="-1"/g, 'tabindex="0"');   // in the drawer Tab reaches each badge
   let html = '<div>' + toolBadgeHtml(ev.source_tool) + ' <span class="badge b-' + esc(ev.risk_label) + '">' + esc(ev.risk_label) + '</span> <span class="dim">' + esc(ev.ts_local) + '</span></div>'
     + '<p class="ev-story">' + esc(x ? x.summary : (ev.title || ev.message || "No description.")) + '</p>';
   if (ev.known_noise) html += '<p class="dim">Suppressed as known noise' + (ev.noise_reason ? ': ' + esc(ev.noise_reason) : '') + '</p>';
@@ -5651,22 +6279,25 @@ function pageStep(dir) {
   if (next >= 0 && next < lastTotalMatched) loadEvents(next);
 }
 
-async function loadRules() {
-  const d = await apiGet("/api/suppressions");
+function loadRules() {
+  return loadPanel("rules", () => apiGet("/api/suppressions"), renderRules);
+}
+
+function renderRules(d) {
   const tbody = document.getElementById("tbl-rules");
   if (!d.rules || d.rules.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="7" class="dim">No custom suppression rules yet. Open an event and choose "Create suppression rule".</td></tr>';
+    showState("tbl-rules", "empty", 'No custom suppression rules. Open an event and choose "Create suppression rule".');
     return;
   }
-  tbody.innerHTML = d.rules.map(r => '<tr>'
+  setHtml(tbody, d.rules.map(r => '<tr>'
     + '<td class="mono">#' + r.id + '</td>'
     + '<td class="mono">' + esc(r.src_mac || r.src_ip || "any") + '</td>'
     + '<td class="mono">' + esc(r.kind || "any") + '</td>'
     + '<td class="mono">' + (r.dst_port != null ? r.dst_port : "any") + '</td>'
     + '<td>' + esc(r.policy_name || "any") + '</td>'
     + '<td>' + esc(r.note || "-") + '</td>'
-    + '<td><button class="danger" onclick="deleteRule(' + r.id + ')">Delete</button></td>'
-    + '</tr>').join("");
+    + '<td><button class="danger" aria-label="Delete rule ' + r.id + '" onclick="deleteRule(' + r.id + ')">Delete</button></td>'
+    + '</tr>').join(""));
 }
 
 async function deleteRule(id) {
@@ -5704,13 +6335,14 @@ function renderSparklineSvg(values, color, minFloor) {
     + '</svg>';
 }
 
-async function loadFlockWatch() {
-  try {
-    const d = await apiGet("/api/flockwatch");
+function loadFlockWatch() {
+  return loadPanel("flockwatch", () => apiGet("/api/flockwatch"), d => {
     const lat = d.latest;
     const gradeEl = document.getElementById("fw-strip-grade");
     if (!lat) {
       if (gradeEl) gradeEl.textContent = "--";
+      showState("fw-resources-body", "empty", "FlockWatch has not sent a sample.");
+      showState("fw-heals-body", "empty", "FlockWatch has not sent a sample.");
       return;
     }
     const g = lat.health_grade || "A+";
@@ -5767,9 +6399,9 @@ async function loadFlockWatch() {
     const tbody = document.getElementById("fw-resources-body");
     if (tbody) {
       if (resRows.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="9" class="dim">No resource telemetry rows yet.</td></tr>';
+        showState("fw-resources-body", "empty", "The last sample lists no resources.");
       } else {
-        tbody.innerHTML = resRows.map(r => {
+        setHtml(tbody, resRows.map(r => {
           const ru = rollups[r.resource] || {};
           const sev = String(r.severity || "INFO").toUpperCase();
           const sevCls = sev === "CRITICAL" ? "b-CRIT" : (sev === "HIGH" ? "b-HIGH" : (sev === "MEDIUM" ? "b-MED" : (sev === "LOW" ? "b-LOW" : "b-INFO")));
@@ -5788,7 +6420,7 @@ async function loadFlockWatch() {
             + '<td class="mono">' + Number(r.failures_1h || 0) + ' / ' + Number(r.restarts_1h || 0) + '</td>'
             + '<td class="mono">' + esc(r.recommended_action || "no_action") + '</td>'
             + '</tr>';
-        }).join("");
+        }).join(""));
       }
     }
 
@@ -5796,27 +6428,29 @@ async function loadFlockWatch() {
     const hBody = document.getElementById("fw-heals-body");
     if (hBody) {
       if (heals.length === 0) {
-        hBody.innerHTML = '<tr><td colspan="5" class="dim">No bounded self-heal actions needed (all resources healthy).</td></tr>';
+        showState("fw-heals-body", "empty", "No self-heal actions are recorded.");
       } else {
-        hBody.innerHTML = heals.map(h => '<tr>'
+        setHtml(hBody, heals.map(h => '<tr>'
           + '<td class="mono">' + esc(h.ts_local || "") + '</td>'
           + '<td class="mono">' + esc(h.resource || "") + '</td>'
           + '<td class="mono">' + esc(h.action || "") + '</td>'
           + '<td><span class="badge ' + (h.outcome === "ok" ? "b-INFO" : "b-HIGH") + '">' + esc(h.outcome || "") + '</span></td>'
           + '<td>' + esc(h.detail || "") + '</td>'
-          + '</tr>').join("");
+          + '</tr>').join(""));
       }
     }
-  } catch (err) {
-    console.error("FlockWatch load error:", err);
-  }
+  });
 }
 
 async function loadAll() {
-  await Promise.all([loadFeeds(), loadFlockWatch(), loadSummary(), loadTelemetry(), loadAttention(), loadScanners(), loadEvents(0), loadRules()]);
+  const results = await Promise.all([loadFeeds(), loadCageAndTriage(), loadFlockWatch(), loadSummary(), loadTelemetry(), loadAttention(), loadScanners(), loadEvents(0), loadRules()]);
+  announce(results.every(Boolean) ? "Dashboard refreshed." : "Refresh finished with errors.");
+  finishRefresh();
 }
 
 readViewFromUrl();
+keysOn = readPreference("gw-single-keys") !== "off";
+autoSeconds = AUTO_SECONDS.includes(Number(readPreference("gw-auto-refresh"))) ? Number(readPreference("gw-auto-refresh")) : 0;
 loadAll();
 
 
@@ -5915,7 +6549,11 @@ let bbProfilesCache = [];
 function bbRenderSparkbar(baseMask, liveMask) {
   const b = Number(baseMask || 0);
   const l = Number(liveMask || 0);
-  let bars = '<span class="bb-spark" title="24h local activity (00:00-23:00 local time): teal=live+baseline, blue=baseline only, red=off-hours drift">';
+  const hours = mask => [...Array(24).keys()].filter(h => mask & (1 << h));
+  const list = mask => hours(mask).map(h => String(h).padStart(2, "0")).join(", ") || "none";
+  const drift = b ? l & ~b : 0;
+  let bars = '<span class="bb-spark" tabindex="0" role="img" aria-label="Active hours today: ' + list(l) + '. Usual hours: ' + list(b) + '. Outside usual hours: ' + list(drift)
+    + '." title="24h local activity (00:00-23:00 local time): teal=live+baseline, blue=baseline only, red=off-hours drift">';
   for (let h = 0; h < 24; h++) {
     const inBase = (b & (1 << h)) !== 0;
     const inLive = (l & (1 << h)) !== 0;
@@ -5925,26 +6563,24 @@ function bbRenderSparkbar(baseMask, liveMask) {
     else if (inBase) cls = " base";
     bars += '<span class="bb-spark-bar' + cls + '"></span>';
   }
-  return bars + '</span>';
+  return bars + '</span>' + (drift ? '<div class="dim">Off-hours: ' + list(drift) + '</div>' : '');
 }
 
 function setBbDriftFilter(st) {
   bbDriftFilter = st;
   for (const k of ["pending", "approved", "dismissed", "all"]) {
     const el = document.getElementById("bb-df-" + k);
-    if (el) el.classList.toggle("active", k === st);
+    if (el) { el.classList.toggle("active", k === st); el.setAttribute("aria-pressed", String(k === st)); }
   }
   loadBirdBrainDrift();
 }
 
 async function loadBirdBrain() {
-  try {
-    const [sumRes, profRes] = await Promise.all([
-      fetch("/api/birdbrain/summary"),
-      fetch("/api/birdbrain/profiles"),
-    ]);
-    const sum = await sumRes.json();
-    const prof = await profRes.json();
+  return (await Promise.all([loadBirdBrainProfiles(), loadBirdBrainDrift()])).every(Boolean);
+}
+
+function loadBirdBrainProfiles() {
+  return loadPanel("birdbrain", () => Promise.all([apiGet("/api/birdbrain/summary"), apiGet("/api/birdbrain/profiles")]), ([sum, prof]) => {
     bbProfilesCache = Array.isArray(prof.profiles) ? prof.profiles : [];
 
     pbSet("bb-kpi-total", String(sum.total_profiles || 0));
@@ -5963,19 +6599,16 @@ async function loadBirdBrain() {
     }
 
     bbRenderProfilesTable();
-    await loadBirdBrainDrift();
-  } catch (e) {
-    pbHtml("bb-profiles-body", '<tr><td colspan="7" class="dim">Failed to load BirdBrain data: ' + esc(String(e)) + '</td></tr>');
-  }
+  });
 }
 
-async function loadBirdBrainDrift() {
-  try {
-    const res = await fetch("/api/birdbrain/drift?status=" + encodeURIComponent(bbDriftFilter));
-    const data = await res.json();
+function loadBirdBrainDrift() {
+  const filter = bbDriftFilter;
+  return loadPanel("drift", () => apiGet("/api/birdbrain/drift?status=" + encodeURIComponent(filter)), data => {
     const rows = Array.isArray(data.candidates) ? data.candidates : [];
     if (!rows.length) {
-      pbHtml("bb-drift-body", '<tr><td colspan="7" class="dim">No ' + esc(bbDriftFilter) + ' drift candidates.</td></tr>');
+      if (filter === "all") showState("bb-drift-body", "empty", "No drift candidates are recorded.");
+      else showState("bb-drift-body", "filtered", "No " + filter + " drift candidates. Choose All to see the others.");
       return;
     }
     pbHtml("bb-drift-body", rows.map(c => {
@@ -5996,12 +6629,11 @@ async function loadBirdBrainDrift() {
         + '<td style="white-space:nowrap;">' + actions + '</td>'
         + '</tr>';
     }).join(""));
-  } catch (e) {
-    pbHtml("bb-drift-body", '<tr><td colspan="7" class="dim">Failed to load drift queue: ' + esc(String(e)) + '</td></tr>');
-  }
+  }, { view: filter });
 }
 
 function bbRenderProfilesTable() {
+  if (!GW_PANELS.birdbrain.request || (!GW_PANELS.birdbrain.updated && GW_PANELS.birdbrain.error)) return;   // nothing loaded to filter
   const qEl = document.getElementById("bb-search");
   const q = (qEl ? qEl.value : "").trim().toLowerCase();
   const filtered = bbProfilesCache.filter(p => {
@@ -6013,7 +6645,8 @@ function bbRenderProfilesTable() {
   });
   pbSet("bb-profiles-sub", filtered.length + " of " + bbProfilesCache.length + " host(s)");
   if (!filtered.length) {
-    pbHtml("bb-profiles-body", '<tr><td colspan="7" class="dim">No matching host profiles.</td></tr>');
+    if (bbProfilesCache.length) showState("bb-profiles-body", "filtered", "No host profile matches this search.");
+    else showState("bb-profiles-body", "empty", "BirdBrain has not profiled a host.");
     return;
   }
   pbHtml("bb-profiles-body", filtered.map(p => {
@@ -6027,7 +6660,7 @@ function bbRenderProfilesTable() {
       : ('<span class="bb-badge-learn">Learning Day ' + Math.min(days, 7) + '/7</span>');
     const gb = (p.greenbone && typeof p.greenbone === "object") ? p.greenbone : null;
     const gbChip = (gb && (Number(gb.high || 0) > 0 || Number(gb.medium || 0) > 0))
-      ? (' · <span class="pill ' + (Number(gb.high || 0) > 0 ? 'red' : 'yellow') + '" style="padding:1px 6px;font-size:0.7rem;" title="Greenbone weekly snapshot (CVSS ' + Number(gb.max_cvss || 0).toFixed(1) + ')">GB ' + (gb.high ? gb.high + 'H/' : '') + gb.medium + 'M</span>')
+      ? (' · <span class="pill ' + (Number(gb.high || 0) > 0 ? 'red' : 'yellow') + '" style="padding:1px 6px;font-size:0.7rem;" tabindex="0" title="Greenbone weekly snapshot (CVSS ' + Number(gb.max_cvss || 0).toFixed(1) + ')">GB ' + (gb.high ? gb.high + 'H/' : '') + gb.medium + 'M</span>')
       : '';
     const fp = Number(p.peer_count || 0) + ' peers · ' + Number(p.port_count || 0) + ' ports · '
       + Number(p.asn_count || 0) + ' ASNs · ' + Number(p.domain_count || 0) + ' domains' + gbChip;
@@ -6074,7 +6707,7 @@ function pbSet(id, text) {
 /** Small helper: set innerHTML of an element if it exists. */
 function pbHtml(id, html) {
   const el = document.getElementById(id);
-  if (el) el.innerHTML = html;
+  if (el) setHtml(el, html);
 }
 
 /** Coerce a possibly-missing value to a finite number (default 0). */
@@ -6108,6 +6741,20 @@ function pbRiskBadge(label) {
  * newest brief.
  */
 let pbGreenboneSnapshot = null;
+let pbBrief = null;        // brief on screen
+let pbWantedDate = "";     // brief asked for last
+
+/** Show the brief's own Greenbone summary, else the live snapshot, else say that it is unknown. */
+function pbShowGreenbone() {
+  const r = (pbBrief && pbBrief.report && typeof pbBrief.report === "object") ? pbBrief.report : {};
+  const own = r.greenbone_summary && typeof r.greenbone_summary === "object" && r.greenbone_summary.available ? r.greenbone_summary : null;
+  if (own || pbGreenboneSnapshot) {
+    renderPelicanGreenbone(own || pbGreenboneSnapshot);
+  } else if (GW_PANELS.greenbone.error) {
+    pbSet("pb-gb-badge", "Greenbone: Unknown");
+    pbSet("pb-gb-summary", "The snapshot could not be loaded, so the exposure is unknown.");
+  }
+}
 
 /**
  * Render the compact Greenbone LAN Exposure card inside PelicanBrief using
@@ -6193,14 +6840,9 @@ function renderPelicanGreenbone(gb) {
  * @param {string} bust Optional cache-busting query string (e.g. "?_t=12345").
  */
 async function loadGreenboneSnapshot(bust) {
-  try {
-    const d = await apiGet("/api/greenbone/snapshot" + (bust || ""));
-    pbGreenboneSnapshot = d;
-    return d;
-  } catch (err) {
-    console.warn("Greenbone snapshot fetch error:", err);
-    return null;
-  }
+  const ok = await loadPanel("greenbone", () => apiGet("/api/greenbone/snapshot" + (bust || "")), d => { pbGreenboneSnapshot = d; });
+  pbShowGreenbone();
+  return ok;
 }
 
 /**
@@ -6212,38 +6854,36 @@ async function loadGreenboneSnapshot(bust) {
 async function loadPelicanBriefsList(bust) {
   const sel = document.getElementById("pb-date-select");
   const q = bust || "";
-  try {
-    const [d, gb] = await Promise.all([
-      apiGet("/api/briefs" + q),
-      loadGreenboneSnapshot(q),
-    ]);
+  const fillBrief = (kind, text) => GW_PANELS.brief.bodies.forEach(id => showState(id, kind, text));
+  if (!GW_PANELS.brief.updated) fillBrief("loading");
+  const greenbone = loadGreenboneSnapshot(q);
+  const listed = await loadPanel("briefs", () => apiGet("/api/briefs" + q), d => {
     const briefs = Array.isArray(d.briefs) ? d.briefs : [];
     if (briefs.length === 0) {
-      if (sel) sel.innerHTML = '<option value="">No archived briefs yet</option>';
+      setOptions(sel, '<option value="">No archived briefs yet</option>');
       pbSet("pb-verdict", "No PelicanBrief has been archived yet. The daily brief is generated each morning.");
-      if (gb) renderPelicanGreenbone(gb);
+      fillBrief("empty", "No brief has been archived.");
       return;
     }
-    const prev = pbPendingDate || (sel ? sel.value : "");
-    if (sel) {
-      sel.innerHTML = briefs.map(b => {
-        const dt = String(b.brief_date || "");
-        const label = dt + "  \u00b7  Grade " + (b.posture_grade || "?") + " (" + (b.posture_status || "?") + ")  \u00b7  score " + pbNum(b.threat_score) + "/100";
-        return '<option value="' + esc(dt) + '">' + esc(label) + '</option>';
-      }).join("");
-    }
+    const prev = pbPendingDate || sel.value;
+    setOptions(sel, briefs.map(b => {
+      const dt = String(b.brief_date || "");
+      const label = dt + "  \u00b7  Grade " + (b.posture_grade || "?") + " (" + (b.posture_status || "?") + ")  \u00b7  score " + pbNum(b.threat_score) + "/100";
+      return '<option value="' + esc(dt) + '">' + esc(label) + '</option>';
+    }).join(""));
     const dates = briefs.map(b => String(b.brief_date || ""));
-    const chosen = (prev && dates.indexOf(prev) >= 0) ? prev : dates[0];
+    sel.value = (prev && dates.indexOf(prev) >= 0) ? prev : dates[0];
     pbPendingDate = "";
-    if (sel) sel.value = chosen;
     pbListLoaded = true;
-    await loadPelicanBriefDate(chosen, q);
-  } catch (err) {
-    console.error("PelicanBrief list error:", err);
-    if (sel) sel.innerHTML = '<option value="">Could not load archived briefs</option>';
-    pbSet("pb-verdict", "Could not load the PelicanBrief archive: " + (err && err.message ? err.message : err));
-    throw err;
-  }
+  }, {
+    failed: () => {
+      sel.innerHTML = '<option value="">Archive not loaded</option>';
+      pbSet("pb-verdict", "The PelicanBrief archive could not be loaded.");
+      fillBrief("unloaded");
+    },
+  });
+  const brief = await loadPelicanBriefDate(sel.value || pbPendingDate, q);
+  return (await greenbone) && listed && brief;
 }
 
 /**
@@ -6252,19 +6892,21 @@ async function loadPelicanBriefsList(bust) {
  * @param {string} bust Optional cache-busting query string.
  */
 async function loadPelicanBriefDate(date, bust) {
-  if (!date) return;
-  try {
-    const d = await apiGet("/api/briefs/" + encodeURIComponent(date) + (bust || ""));
+  if (!date) return true;
+  pbWantedDate = date;
+  return loadPanel("brief", () => apiGet("/api/briefs/" + encodeURIComponent(date) + (bust || "")), d => {
+    pbBrief = d;
     renderPelicanBrief(d);
     if (gwCurrentView === "pelicanbrief") {
       try { history.replaceState(null, "", location.pathname + location.search + "#pelicanbrief/" + date); } catch (e) {}
     }
-  } catch (err) {
-    console.error("PelicanBrief load error:", err);
-    pbSet("pb-headline", "PelicanBrief " + date);
-    pbSet("pb-verdict", "Could not load this brief: " + (err && err.message ? err.message : err));
-    throw err;
-  }
+  }, {
+    view: date,
+    failed: () => {
+      pbSet("pb-headline", "PelicanBrief " + date);
+      pbSet("pb-verdict", "This brief could not be loaded.");
+    },
+  });
 }
 
 /**
@@ -6282,11 +6924,9 @@ async function refreshPelicanBrief() {
   if (st) st.textContent = "Syncing...";
   const bust = "?_t=" + Date.now();
   try {
-    await loadPelicanBriefsList(bust);
-    const nowStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    if (st) st.textContent = "Updated " + nowStr;
-  } catch (err) {
-    if (st) st.textContent = "Refresh failed";
+    const ok = await loadPelicanBriefsList(bust);
+    if (st) st.textContent = ok ? "Updated " + clockText(Date.now()) : "Refresh failed";
+    if (ok) announce("PelicanBrief refreshed.");
   } finally {
     if (btn) {
       btn.disabled = false;
@@ -6317,7 +6957,7 @@ function renderPelicanBrief(d) {
   if (gradeEl) {
     gradeEl.textContent = grade;
     const known = ["GREEN", "AMBER", "ORANGE", "RED"];
-    gradeEl.className = "pb-grade-val pb-grade-" + (known.indexOf(status) >= 0 ? status : "GREEN");
+    gradeEl.className = "pb-grade-val pb-grade-" + (known.indexOf(status) >= 0 ? status : "UNKNOWN");
   }
   pbSet("pb-status", "STATUS: " + status + (r.escalation_flag ? " \u00b7 ESCALATE" : ""));
   pbSet("pb-score", "Threat Score: " + score + " / 100");
@@ -6402,10 +7042,7 @@ function renderPelicanBrief(d) {
   }
 
   // Greenbone LAN Exposure weekly snapshot (read-only; prefers archived summary, falls back to live snapshot)
-  const gbSummary = (r.greenbone_summary && typeof r.greenbone_summary === "object" && r.greenbone_summary.available)
-    ? r.greenbone_summary
-    : pbGreenboneSnapshot;
-  renderPelicanGreenbone(gbSummary);
+  pbShowGreenbone();
 
   // Per-tool breakdown.
   const tools = Array.isArray(r.per_tool_breakdown) ? r.per_tool_breakdown : [];
@@ -6454,7 +7091,7 @@ function renderPelicanBrief(d) {
         const tempoTxt = x.tempo ? '<div class="dim mono" style="margin-top:3px;font-size:11px;">' + esc(x.tempo) + (x.active_days_30d > 1 ? ' · ' + pbNum(x.active_days_30d) + 'd' : '') + '</div>' : '';
         const verdictSub = x.verdict_text ? '<div class="pb-verdict-sub">' + esc(x.verdict_text) + '</div>' : '';
         return '<tr class="clickable" data-gw-action="dossier" data-gw-value="' + esc(ip) + '">'
-          + '<td><div class="mono" style="color:var(--cyan);font-weight:600;">' + esc(ip) + '</div>' + (asnCc ? '<div class="dim mono" style="font-size:11px;">' + esc(asnCc) + '</div>' : '') + '</td>'
+          + '<td><div class="mono" style="color:var(--cyan);font-weight:600;"><button type="button" class="text-btn" aria-label="Open dossier for ' + esc(ip) + '">' + esc(ip) + '</button></div>' + (asnCc ? '<div class="dim mono" style="font-size:11px;">' + esc(asnCc) + '</div>' : '') + '</td>'
           + '<td class="mono"><strong>' + pbNum(x.risk_score) + '</strong>' + (x.severity ? '<div style="margin-top:3px;">' + pbRiskBadge(x.severity) + '</div>' : '') + '</td>'
           + '<td>' + reachedBadge + '<div class="dim mono" style="margin-top:3px;font-size:11px;">' + blk + ' blk / ' + alw + ' alw</div>' + tempoTxt + '</td>'
           + '<td><div>' + esc(x.org || x.attribution_note || "-") + blPills + '</div>' + verdictSub + '</td>'
@@ -6498,50 +7135,63 @@ async function loadDossierIndex() {
   }
 }
 
-function closeDossierDrawer() {
-  const el = document.getElementById("dossier-backdrop");
-  if (el) el.classList.remove("open");
-  document.body.style.overflow = "";
+let dossierOpener = null;   // control that opened the drawer, to give focus back
+let dossierRequest = 0;     // drops answers for a dossier that is no longer shown
+
+/** Open the drawer shared by dossiers and the entity view. Returns this request's number. */
+function showDossierPanel(title, meta) {
+  const backdrop = document.getElementById("dossier-backdrop");
+  if (!backdrop.classList.contains("open")) dossierOpener = document.activeElement;
+  document.getElementById("dossier-title").textContent = title;
+  document.getElementById("dossier-meta").textContent = meta;
+  backdrop.classList.add("open");
+  document.body.style.overflow = "hidden";
+  document.getElementById("dossier-title").focus({ preventScroll: true });
+  return ++dossierRequest;
 }
 
-document.addEventListener("keydown", function(ev) {
-  if (ev.key === "Escape") closeDossierDrawer();
-});
+function closeDossierDrawer() {
+  const el = document.getElementById("dossier-backdrop");
+  if (!el.classList.contains("open")) return;
+  dossierRequest++;
+  el.classList.remove("open");
+  document.body.style.overflow = "";
+  returnFocus(dossierOpener);
+}
 
 async function openDossierDrawer(ip) {
   if (!ip) return;
   gwActiveDossierIp = ip;
   gwCvesExpanded = false;
-  const backdrop = document.getElementById("dossier-backdrop");
-  const titleEl = document.getElementById("dossier-title");
   const metaEl = document.getElementById("dossier-meta");
   const bodyEl = document.getElementById("dossier-body");
-  if (!backdrop || !bodyEl) return;
-
-  titleEl.textContent = ip;
-  metaEl.textContent = "Fetching live passive dossier...";
-  bodyEl.innerHTML = '<div class="dim">Loading strictly passive threat intelligence...</div>';
-  backdrop.classList.add("open");
-  document.body.style.overflow = "hidden";
+  const request = showDossierPanel(ip, "Fetching live passive dossier...");
+  setHtml(bodyEl, stateHtml("loading", "Fetching passive threat intelligence."));
 
   // Show cached dossier immediately if we have it, then refresh from API
-  if (gwDossierCache.has(ip)) {
-    renderDossierDrawer(gwDossierCache.get(ip));
-  }
+  const cached = gwDossierCache.get(ip);
+  if (cached) renderDossierDrawer(cached);
   try {
     const res = await apiGet("/api/intel/dossier?ip=" + encodeURIComponent(ip));
+    if (request !== dossierRequest) return;  // closed, or another dossier was opened meanwhile
     if (res && res.found && res.dossier) {
       gwDossierIps.add(ip);
       gwDossierCache.set(ip, res.dossier);
       renderDossierDrawer(res.dossier);
-    } else if (!gwDossierCache.has(ip)) {
+    } else if (!cached) {
       metaEl.textContent = "No GooseIntel dossier archived for this IP yet.";
-      bodyEl.innerHTML = '<div class="dossier-verdict">This IP has not been enriched by GooseIntel yet. You can still inspect its raw events in Security Ops below.</div>';
+      setHtml(bodyEl, stateHtml("empty", "GooseIntel has not enriched this IP. You can still inspect its raw events in Security Ops below."));
     }
   } catch (e) {
-    if (!gwDossierCache.has(ip)) {
+    if (request !== dossierRequest) return;
+    announceFailure("dossier");
+    if (cached) {
+      const when = cached.last_enriched_local || cached.last_seen_local;
+      bodyEl.insertAdjacentHTML("afterbegin", stateHtml("stale", "The dossier could not be refreshed. " + e.message
+        + " Showing the copy that is already on this page" + (when ? ", recorded " + when : "") + ".", "dossier-drawer"));
+    } else {
       metaEl.textContent = "Error loading dossier";
-      bodyEl.innerHTML = '<div class="dossier-verdict sev-HIGH">Failed to load dossier: ' + esc(e.message || e) + '</div>';
+      setHtml(bodyEl, stateHtml("error", "The dossier could not be loaded. " + e.message, "dossier-drawer"));
     }
   }
 }
@@ -6640,7 +7290,7 @@ function renderDossierDrawer(d) {
     + '<div><div class="k" style="font-family:var(--mono);font-size:10px;color:var(--text-dim);text-transform:uppercase;margin-bottom:5px;">Shodan CVEs (' + shVulns.length + ')</div><div class="dossier-pills">' + vulnHtml + '</div></div>'
     + '</div>';
 
-  bodyEl.innerHTML = '<div class="dossier-pills">' + pills.join(" ") + '</div>' + verdictHtml + localSec + intelSec;
+  setHtml(bodyEl, '<div class="dossier-pills">' + pills.join(" ") + '</div>' + verdictHtml + localSec + intelSec);
 }
 
 function viewDossierEventsInSecurityOps(ipArg) {
@@ -6662,7 +7312,9 @@ function viewDossierEventsInSecurityOps(ipArg) {
   loadEvents(0);
   const tbl = document.getElementById("tbl-events");
   if (tbl && tbl.scrollIntoView) {
-    setTimeout(() => tbl.scrollIntoView({ behavior: "smooth", block: "start" }), 120);
+    const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    setTimeout(() => tbl.scrollIntoView({ behavior: calm ? "auto" : "smooth", block: "start" }), 120);
+    focusOn(document.getElementById("event-stream-panel"));   // the opener may be in a view that is now hidden
   }
 }
 

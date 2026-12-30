@@ -286,7 +286,8 @@ def run_js(checks: str) -> None:
                for i, body in re.findall(r'<select id="(f-\w+)"[^>]*>(.*?)</select>', page, re.S)}
     functions = [page_section(f"function {name}(", "\n}\n") + "\n}\n" for name in
                  ("esc", "toolBadgeHtml", "flagBadges", "attAgo", "durationText",
-                  "incidentSourceCell", "incidentPortsCell", "incidentRowHtml", "resetFilters")]
+                  "incidentSourceCell", "incidentPortsCell", "incidentRowHtml", "resetFilters",
+                  "setHtml", "controlKey", "focusOn", "rowButton")]
     script = "\n".join([
         f"const CHIPS = {json.dumps(re.findall(r'data-chip=.(\w+).', page))}, SELECTS = {json.dumps(selects)};",
         BROWSER,
@@ -328,9 +329,10 @@ class Page(unittest.TestCase):
         """)
         # Rows that span the table must follow the number of visible columns.
         page = gw.INDEX_HTML
-        for marker in ("No matching events.", "No matching incidents.", '<table class="ev-compact">'):
-            line = next(ln for ln in page.splitlines() if marker in ln and "colspan" in ln)
-            self.assertRegex(line, r"visibleColumns\.(events|incidents)\.length")
+        line = next(ln for ln in page.splitlines() if '<table class="ev-compact"' in ln and "colspan" in ln)
+        self.assertIn("visibleColumns.incidents.length", line)
+        # stateInside() draws the empty and error rows, and counts the header cells.
+        self.assertIn('querySelectorAll("thead th").length', page_section("function stateInside(", "\n}\n"))
 
     def test_hostile_text_is_escaped_in_every_column(self) -> None:
         run_js("""
@@ -397,7 +399,7 @@ class Page(unittest.TestCase):
           assert.equal(viewStore.default, "B");
           set("f-risk", "3"); viewAction("update", "B");
           assert.equal(findView("B").params.risk, "3");
-          const button = { dataset: {} };
+          const button = { dataset: {}, setAttribute() {} };
           viewAction("delete", "B", button); assert.ok(findView("B"));      // the first click only asks
           viewAction("delete", "B", button); assert.ok(!findView("B"));
           assert.equal(viewStore.default, "");
