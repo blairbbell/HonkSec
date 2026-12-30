@@ -254,7 +254,7 @@ Object.defineProperty(globalThis, "localStorage", { configurable: true, get() {
     setItem(k, v) { if (storage === "full") throw new Error("QuotaExceededError"); stored[k] = v; },
   };
 } });
-let activeTool = "all", loads = 0;
+let activeTool = "all", loads = 0, expandedEventId = null;
 function loadEvents() { loads++; saveViewToUrl(); }
 function loadAll() { loads++; saveViewToUrl(); }
 function selectTool(t) { activeTool = t; loadAll(); }
@@ -285,7 +285,7 @@ def run_js(checks: str) -> None:
     selects = {i: re.findall(r'<option value="([^"]*)"', body)
                for i, body in re.findall(r'<select id="(f-\w+)"[^>]*>(.*?)</select>', page, re.S)}
     functions = [page_section(f"function {name}(", "\n}\n") + "\n}\n" for name in
-                 ("esc", "toolBadgeHtml", "flagBadges", "attAgo", "durationText",
+                 ("esc", "toolBadgeHtml", "flagBadges", "renderSparklineSvg", "attAgo", "durationText",
                   "incidentSourceCell", "incidentPortsCell", "incidentRowHtml", "resetFilters")]
     script = "\n".join([
         f"const CHIPS = {json.dumps(re.findall(r'data-chip=.(\w+).', page))}, SELECTS = {json.dumps(selects)};",
@@ -325,6 +325,11 @@ class Page(unittest.TestCase):
           const incident = { group: "src_ip=192.0.2.7", first_ms: 0, last_ms: 1, hits: 2, tools: ["unifi"], priority: 1, max_risk: 1, title: "Demo", ports: [] };
           assert.equal(cells(incidentRowHtml(incident)), 3);
           open("?cols=zzz"); assert.deepEqual(visibleColumns.events, defaultColumns("events"));
+          open("?cols=what,trend&inc_cols=what,trend");
+          const trend = { days: [0, 0, 0, 0, 0, 1, 4], hits_7d: 5, direction: "rising", in_place: false };
+          assert.ok(eventRowHtml({ ...EVENT, trend }).includes("rising") && incidentRowHtml({ ...incident, trend }).includes("rising"));
+          assert.equal(cells(eventRowHtml(EVENT)), 2);                       // no trend in the reply still fills the cell
+          assert.ok(element("events-head").innerHTML.includes('title="Events of the same type'));
         """)
         # Rows that span the table must follow the number of visible columns.
         page = gw.INDEX_HTML
@@ -367,7 +372,7 @@ class Page(unittest.TestCase):
     def test_view_round_trip(self) -> None:
         run_js("""
           const url = "?source_tool=gooseeye&q=demo&kind=recon&risk=3&vlan=20&port=22&range=24h&hide_noise=0&crowdsec_only=1&rollup=1"
-            + "&only=honeypot,port_sweep&src=192.0.2.7&dst=192.0.2.1&dst_vlan=30&view=incidents&sort=port:asc&cols=what,time&inc_sort=hits:asc&inc_cols=what,hits&density=compact";
+            + "&only=honeypot,port_sweep&src=192.0.2.7&dst=192.0.2.1&dst_vlan=30&group=src_ip%3D192.0.2.7&since=1000&until=2000&approx=1&view=incidents&sort=port:asc&cols=what,time&inc_sort=hits:asc&inc_cols=what,hits&density=compact";
           open(url);
           assert.ok(saveNewView("  Mine  "));
           const want = viewStore.views[0].params;
@@ -483,6 +488,23 @@ class Page(unittest.TestCase):
           assert.equal(sorts.events, "port:asc");                            // clearing filters keeps the sort
         """)
 
+
+    def test_time_window_is_one_filter_and_an_open_event_stays_in_the_address(self) -> None:
+        run_js("""
+          const burst = "?group=src_ip%3D192.0.2.7&since=1000&until=2000";
+          open(burst);
+          assert.equal(activeFilters().length, 1);
+          assert.ok(activeFilters()[0][1].startsWith("Burst from 192.0.2.7: "));
+          removeFilter("window");
+          assert.deepEqual([activeFilters().length, location.search], [0, ""]);
+          open("?since=1000&until=2000&approx=1");
+          assert.ok(activeFilters()[0][1].startsWith("Approximate match: "));
+          open("?since=x"); assert.deepEqual(activeFilters(), []);
+          assert.ok(checkView({ name: "x", params: { group: "raw_json=1" } }).problem);
+          expandedEventId = "e1";
+          open(burst + "&event=e1");
+          assert.ok(new URLSearchParams(location.search).get("event") === "e1" && !("event" in screenParams()));
+        """)
 
     def check_invalid_filter_cannot_be_saved(self, field: str, value: str, valid: str, message: str) -> None:
         '''Check that saving and replacing refuse an invalid filter and preserve existing data.'''

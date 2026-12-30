@@ -49,3 +49,7 @@ The default UniFi API key and TLS certificate pin paths moved from the former as
 ## Non-Admin Segments
 
 Addresses in the IoT subnet prefix (set with `GOOSEEYE_IOT_PREFIX`, empty by default) and clients whose network name contains `iot`, `guest`, or `work` are treated as non-admin segments. An optional extra subnet prefix can be added with `GOOSEEYE_EXTRA_NONADMIN_PREFIX` (empty by default, for example `203.0.113.`).
+
+## Health reports
+
+Each run tells GooseWatch how it went (worked, partly worked, or failed), how long it took, and which non-sensitive settings are in use. It also records this in the local health database (`HONKSEC_HEALTH_DB`). This needs the `honksec_common` folder; without it the sensor works as before and sends only its heartbeat. Update GooseWatch before this sensor. See [Plugin health and settings](../goosewatch/README.md#plugin-health-and-settings).

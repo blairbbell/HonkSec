@@ -248,3 +248,32 @@ trend recent previous older =
     (cond (leb 4 recent && leb previous (recent / 2)) 2
     (cond (leb 4 previous && leb recent (previous / 2)) 3
     4)))
+
+-- =============================================================================
+-- Health mode
+-- -----------------------------------------------------------------------------
+-- Freshness: 0=NEVER, 1=FRESH, 2=LATE, 3=FUTURE
+-- Runs:      0=NONE, 1=OK, 2=DEGRADED, 3=ERROR, 4=UNREADABLE
+-- Health:    0=UNKNOWN, 1=ONLINE, 2=DEGRADED, 3=ERROR, 4=STALE
+-- =============================================================================
+
+-- How recent a report is. Clocks may differ by a minute before a time counts as
+-- lying in the future.
+abbrev pub freshness : Bool → ℕ → ℕ → ℕ → ℕ
+freshness seen age ahead limit =
+    cond (not seen) 0
+    (cond (leb 60001 ahead) 3
+    (cond (leb age limit) 1
+    2))
+
+-- State of a plugin, from how recent its heartbeat is (beat), the result of its
+-- newest run (run), and how recent that result is (run_seen).
+abbrev pub health : ℕ → ℕ → ℕ → ℕ
+health beat run run_seen =
+    cond (nat_eq run_seen 1 && nat_eq run 3) 3
+    (cond (nat_eq run_seen 1 && nat_eq run 2) 2
+    (cond (nat_eq beat 3) 0
+    (cond (nat_eq run_seen 1 && nat_eq run 1) (cond (nat_eq beat 2) 2 1)
+    (cond (nat_eq beat 1) (cond (nat_eq run 4) 0 1)
+    (cond (nat_eq beat 2 || nat_eq run_seen 2) 4
+    0)))))

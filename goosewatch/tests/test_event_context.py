@@ -396,7 +396,7 @@ def run_js(names: list[str], consts: list[str], script: str) -> object:
     """Run dashboard functions in Node and return what `script` evaluates to."""
     parts = [js_part(f"const {name} =", r";\n(?=\n|const|/\*\*|//|let|function)") for name in consts]
     parts += [js_part(f"function {name}(", r"\n\}") for name in names]
-    code = "let showTrend = true;\n" + "\n".join(parts) + f"\nprocess.stdout.write(JSON.stringify({script}));"
+    code = "\n".join(parts) + f"\nprocess.stdout.write(JSON.stringify({script}));"
     done = subprocess.run(["node", "-e", code], capture_output=True, text=True, check=False)
     if done.returncode:
         raise AssertionError(done.stderr)

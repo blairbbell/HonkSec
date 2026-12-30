@@ -4,12 +4,14 @@
 File: goosewatch/web/goosewatch_explain.py
 Project: GooseWatch (part of HonkSec)
 Purpose:
-  Explains stored verdicts and scores groups of related events for the
-  dashboard, by running the verified `honeypot-audit` scorer in batched TSV mode.
+  Explains stored verdicts, scores groups of related events, and says how each
+  plugin is doing, by running the verified `honeypot-audit` scorer in batched TSV
+  mode.
 
   - explain_events():  why each event got its verdict, and what to check.
   - rollup_groups():   one priority and one pattern for each group of events.
   - trend_counts():    whether each kind of activity is new, rising, steady or falling.
+  - plugin_states():   whether each plugin is online, degraded, failing or stale.
   - engine_status():   whether the verified scorer or the fallback is in use.
 
 How it works:
@@ -98,6 +100,10 @@ PATTERNS = {
     5: "host_sweep",
 }
 TRENDS = {0: "quiet", 1: "new", 2: "rising", 3: "falling", 4: "steady"}
+FRESHNESS = {0: "never", 1: "fresh", 2: "late", 3: "future"}
+RUN_RESULTS = {"none": 0, "ok": 1, "degraded": 2, "error": 3, "unreadable": 4}
+HEALTH = {0: "UNKNOWN", 1: "ONLINE", 2: "DEGRADED", 3: "ERROR", 4: "STALE"}
+CLOCK_SLACK_MS = 60_000  # a time may be this far in the future, because clocks differ
 
 # Event kinds, with the same spellings that honeypot-audit accepts.
 KINDS = {
@@ -175,6 +181,20 @@ def _rollup_row(group: Mapping[str, Any]) -> tuple[int, ...]:
 def _trend_row(counts: Mapping[str, Any]) -> tuple[int, ...]:
     """Turn activity counts into the numbers of a --trend row, without its id."""
     return tuple(_number(counts.get(name), U32_MAX, cap=True) for name in ("recent", "previous", "older"))
+
+
+def _health_row(plugin: Mapping[str, Any]) -> tuple[int, ...]:
+    """Turn a plugin's reports into the numbers of a --health row, without its id."""
+    beat, run = plugin.get("heartbeat_age_ms"), plugin.get("run_age_ms")
+    return (
+        int(beat is not None),
+        _number(max(0, beat or 0), U32_MAX, cap=True),
+        _number(max(0, -(beat or 0)), U32_MAX, cap=True),
+        RUN_RESULTS[plugin.get("run") or "none"],
+        _number(max(0, run or 0), U32_MAX, cap=True),
+        _number(max(0, -(run or 0)), U32_MAX, cap=True),
+        _number(plugin["allowed_age_ms"], U32_MAX, cap=True),
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -337,6 +357,34 @@ def _trend_python(row: tuple[int, ...]) -> tuple[int, ...]:
     return (4,)
 
 
+def _freshness(seen: bool, age: int, ahead: int, limit: int) -> int:
+    """How recent a report is (specs.freshness)."""
+    if not seen:
+        return 0
+    if ahead > CLOCK_SLACK_MS:
+        return 3
+    return 1 if age <= limit else 2
+
+
+def _health_python(row: tuple[int, ...]) -> tuple[int, ...]:
+    """Answer one --health row: heartbeat freshness, run freshness, health."""
+    seen, age, ahead, run, run_age, run_ahead, limit = row
+    beat = _freshness(bool(seen), age, ahead, limit)
+    run_seen = _freshness(run in (1, 2, 3), run_age, run_ahead, limit)
+    # specs.health
+    if run_seen == 1 and run in (2, 3):
+        health = run
+    elif beat == 3:
+        health = 0
+    elif run_seen == 1 and run == 1:
+        health = 2 if beat == 2 else 1
+    elif beat == 1:
+        health = 0 if run == 4 else 1
+    else:
+        health = 4 if 2 in (beat, run_seen) else 0
+    return beat, run_seen, health
+
+
 # -----------------------------------------------------------------------------
 # Verified scorer
 # -----------------------------------------------------------------------------
@@ -373,6 +421,14 @@ def _read_trend(cols: list[str]) -> tuple[int, ...]:
     if cols[1:] != [TRENDS[trend]]:
         raise ValueError("unexpected row")
     return (trend,)
+
+
+def _read_health(cols: list[str]) -> tuple[int, ...]:
+    """Read a --health output row after its id. Raises on anything unexpected."""
+    beat, run_seen, health = (int(cols[i]) for i in (0, 2, 4))
+    if len(cols) != 6 or cols[1::2] != [FRESHNESS[beat], FRESHNESS[run_seen], HEALTH[health]]:
+        raise ValueError("unexpected row")
+    return beat, run_seen, health
 
 
 def _find_binary(binary: Optional[str]) -> str:
@@ -484,6 +540,18 @@ def _describe_trend(counts: Mapping[str, Any], answer: tuple[int, ...]) -> dict[
     return {"id": counts.get("id"), "trend_code": answer[0], "trend": TRENDS[answer[0]]}
 
 
+def _describe_health(plugin: Mapping[str, Any], answer: tuple[int, ...]) -> dict[str, Any]:
+    """Name the codes of a plugin's health."""
+    beat, run_seen, health = answer
+    return {
+        "plugin_id": plugin.get("plugin_id"),
+        "heartbeat": FRESHNESS[beat],
+        "run": FRESHNESS[run_seen],
+        "health_code": health,
+        "health": HEALTH[health],
+    }
+
+
 # -----------------------------------------------------------------------------
 # Public functions
 # -----------------------------------------------------------------------------
@@ -522,6 +590,17 @@ def trend_counts(items: Iterable[Mapping[str, Any]], *, binary: Optional[str] = 
     engine_status() does not check for it.
     """
     return _answer(items, binary, "--trend", _trend_row, _read_trend, _trend_python, _describe_trend)
+
+
+def plugin_states(plugins: Iterable[Mapping[str, Any]], *, binary: Optional[str] = None) -> Batch:
+    """
+    Say how plugins are doing, in one batch.
+
+    Each plugin is a mapping with plugin_id, heartbeat_age_ms (None if there never was
+    one), run (a key of RUN_RESULTS), run_age_ms and allowed_age_ms. An age below 0 is a
+    time in the future.
+    """
+    return _answer(plugins, binary, "--health", _health_row, _read_health, _health_python, _describe_health)
 
 
 # Sample rows for engine_status(): an ordinary critical event and a sweep.
