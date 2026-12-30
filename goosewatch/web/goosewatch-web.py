@@ -24,6 +24,7 @@ Outputs:
       GET  /api/attention          Open HIGH/CRITICAL alerts by device, compared with its normal
       GET  /api/telemetry          Compact 24h/7d counts, busiest sources & ports, last collector poll
       GET  /api/events             FTS5 full-text search & multi-filter event query
+      GET  /api/events/export      The same events as a CSV or JSON download, at most 1,000
       GET  /api/incidents          Matching events grouped into bursts per source, highest priority first
       GET  /api/event?id=          One event, explained, with its source's history and rules
       GET  /api/event/context?id=  Related events, repeats, cached facts and GooseChain links of one event
@@ -45,8 +46,11 @@ Security & Safety Invariants:
 from __future__ import annotations
 
 import bisect
+import csv
 import datetime
+import functools
 import hmac
+import io
 import ipaddress
 import json
 from typing import Any
@@ -567,6 +571,148 @@ def event_filters(qs: dict[str, list[str]]) -> tuple[str, str, list[object]]:
     return join_sql, " AND ".join(where), params
 
 
+# ---------------------------------------------------------------------------
+# Sorting and export of the event stream
+# ---------------------------------------------------------------------------
+class SortError(ValueError):
+    """The request asked for an unknown sort field or direction. Answered with HTTP 400."""
+
+
+# Sort fields of GET /api/events. Only these fixed expressions reach SQL, never request text.
+# Each is NULL when the event has no value, so that such events can go last.
+EVENT_SORT_SQL = {
+    "time": "e.ts_ms",
+    "risk": "e.risk_code",
+    "tool": "NULLIF(e.source_tool, '')",
+    # The name the Source column shows, so that the order matches what is on screen.
+    "source": "gw_sort_key(COALESCE(NULLIF(e.src_name, ''), NULLIF(e.src_hostname, ''), NULLIF(e.src_ip, '')))",
+    "target": "gw_sort_key(NULLIF(e.dst_ip, ''))",
+    "port": "NULLIF(e.dst_port, 0)",
+}
+
+# Sort fields of GET /api/incidents, as functions of a group from collect_incidents().
+INCIDENT_SORT_KEYS = {
+    "priority": lambda g: g["priority"],
+    "last_seen": lambda g: g["last_ms"],
+    "hits": lambda g: g["hits"],
+    "ports": lambda g: len(g["ports"]),
+    "targets": lambda g: len(g["targets"]),
+    "duration": lambda g: g["last_ms"] - g["first_ms"],
+}
+
+
+@functools.lru_cache(maxsize=65536)
+def sort_key(text: str | None) -> str | None:
+    """
+    Order text the way people read it: IP addresses by number, so 192.0.2.9 comes before
+    192.0.2.10, then names without regard to case. Cached, since addresses repeat a lot.
+    """
+    if text is None:
+        return None
+    try:
+        ip = ipaddress.ip_address(text)
+        return f"{ip.version}{int(ip):032x}"
+    except ValueError:
+        return "9" + str(text).casefold()
+
+
+def parse_sort(qs: dict[str, list[str]], allowed: Any, default: str) -> tuple[str, bool] | None:
+    """
+    Read sort= and dir= as (field, descending), or None when neither is given.
+    The direction is descending unless dir=asc. Raises SortError on anything unknown.
+    """
+    field, direction = ((qs.get(name) or [""])[0].strip().lower() for name in ("sort", "dir"))
+    if not field and not direction:
+        return None
+    if field and field not in allowed:
+        raise SortError("unknown sort field; use one of: " + ", ".join(allowed))
+    if direction not in ("", "asc", "desc"):
+        raise SortError("unknown sort direction; use asc or desc")
+    return field or default, direction != "asc"
+
+
+def event_order(qs: dict[str, list[str]]) -> str:
+    """
+    Return the ORDER BY terms for the event stream. Events without a value go last in both
+    directions. Equal values are ordered newest first, then by the unique event ID, so that
+    no event appears on two pages or on none.
+    """
+    sort = parse_sort(qs, EVENT_SORT_SQL, "time")
+    if sort is None:
+        return "e.ts_ms DESC"
+    field, descending = sort
+    direction = "DESC" if descending else "ASC"
+    if field == "time":
+        return f"e.ts_ms {direction}, e.event_id"
+    return f"{EVENT_SORT_SQL[field]} {direction} NULLS LAST, e.ts_ms DESC, e.event_id"
+
+
+def select_events(
+    conn: sqlite3.Connection, qs: dict[str, list[str]], limit: int, offset: int, columns: str = "e.*"
+) -> tuple[int, int, list[sqlite3.Row]]:
+    """
+    Run the event stream's query: filters, "Fold alerts", sorting, then one page of rows.
+    Returns (events that match, events folded away, rows).
+    """
+    order_sql = event_order(qs)
+    join_sql, where_sql, params = event_filters(qs)
+    conn.create_function("gw_sort_key", 1, sort_key, deterministic=True)
+
+    def count() -> int:
+        return conn.execute(f"SELECT COUNT(*) FROM events e {join_sql} WHERE {where_sql}", params).fetchone()[0]
+
+    total, folded = count(), 0
+    if (qs.get("rollup") or ["0"])[0] == "1":
+        # The events of one opened incident fold exactly as they did in the incident list.
+        outer = {k: v for k, v in qs.items() if k not in ("group", "since", "until")}
+        fold_sql, fold_params = incident_fold_filter(conn, *event_filters(outer))
+        if fold_sql:
+            matched = total
+            where_sql += fold_sql
+            params += fold_params
+            total = count()
+            folded = matched - total
+    rows = conn.execute(
+        f"SELECT {columns} FROM events e {join_sql} WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+        params + [limit, offset],
+    ).fetchall()
+    return total, folded, rows
+
+
+EXPORT_MAX_EVENTS = 1000
+# Columns of GET /api/events/export. raw_json is left out: it is large and can hold anything.
+EXPORT_COLUMNS = (
+    "event_id", "ts_ms", "source_tool", "kind", "risk_code", "risk_label", "actionable", "title", "message",
+    "signature", "policy_name", "src_name", "src_hostname", "src_ip", "src_mac", "src_vendor", "src_vlan",
+    "src_device", "dst_name", "dst_ip", "dst_vlan", "dst_port", "protocol", "wan_inbound", "flags_csv",
+    "known_noise", "noise_reason", "crowdsec_blocked", "crowdsec_reason", "ingested_at",
+)
+
+
+def csv_cell(value: Any) -> Any:
+    """
+    Make one CSV value safe to open in a spreadsheet. Event text can come from an attacker, and
+    a cell that starts with = + - or @ would run as a formula, so it gets a leading apostrophe.
+    """
+    if value is None or isinstance(value, (int, float)):
+        return value
+    text = str(value)
+    # Spreadsheets may skip leading spaces and control characters, and accept full-width signs.
+    if text[:1] in ("\t", "\r", "\n") or text.lstrip("\x00 \t\r\n\xa0")[:1] in tuple("=+-@\uff1d\uff0b\uff0d\uff20"):
+        return "'" + text
+    return text
+
+
+def events_to_csv(events: list[dict[str, Any]]) -> str:
+    """Write exported events as CSV with a header row. Every cell is quoted, so text cannot open a new one."""
+    out = io.StringIO()
+    writer = csv.writer(out, quoting=csv.QUOTE_ALL)
+    header = list(events[0]) if events else ["event_id", "time_local", *EXPORT_COLUMNS[1:]]
+    writer.writerow(header)
+    writer.writerows([csv_cell(ev[name]) for name in header] for ev in events)
+    return out.getvalue()
+
+
 def range_to_cutoff_ms(rng: str) -> int:
     """Convert a UI time-range selector (24h, 7d, 30d, all) into an epoch-ms floor."""
     now_ms = int(time.time() * 1000)
@@ -584,6 +730,18 @@ def format_ts_local(ts_ms: int) -> str:
     if not ts_ms:
         return "-"
     return datetime.datetime.fromtimestamp(ts_ms / 1000.0, tz=LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def ingested_local(value: Any) -> str:
+    """
+    Format events.ingested_at in local time, or "" when it is missing or unusable. The collector
+    and /api/ingest store seconds; a value too large for that is read as milliseconds.
+    """
+    try:
+        number = int(value or 0)
+        return format_ts_local(number if number > 10**11 else number * 1000) if number > 0 else ""
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
 
 
 DAY_MS = 86400 * 1000
@@ -1001,7 +1159,11 @@ def rate_incidents(groups: list[dict[str, Any]]) -> str:
 
 
 def build_incidents(conn: sqlite3.Connection, qs: dict[str, list[str]], limit: int, offset: int) -> dict[str, Any]:
-    """Group the events that match the event stream's filters, highest priority first, then newest."""
+    """
+    Group the events that match the event stream's filters. Highest priority first, then newest,
+    unless the request has sort= and dir=.
+    """
+    sort = parse_sort(qs, INCIDENT_SORT_KEYS, "priority")
     join_sql, where_sql, params = event_filters(qs)
     if (qs.get("rollup") or ["0"])[0] == "1":
         fold_sql, fold_params = incident_fold_filter(conn, join_sql, where_sql, params)
@@ -1022,6 +1184,10 @@ def build_incidents(conn: sqlite3.Connection, qs: dict[str, list[str]], limit: i
         matching = conn.execute(f"SELECT COUNT(*) FROM events e {join_sql} WHERE {where_sql}", params).fetchone()[0]
     engine = rate_incidents(groups)
     groups.sort(key=lambda g: (-g["priority"], -g["last_ms"], g["group"]))
+    if sort is not None:
+        # Python's sort keeps the order of equal groups, so the order above breaks ties.
+        field, descending = sort
+        groups.sort(key=INCIDENT_SORT_KEYS[field], reverse=descending)
 
     labels = ("INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL")
     incidents = []
@@ -1751,6 +1917,21 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
   .chip[aria-pressed="true"] { background: rgba(0, 240, 255, 0.2); border-color: var(--cyan); color: var(--cyan); }
   .chip-gap { flex: 1; }
+  .chip-row[hidden], .stream-menu[hidden] { display: none; }
+  .stream-menu { border: 1px solid var(--border-neon); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; font-size: 12px; }
+  .stream-menu form { display: flex; flex-wrap: wrap; gap: 6px; }
+  .stream-menu .chip { max-width: none; }
+  .menu-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 0; }
+  .menu-name { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
+  #columns-panel .menu-row { max-width: 380px; }
+  .stream-menu .chip:disabled { opacity: 0.35; cursor: default; }
+  .view-notice:empty { display: none; }
+  .view-notice { color: #ffd166; font-size: 12px; margin-bottom: 10px; }
+  .th-sort { background: none; border: 0; padding: 0; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; }
+  .th-sort:hover { transform: none; box-shadow: none; color: var(--cyan); }
+  .th-sort:focus-visible { outline: 1px solid var(--cyan); outline-offset: 3px; }
+  .th-sort + .th-sort { margin-left: 10px; }
+  .th-sort.on { color: var(--cyan); }
   .kbd-hint kbd {
     font-family: var(--mono);
     font-size: 10px;
@@ -1766,7 +1947,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .view-toggle .chip:last-child { border-radius: 0 999px 999px 0; border-left: 0; }
   #events-table[hidden], #incidents-table[hidden] { display: none; }
   .inc-events > td { padding: 0 0 8px 18px; background: #0d0620; }
-  .inc-events td:nth-child(4) { display: none; }  /* the source is the same on every row */
+  .inc-events .c-source { display: none; }  /* the source is the same on every row */
   .inc-num { font-family: var(--mono); white-space: nowrap; }
   #event-stream-panel tr.ev-sel > td { background: var(--bg-hover); opacity: 1; }
   #event-stream-panel tr.ev-sel { outline: 1px solid var(--cyan); outline-offset: -1px; }
@@ -1778,6 +1959,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  /* The same choice on the BirdBrain, FlockWatch and PelicanBrief tables. Nothing is hidden there. */
+  .gw-compact .dense th { padding: 4px 8px; }
+  .gw-compact .dense td { padding: 2px 8px; }
+  .gw-compact .dense td > div { display: inline; }
+  .gw-compact .dense td > div + div { margin-left: 8px; }
+  .gw-compact .dense td button { padding-top: 2px; padding-bottom: 2px; min-height: 0; }
   .ev-compact tr.clickable td > div { display: inline; }
   .ev-compact tr.clickable td > div.dim { display: none; }
 
@@ -1854,7 +2041,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     text-underline-offset: 3px; cursor: pointer; box-shadow: none; overflow-wrap: anywhere;
   }
   button.linkish:hover { color: var(--cyan); background: none; box-shadow: none; }
-  #pin-row .chip { max-width: 100%; }
+  #filter-row .chip { max-width: 100%; }
   .ev-timeline { list-style: none; padding: 0 !important; }
   .ev-timeline li { padding: 6px 0 6px 10px; margin: 0; border-left: 2px solid rgba(157, 78, 221, 0.45); }
   .ev-timeline li.now { border-left-color: var(--cyan); background: rgba(0, 240, 255, 0.07); }
@@ -2398,7 +2585,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
   /* Wide tables scroll inside their own wrapper instead of widening the phone viewport. */
   .panel, .tbl-wrap, .split > *, .pb-grid-2 > *, .fw-spark-grid > * { min-width: 0; }
   .panel, section.panel { max-width: 100%; }
-  .tbl-wrap { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .tbl-wrap, .table-wrap { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  /* Without a minimum width, a phone squeezes the columns to one word per line instead of scrolling. */
+  @media (max-width: 720px) {
+    #events-table, #incidents-table { min-width: 820px; }
+    .dense { min-width: 640px; }
+  }
   .feed-card.pb-link { border-color: rgba(255, 42, 133, 0.6); }
   .feed-open-hint { font-size: 0.68rem; color: #ff8bc0; margin-top: 3px; font-weight: 700; }
   @media (max-width: 720px) {
@@ -2853,11 +3045,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <div class="panel-title">HonkSec Resource Telemetry &amp; 24h Rollups (Verified by Rattle flockwatch-audit)</div>
         <div style="display:flex;gap:8px;align-items:center;">
           <span class="dim" id="fw-last-sample">Last sample: --</span>
+          <button type="button" class="chip" data-density-toggle title="Smaller rows in every table">Compact</button>
           <button onclick="loadFlockWatch()">Refresh</button>
         </div>
       </div>
       <div class="table-wrap">
-        <table>
+        <table class="dense">
           <thead>
             <tr>
               <th>Resource</th>
@@ -2884,7 +3077,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <span class="dim" id="fw-heals-sub">Max 2 GooseWatch restarts/hr · Hung sensors &gt; 300s · WAL &gt;= 32 MB</span>
       </div>
       <div class="table-wrap">
-        <table>
+        <table class="dense">
           <thead>
             <tr>
               <th>Timestamp</th>
@@ -2917,6 +3110,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <select id="pb-date-select" onchange="loadPelicanBriefDate(this.value)">
           <option value="">Loading archived briefs...</option>
         </select>
+        <button type="button" class="chip" data-density-toggle title="Smaller rows in every table">Compact</button>
         <button id="pb-refresh-btn" class="btn" type="button" style="min-height:40px; min-width:96px;" onclick="refreshPelicanBrief()">Refresh</button>
         <span id="pb-refresh-status" class="dim mono" style="font-size:0.75rem;"></span>
       </div>
@@ -2986,7 +3180,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <div class="dim" style="font-size:0.84rem; margin-bottom:8px;" id="pb-gb-summary">Read-only weekly LAN vulnerability snapshot exported after Saturday scans (Greenbone stays powered off between scans; accepted/low findings never inflate PelicanBrief grade).</div>
         <div class="bb-filter-row" id="pb-gb-pills" style="margin-bottom:10px;"></div>
         <div class="tbl-wrap" id="pb-gb-table-wrap" style="display:none;">
-          <table>
+          <table class="dense">
             <thead>
               <tr>
                 <th>Host</th>
@@ -3008,7 +3202,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <span class="dim" id="pb-tools-sub">All HonkSec modules</span>
       </div>
       <div class="tbl-wrap">
-        <table>
+        <table class="dense">
           <thead>
             <tr>
               <th>Module</th>
@@ -3032,7 +3226,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <span class="dim" id="pb-chains-sub">--</span>
         </div>
         <div class="tbl-wrap">
-          <table>
+          <table class="dense">
             <thead>
               <tr><th>Time</th><th>Risk</th><th>Entity</th><th>Summary</th></tr>
             </thead>
@@ -3047,7 +3241,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <span class="dim" id="pb-intel-sub">--</span>
         </div>
         <div class="tbl-wrap">
-          <table>
+          <table class="dense">
             <thead>
               <tr><th>IP &amp; ASN</th><th>Score</th><th>Local Impact</th><th>Attribution &amp; Verdict</th></tr>
             </thead>
@@ -3063,7 +3257,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <span class="dim">By non-noise event volume &amp; max severity</span>
       </div>
       <div class="tbl-wrap">
-        <table>
+        <table class="dense">
           <thead>
             <tr><th>Device / IP</th><th>Events (24h)</th><th>Actionable</th><th>Max Risk</th></tr>
           </thead>
@@ -3085,6 +3279,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="pb-controls">
         <input type="search" id="bb-search" class="bb-search" placeholder="Filter host IP, name, VLAN..." oninput="bbRenderProfilesTable()" />
+        <button type="button" class="chip" data-density-toggle title="Smaller rows in every table">Compact</button>
         <button class="btn" onclick="loadBirdBrain()">Refresh</button>
       </div>
     </section>
@@ -3133,7 +3328,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
       <div class="tbl-wrap">
-        <table>
+        <table class="dense">
           <thead>
             <tr>
               <th>Host</th>
@@ -3156,7 +3351,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <span class="dim" id="bb-profiles-sub">--</span>
       </div>
       <div class="tbl-wrap">
-        <table>
+        <table class="dense">
           <thead>
             <tr>
               <th>Host / VLAN</th>
@@ -3266,7 +3461,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="filters">
-      <input id="f-q" type="text" placeholder="Search device, IP, MAC, vendor, signature, policy, flag..." oninput="debounceSearch()">
+      <input id="f-q" type="text" maxlength="200" placeholder="Search device, IP, MAC, vendor, signature, policy, flag..." oninput="debounceSearch()">
       <select id="f-tool" onchange="onToolFilterChange()"><option value="all">All Modules</option></select>
       <select id="f-kind" onchange="loadEvents(0)">
         <option value="all">Kind: All</option>
@@ -3388,44 +3583,45 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <button type="button" class="chip" data-chip="wan_inbound" title="Came in from the internet">WAN Inbound</button>
       <button type="button" class="chip" data-chip="port_sweep" title="One source tried at least 5 ports within 10 minutes">Port Sweep</button>
       <button type="button" class="chip" data-chip="suppressed" title="Only events hidden as known noise or by a rule">Suppressed</button>
-      <span id="pin-row" style="display:contents"></span>
       <span class="chip-gap"></span>
       <span class="dim kbd-hint"><kbd>/</kbd> search <kbd>j</kbd> <kbd>k</kbd> move <kbd>Enter</kbd> open <kbd>Esc</kbd> close</span>
-      <button type="button" class="chip" id="btn-trend" title="Add a column that shows how often each row repeats">Trend</button>
-      <button type="button" class="chip" id="btn-density" title="One line per event">Compact</button>
+      <button type="button" class="chip" data-density-toggle title="One line per event">Compact</button>
     </div>
+    <div class="chip-row" id="filter-row" role="group" aria-label="Active filters" hidden></div>
+    <div class="chip-row" role="group" aria-label="Saved views, columns and export">
+      <span class="dim">Views</span>
+      <span id="view-chips" style="display:contents"></span>
+      <button type="button" class="chip" data-gw-action="menu" data-gw-value="views-panel" aria-expanded="false" aria-controls="views-panel">Save or manage views</button>
+      <span class="chip-gap"></span>
+      <button type="button" class="chip" data-gw-action="menu" data-gw-value="columns-panel" aria-expanded="false" aria-controls="columns-panel">Columns</button>
+      <span class="dim">Export events (first 1,000)</span>
+      <button type="button" class="chip" data-gw-action="export-events" data-gw-value="csv" title="Download the first 1,000 matching events, in the event list's order">CSV</button>
+      <button type="button" class="chip" data-gw-action="export-events" data-gw-value="json" title="Download the first 1,000 matching events, in the event list's order">JSON</button>
+    </div>
+    <div class="view-notice" id="view-notice" role="status"></div>
+    <div class="stream-menu" id="views-panel" hidden>
+      <form id="view-save-form">
+        <input name="view_name" type="text" maxlength="60" aria-label="Name for a new view" placeholder="Name for a new view">
+        <button type="submit">Save what is on screen</button>
+      </form>
+      <div id="view-list"></div>
+      <div class="menu-row">
+        <button type="button" class="chip" data-gw-action="view-export">Export my views</button>
+        <button type="button" class="chip" data-gw-action="view-import">Import views</button>
+        <input type="file" id="view-import-file" accept=".json,application/json" hidden>
+        <span class="dim">Kept in this browser only. A view holds filters and display settings, never events.</span>
+      </div>
+    </div>
+    <div class="stream-menu" id="columns-panel" hidden></div>
     <div class="tbl-wrap">
       <table id="events-table">
-        <thead>
-          <tr>
-            <th>Time (local)</th>
-            <th>Risk</th>
-            <th>Kind</th>
-            <th>Source Device</th>
-            <th>Target</th>
-            <th>What Happened</th>
-            <th>Why It Was Flagged</th>
-            <th data-trend-col hidden title="Events of the same type, from the same tool and source">Trend, 7 Days</th>
-          </tr>
-        </thead>
+        <thead><tr id="events-head"></tr></thead>
         <tbody id="tbl-events">
           <tr><td colspan="7" class="dim">Loading...</td></tr>
         </tbody>
       </table>
       <table id="incidents-table" hidden>
-        <thead>
-          <tr>
-            <th>Priority</th>
-            <th>Source</th>
-            <th>What Happened</th>
-            <th>Events</th>
-            <th>Ports</th>
-            <th>Targets</th>
-            <th>Duration</th>
-            <th>Last Seen</th>
-            <th data-trend-col hidden title="All stored events of the source, whatever the filters">Trend, 7 Days</th>
-          </tr>
-        </thead>
+        <thead><tr id="incidents-head"></tr></thead>
         <tbody id="tbl-incidents"></tbody>
       </table>
     </div>
@@ -3539,7 +3735,12 @@ const pins = { src: "", dst: "", dst_vlan: "", group: "", since: "", until: "", 
 const NO_WINDOW = { group: "", since: "", until: "", approx: "" };
 const PIN_LABELS = { src: "Source", dst: "Target", dst_vlan: "To VLAN" };
 let compactRows = false;
-let showTrend = false;        // the optional Trend column of both tables
+// Sort of each table as "field:direction". The API uses these when it gets no sort.
+const DEFAULT_SORT = { events: "time:desc", incidents: "priority:desc" };
+const sorts = { ...DEFAULT_SORT };
+const visibleColumns = { events: [], incidents: [] };   // column ids in screen order, see COLUMNS
+// URL parameters that hold each table's sort and columns.
+const TABLE_PARAMS = { events: { sort: "sort", cols: "cols" }, incidents: { sort: "inc_sort", cols: "inc_cols" } };
 let incidentView = false;     // events grouped into bursts instead of one row per event
 let openIncident = null;      // group and times of the incident whose events are listed
 let selectedEventId = null;   // row picked with j/k or a click
@@ -3552,8 +3753,8 @@ const URL_FIELDS = [
 ];
 const URL_CHECKS = [["hide_noise", "f-hide-noise", true], ["crowdsec_only", "f-cs-only", false], ["rollup", "f-rollup", false]];
 
-/** Write the current filters to the address bar, so a reload or a bookmark brings them back. */
-function saveViewToUrl() {
+/** Filters, view, sort and columns that differ from the defaults, as URL parameters. */
+function currentViewParams() {
   const p = new URLSearchParams();
   if (activeTool !== "all") p.set("source_tool", activeTool);
   for (const [name, id, dflt] of URL_FIELDS) {
@@ -3567,58 +3768,144 @@ function saveViewToUrl() {
   if (activeChips.size) p.set("only", [...activeChips].join(","));
   for (const name in pins) if (pins[name]) p.set(name, pins[name]);
   if (incidentView) p.set("view", "incidents");
+  for (const table in TABLE_PARAMS) {
+    if (sorts[table] !== DEFAULT_SORT[table]) p.set(TABLE_PARAMS[table].sort, sorts[table]);
+    const cols = visibleColumns[table].join(",");
+    if (cols !== defaultColumns(table).join(",")) p.set(TABLE_PARAMS[table].cols, cols);
+  }
+  return p;
+}
+
+/** Density this browser remembers, or "" when there is none or storage is blocked. */
+function storedDensity() {
+  try { return localStorage.getItem("gw-density") || ""; } catch (e) { return ""; }
+}
+
+/** Write the current view to the address bar, so a reload or a bookmark brings it back. */
+function saveViewToUrl() {
+  const p = currentViewParams();
   if (compactRows) p.set("density", "compact");
-  if (showTrend) p.set("trend", "1");
+  else if (storedDensity() === "compact") p.set("density", "comfortable");
+  // An empty address opens the default saved view, so the plain dashboard has to say what it is.
+  if (viewStore.default && !p.toString()) p.set("view", "events");
   if (expandedEventId) p.set("event", expandedEventId);
-  const qs = p.toString().replace(/%2C/g, ",");
+  const qs = p.toString().replace(/%2C/g, ",").replace(/%3A/g, ":");
   try {
     history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
   } catch (e) { /* history may be unavailable in some embedded browsers */ }
 }
 
-/** Set the filters from the address bar. Runs once, before the first load. */
+/** Set the view when the page opens: from the address bar, else from the default saved view. */
 function readViewFromUrl() {
+  viewStore = readViews();
   const p = new URLSearchParams(location.search);
+  const explicit = Object.keys(VIEW_RULES).some(name => p.has(name));
+  const start = !explicit && viewStore.default && findView(viewStore.default);
+  applyViewParams(start ? new URLSearchParams(start.params) : p, storedDensity());
+}
+
+/** Set every filter and display setting from URL parameters. Anything missing or invalid gets its default. */
+function applyViewParams(p, density) {
   const tool = (p.get("source_tool") || "").toLowerCase();
-  if (/^[a-z0-9][a-z0-9_-]{0,47}$/.test(tool)) activeTool = tool;
+  activeTool = /^[a-z0-9][a-z0-9_-]{0,47}$/.test(tool) ? tool : "all";
+  document.getElementById("f-tool").value = activeTool;   // loadFeeds() fills this list later
   for (const [name, id, dflt] of URL_FIELDS) {
     const el = document.getElementById(id);
     const v = p.get(name);
     if (v === null) { el.value = dflt; continue; }
     // The VLAN list arrives later, so add the wanted entry now; loadSummary() names it.
-    if (name === "vlan" && /^\d{1,4}$/.test(v)) el.add(new Option("VLAN " + v, v));
+    if (name === "vlan" && /^\d{1,4}$/.test(v) && !hasOption(id, v)) el.add(new Option("VLAN " + v, v));
     el.value = v;
     if (el.tagName === "SELECT" && el.selectedIndex < 0) el.value = dflt;
   }
   for (const [name, id, dflt] of URL_CHECKS) {
     document.getElementById(id).checked = p.has(name) ? p.get(name) === "1" : dflt;
   }
-  const known = [...document.querySelectorAll("[data-chip]")].map(b => b.dataset.chip);
-  (p.get("only") || "").split(",").filter(c => known.includes(c)).forEach(c => activeChips.add(c));
+  activeChips.clear();
+  (p.get("only") || "").split(",").filter(c => chipNames().includes(c)).forEach(c => activeChips.add(c));
   for (const name in pins) pins[name] = (p.get(name) || "").slice(0, 200);
   for (const name of ["since", "until"]) if (!/^\d{1,15}$/.test(pins[name])) pins[name] = "";
   incidentView = p.get("view") === "incidents";
-  let saved = "";
-  try { saved = localStorage.getItem("gw-density") || ""; } catch (e) { /* storage may be blocked */ }
-  compactRows = (p.get("density") || saved) === "compact";
-  try { saved = localStorage.getItem("gw-trend") || ""; } catch (e) { saved = ""; }
-  showTrend = (p.get("trend") || saved) === "1";
+  for (const table in TABLE_PARAMS) {
+    const sort = p.get(TABLE_PARAMS[table].sort) || "";
+    sorts[table] = isSort(table, sort) ? sort : DEFAULT_SORT[table];
+    visibleColumns[table] = parseColumns(table, p.get(TABLE_PARAMS[table].cols));
+  }
+  compactRows = (p.get("density") || density) === "compact";
   showChipState();
+  renderTableHeads();
+}
+
+/** Names of the one-click filters on the page. */
+function chipNames() {
+  return [...document.querySelectorAll("[data-chip]")].map(b => b.dataset.chip);
+}
+
+/** True when a select has an entry with this value. */
+function hasOption(id, value) {
+  return [...document.getElementById(id).options].some(o => o.value === value);
 }
 
 function showChipState() {
   document.querySelectorAll("[data-chip]").forEach(b => b.setAttribute("aria-pressed", String(activeChips.has(b.dataset.chip))));
-  document.getElementById("btn-density").setAttribute("aria-pressed", String(compactRows));
+  document.querySelectorAll("[data-density-toggle]").forEach(b => b.setAttribute("aria-pressed", String(compactRows)));
   document.querySelectorAll("[data-stream-view]").forEach(b => b.setAttribute("aria-pressed", String((b.dataset.streamView === "incidents") === incidentView)));
   for (const id of ["events-table", "incidents-table"]) document.getElementById(id).classList.toggle("ev-compact", compactRows);
-  document.getElementById("btn-trend").setAttribute("aria-pressed", String(showTrend));
-  document.querySelectorAll("[data-trend-col]").forEach(th => { th.hidden = !showTrend; });
-  const pin = (name, text) => '<button type="button" class="chip" aria-pressed="true" title="Remove this filter: ' + esc(text) + '" data-gw-action="unpin" data-gw-value="' + name + '">'
-    + esc(text) + ' &times;</button>';
-  document.getElementById("pin-row").innerHTML = Object.keys(PIN_LABELS).filter(n => pins[n]).map(n => pin(n, PIN_LABELS[n] + ": " + pins[n])).join("")
-    + (windowText() ? pin("window", windowText()) : "");
+  document.body.classList.toggle("gw-compact", compactRows);
   // "Suppressed" shows exactly what this checkbox hides.
   document.getElementById("f-hide-noise").disabled = activeChips.has("suppressed");
+  renderFilterRow();
+}
+
+const FILTER_LABELS = { q: "Search", kind: "Kind", risk: "Risk", vlan: "VLAN", port: "Port", range: "Range" };
+const CHECK_LABELS = { hide_noise: "Suppressed events included", crowdsec_only: "CrowdSec-blocked only", rollup: "Alerts folded" };
+
+/** Every filter that is on, as [name, text]. The name is what removeFilter() takes. */
+function activeFilters() {
+  const found = [];
+  if (activeTool !== "all") found.push(["source_tool", "Module: " + activeTool]);
+  for (const [name, id, dflt] of URL_FIELDS) {
+    const el = document.getElementById(id);
+    if (el.value.trim() === dflt) continue;
+    const text = el.tagName === "SELECT" && el.selectedIndex >= 0 ? el.options[el.selectedIndex].textContent : el.value.trim();
+    found.push([name, FILTER_LABELS[name] + ": " + text]);
+  }
+  for (const [name, id, dflt] of URL_CHECKS) {
+    // The Suppressed filter overrides "Hide suppressed", so do not list both.
+    if (name === "hide_noise" && activeChips.has("suppressed")) continue;
+    if (document.getElementById(id).checked !== dflt) found.push([name, CHECK_LABELS[name]]);
+  }
+  for (const c of activeChips) found.push(["only:" + c, document.querySelector('[data-chip="' + c + '"]').textContent]);
+  for (const name in PIN_LABELS) if (pins[name]) found.push([name, PIN_LABELS[name] + ": " + pins[name]]);
+  if (windowText()) found.push(["window", windowText()]);
+  return found;
+}
+
+/** List the filters that are on, each with a button that removes it. */
+function renderFilterRow() {
+  const row = document.getElementById("filter-row");
+  const found = activeFilters();
+  row.hidden = !found.length;
+  row.innerHTML = found.length ? '<span class="dim">Filters</span>' + found.map(([name, text]) =>
+    '<button type="button" class="chip" aria-pressed="true" title="Remove this filter" data-gw-action="unfilter" data-gw-value="' + esc(name) + '">'
+    + esc(text) + ' &times;</button>').join("")
+    + '<button type="button" class="chip" data-gw-action="clear-filters">Clear all filters</button>' : "";
+}
+
+/** Put one filter back to its default and reload. */
+function removeFilter(name) {
+  const field = [...URL_FIELDS, ...URL_CHECKS].find(f => f[0] === name);
+  if (name === "source_tool") return selectTool("all");
+  if (name.startsWith("only:")) return toggleChip(name.slice(5));
+  if (name === "window") return pinFilters(NO_WINDOW);
+  if (name in pins) return pinFilters({ [name]: "" });
+  if (!field) return;
+  const el = document.getElementById(field[1]);
+  if (typeof field[2] === "boolean") el.checked = field[2];
+  else el.value = field[2];
+  // The panels above the stream also follow these two.
+  if (name === "range" || name === "hide_noise") loadAll();
+  else loadEvents(0);
 }
 
 /** The time window filter in words, or "" when there is none. */
@@ -3655,25 +3942,415 @@ function pinFilters(values) {
 
 function toggleDensity() {
   compactRows = !compactRows;
-  try { localStorage.setItem("gw-density", compactRows ? "compact" : "comfortable"); } catch (e) { /* storage may be blocked */ }
+  try {
+    localStorage.setItem("gw-density", compactRows ? "compact" : "comfortable");
+  } catch (e) {
+    showNotice("This browser did not store the row density. It stays in the address of this page.");
+  }
   showChipState();
   saveViewToUrl();
 }
+
+// ---------------------------------------------------------------------------
+// Saved views: named sets of URL parameters, kept in this browser
+// ---------------------------------------------------------------------------
+// A view is { name, params }, where params are the same strings the address bar uses. It holds
+// filters and display settings only, never events.
+const VIEWS_KEY = "gw-saved-views";
+const VIEWS_FILE_TYPE = "goosewatch-saved-views";
+const MAX_VIEWS = 50;
+const MAX_VIEW_NAME = 60;
+const MAX_VIEWS_FILE = 100 * 1024;   // bytes
+
+// Built-in views. They cannot be changed, only copied.
+const PRESET_VIEWS = [
+  { name: "Actionable, last 24h", params: { range: "24h", only: "actionable" } },
+  { name: "Honeypot incidents", params: { only: "honeypot", view: "incidents" } },
+  { name: "Widest port sweeps", params: { only: "port_sweep", view: "incidents", inc_sort: "ports:desc" } },
+  { name: "Suppressed events", params: { only: "suppressed" } },
+];
+
+// Every parameter a view may hold, with the check for its value.
+const isFlag = v => v === "0" || v === "1";
+const isAddress = v => /^[0-9A-Za-z:._-]{1,64}$/.test(v);
+const VIEW_RULES = {
+  q: v => v.length <= 200,
+  source_tool: v => /^[a-z0-9][a-z0-9_-]{0,47}$/.test(v),
+  kind: v => hasOption("f-kind", v),
+  risk: v => hasOption("f-risk", v),
+  vlan: v => v === "all" || /^\d{1,4}$/.test(v),
+  port: v => /^\d{1,5}$/.test(v) && Number(v) <= 65535,
+  range: v => hasOption("f-range", v),
+  hide_noise: isFlag,
+  crowdsec_only: isFlag,
+  rollup: isFlag,
+  only: v => v.split(",").every(c => chipNames().includes(c)),
+  src: isAddress,
+  dst: isAddress,
+  dst_vlan: v => /^\d{1,4}$/.test(v),
+  group: v => /^(src_mac|src_ip|src_device|source_tool)=.{1,190}$/.test(v),
+  since: v => /^\d{1,15}$/.test(v),
+  until: v => /^\d{1,15}$/.test(v),
+  approx: isFlag,
+  view: v => v === "events" || v === "incidents",
+  density: v => v === "compact" || v === "comfortable",
+  sort: v => isSort("events", v),
+  inc_sort: v => isSort("incidents", v),
+  cols: v => v.length <= 200 && /^[a-z_,]+$/.test(v),
+  inc_cols: v => v.length <= 200 && /^[a-z_,]+$/.test(v),
+};
+
+let viewStore = { default: "", views: [] };   // default is the name of the view to open with
+let viewStorageOff = false;                   // storage failed once: keep views in memory only
+
+/** Show one short message under the view buttons, for example that storage is blocked. */
+function showNotice(text) {
+  document.getElementById("view-notice").textContent = text;
+}
+
+/** Offer a blob to the browser as a file download. */
+function saveFile(blob, name) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+/** Tidy a view name typed by a person or read from a file. */
+function cleanViewName(name) {
+  return typeof name === "string" ? name.replace(/\s+/g, " ").trim().slice(0, MAX_VIEW_NAME) : "";
+}
+
+/** True for a JSON object, not null or a list. */
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Check one view from storage or a file. Returns { view, ignored, problem }: ignored lists
+ * unknown fields that were left out. A known field with a bad value rejects the whole view,
+ * because leaving out a filter would show more than the view was made for.
+ */
+function checkView(raw) {
+  const name = isRecord(raw) ? cleanViewName(raw.name) : "";
+  if (!name || !isRecord(raw.params)) return { view: null, ignored: [], problem: "no name or filters" };
+  const ignored = Object.keys(raw).filter(k => k !== "name" && k !== "params");
+  const params = {};
+  for (const [key, value] of Object.entries(raw.params)) {
+    if (!Object.keys(VIEW_RULES).includes(key)) { ignored.push(key); continue; }
+    if (typeof value !== "string" || !VIEW_RULES[key](value)) return { view: null, ignored, problem: "bad value for " + key };
+    params[key] = value;
+  }
+  return { view: { name, params }, ignored, problem: "" };
+}
+
+/** Explanations shown when the filters on screen cannot be saved in a view. */
+const VIEW_PROBLEMS = {
+  q: "the search is longer than 200 characters. Shorten the search and try again.",
+  port: "the destination port must be a whole number from 0 to 65535. Correct or clear the port and try again.",
+  src: "the selected source is not a valid address or MAC address. Remove that filter and try again.",
+  dst: "the selected target is not a valid address. Remove that filter and try again.",
+  dst_vlan: "the selected target VLAN is not valid. Remove that filter and try again.",
+  vlan: "the selected VLAN is not valid. Choose another VLAN and try again.",
+};
+
+/**
+ * Validate the filters on screen with the same rules used when stored views are loaded.
+ * Returns { params } or { error }; nothing is saved when any filter would be lost on reload.
+ */
+function checkedScreenParams(name) {
+  const checked = checkView({ name, params: screenParams() });
+  if (!checked.view) {
+    const field = checked.problem.startsWith("bad value for ") ? checked.problem.slice("bad value for ".length) : "";
+    const reason = Object.hasOwn(VIEW_PROBLEMS, field) ? VIEW_PROBLEMS[field]
+      : field ? "the saved-view setting " + field + " is not valid. Change that setting and try again."
+      : checked.problem + ".";
+    return { error: "View not saved: " + reason };
+  }
+  // Never discard an unknown filter silently: the saved view would then show more events.
+  if (checked.ignored.length) return { error: "View not saved: it contains unsupported settings." };
+  return { params: checked.view.params };
+}
+
+/** Find a saved or built-in view by name, in any letter case. */
+function findView(name, store = viewStore) {
+  const same = v => v.name.toLowerCase() === name.toLowerCase();
+  return store.views.find(same) || PRESET_VIEWS.find(same);
+}
+
+/** The name itself, or with a number behind it when it is taken. */
+function freeViewName(name, store) {
+  let free = name;
+  for (let n = 2; findView(free, store); n++) free = name.slice(0, MAX_VIEW_NAME - 5).trim() + " (" + n + ")";
+  return free;
+}
+
+/** Turn stored text into a view store. Throws when it is not one; bad single views are left out. */
+function parseViewStore(text) {
+  const data = JSON.parse(text);
+  if (!isRecord(data) || !Array.isArray(data.views)) throw new Error("not a view list");
+  const store = { default: "", views: [] };
+  const discarded = [];   // previously stored entries that cannot be opened
+  for (const raw of data.views.slice(0, MAX_VIEWS)) {
+    const { view } = checkView(raw);
+    if (view && !findView(view.name, store)) store.views.push(view);
+    else discarded.push(raw);
+  }
+  discarded.push(...data.views.slice(MAX_VIEWS));
+  const start = typeof data.default === "string" && findView(data.default, store);
+  if (start) store.default = start.name;
+  if (Array.isArray(data.unreadable)) discarded.push(...data.unreadable);
+
+  // Keep older unreadable entries out of the interface, but retain them when writing storage again.
+  // A non-enumerable property keeps them out of the normal view list and comparisons.
+  const missingDefault = typeof data.default === "string" && data.default && !start
+    && discarded.some(raw => isRecord(raw) && typeof raw.name === "string"
+      && cleanViewName(raw.name).toLowerCase() === data.default.toLowerCase());
+  if (discarded.length) {
+    Object.defineProperty(store, "recovery", { value: {
+      views: discarded,
+      default: missingDefault ? data.default : "",
+    }});
+  }
+  return store;
+}
+
+/** Read the saved views. The page goes on without them when storage is blocked or damaged. */
+function readViews() {
+  if (viewStorageOff) return viewStore;
+  let text;
+  try {
+    text = localStorage.getItem(VIEWS_KEY);
+  } catch (e) {
+    viewStorageOff = true;
+    showNotice("This browser blocks storage, so saved views last only until this page is closed.");
+    return viewStore;
+  }
+  if (!text) return { default: "", views: [] };
+  try {
+    const store = parseViewStore(text);
+    if (store.recovery) {
+      showNotice(store.recovery.default
+        ? 'The default view "' + store.recovery.default + '" could not be opened because some of its saved settings are invalid. It is still kept in this browser.'
+        : "Some saved views could not be opened because their saved settings are invalid. They are still kept in this browser.");
+    }
+    return store;
+  } catch (e) {
+    showNotice("The saved views in this browser are damaged and could not be read. Saving a view starts a new list.");
+    return { default: "", views: [] };
+  }
+}
+
+/**
+ * Change the saved views: read them again, since another tab may have saved some, let edit()
+ * change them, and store the result. edit() returns { ok } or { error }, both messages.
+ */
+function changeViews(edit) {
+  const store = readViews();
+  const result = edit(store);
+  if (result.error) { showNotice(result.error); return false; }
+  viewStore = store;
+  let message = result.ok;
+  if (!viewStorageOff) {
+    try {
+      // Carry forward legacy unreadable views rather than deleting them as a side effect.
+      const data = { version: 1, ...store };
+      if (store.recovery) {
+        data.unreadable = store.recovery.views;
+        // Keep the old default unless the user explicitly chose a new one.
+        if (!store.default && store.recovery.default) data.default = store.recovery.default;
+      }
+      localStorage.setItem(VIEWS_KEY, JSON.stringify(data));
+    } catch (e) {
+      viewStorageOff = true;
+    }
+  }
+  if (viewStorageOff) message += " This browser did not store it, so it lasts only until this page is closed.";
+  showNotice(message);
+  renderViews();
+  saveViewToUrl();
+  return true;
+}
+
+/** What is on screen now, as the params of a view. */
+function screenParams() {
+  return { ...Object.fromEntries(currentViewParams()), density: compactRows ? "compact" : "comfortable" };
+}
+
+/** Compare a view with the screen. Built-in views have no density, so any density matches. */
+function isViewOnScreen(view) {
+  const text = params => JSON.stringify(Object.entries(params).filter(([k, v]) => k !== "density" && !(k === "view" && v === "events")).sort());
+  const now = screenParams();
+  return text(view.params) === text(now) && (!view.params.density || view.params.density === now.density);
+}
+
+/** Show a view: set its filters, sort, columns and density, then reload everything. */
+function applyView(view) {
+  openIncident = null;
+  applyViewParams(new URLSearchParams(view.params), compactRows ? "compact" : "comfortable");
+  renderColumnsPanel();
+  renderFeedActiveState();
+  return loadAll();
+}
+
+/** Add the views of an imported file to the store. Returns { ok } or { error } for changeViews(). */
+function importViews(text, store) {
+  let data;
+  try { data = JSON.parse(text); } catch (e) { return { error: "Nothing was imported: the file is not valid JSON." }; }
+  if (!isRecord(data) || data.type !== VIEWS_FILE_TYPE || !Array.isArray(data.views)) return { error: "Nothing was imported: the file does not hold GooseWatch views." };
+  if (data.version !== 1) return { error: "Nothing was imported: the file is from another version of GooseWatch." };
+  const ignored = new Set(Object.keys(data).filter(k => !["type", "version", "views"].includes(k)));
+  const problems = new Set();
+  let added = 0;
+  for (const raw of data.views) {
+    if (store.views.length >= MAX_VIEWS) { problems.add("the limit is " + MAX_VIEWS + " views"); break; }
+    const checked = checkView(raw);
+    checked.ignored.forEach(k => ignored.add(k));
+    if (!checked.view) { problems.add(checked.problem); continue; }
+    checked.view.name = freeViewName(checked.view.name, store);
+    store.views.push(checked.view);
+    added++;
+  }
+  const skipped = data.views.length - added;
+  const message = (skipped ? " Skipped " + skipped + " (" + [...problems].slice(0, 5).join("; ") + ")." : "")
+    + (ignored.size ? " Ignored unknown fields: " + [...ignored].slice(0, 5).map(k => k.slice(0, 30)).join(", ") + (ignored.size > 5 ? " and more" : "") + "." : "");
+  return added ? { ok: "Imported " + added + (added === 1 ? " view." : " views.") + message } : { error: "Nothing was imported." + message };
+}
+
+/** Buttons that open each view with one click. */
+function renderViewChips() {
+  document.getElementById("view-chips").innerHTML = [...PRESET_VIEWS, ...viewStore.views].map(v =>
+    '<button type="button" class="chip" aria-pressed="' + isViewOnScreen(v) + '" data-gw-action="view-apply" data-gw-value="' + esc(v.name) + '" title="' + esc(v.name) + '">' + esc(v.name) + '</button>').join("");
+}
+
+/** Draw the view buttons and the list in the manage panel. */
+function renderViews() {
+  renderViewChips();
+  const button = (action, name, text) => '<button type="button" class="chip" data-gw-action="view-' + action + '" data-gw-value="' + esc(name) + '" aria-label="' + text + ': ' + esc(name) + '">' + text + '</button>';
+  const row = (v, own) => '<div class="menu-row"><span class="menu-name">' + esc(v.name)
+    + (own ? "" : ' <span class="dim">built in</span>') + (v.name === viewStore.default ? ' <span class="dim">opens by default</span>' : "") + '</span>'
+    + button("apply", v.name, "Open")
+    + button("default", v.name, v.name === viewStore.default ? "Stop using as default" : "Set as default")
+    + button("copy", v.name, "Duplicate")
+    + (own ? button("rename", v.name, "Rename") + button("update", v.name, "Replace with screen") + button("delete", v.name, "Delete") : "") + '</div>';
+  document.getElementById("view-list").innerHTML = viewStore.views.map(v => row(v, true)).join("") + PRESET_VIEWS.map(v => row(v, false)).join("");
+}
+
+/** Save what is on screen as a new view, or explain why its name or filters cannot be saved. */
+function saveNewView(rawName) {
+  const name = cleanViewName(rawName);
+  return changeViews(store => {
+    if (!name) return { error: "Type a name for the view first." };
+    if (findView(name, store)) return { error: 'There is already a view named "' + name + '". Choose another name, or use Replace with screen.' };
+    if (store.views.length >= MAX_VIEWS) return { error: "The limit is " + MAX_VIEWS + " saved views. Delete one first." };
+    const checked = checkedScreenParams(name);
+    if (checked.error) return { error: checked.error };
+    store.views.push({ name, params: checked.params });
+    return { ok: 'Saved "' + name + '".' };
+  });
+}
+
+/** Give a saved view another name. */
+function renameView(oldName, rawName) {
+  const name = cleanViewName(rawName);
+  return changeViews(store => {
+    const view = store.views.find(v => v.name === oldName);
+    const other = name && findView(name, store);
+    if (!view) return { error: "That view no longer exists." };
+    if (!name) return { error: "A view needs a name." };
+    if (other && other !== view) return { error: 'There is already a view named "' + other.name + '".' };
+    if (store.default === oldName) store.default = name;
+    view.name = name;
+    return { ok: 'Renamed to "' + name + '".' };
+  });
+}
+
+/** Buttons of the view chips and the manage panel. */
+function viewAction(what, name, el) {
+  if (what === "export") {
+    if (!viewStore.views.length) return showNotice("There are no saved views of your own to export yet.");
+    saveFile(new Blob([JSON.stringify({ type: VIEWS_FILE_TYPE, version: 1, views: viewStore.views }, null, 2)], { type: "application/json" }), "goosewatch-views.json");
+  } else if (what === "import") {
+    document.getElementById("view-import-file").click();
+  } else if (what === "apply") {
+    const view = findView(name);
+    if (view) return applyView(view);
+  } else if (what === "rename") {
+    const form = document.createElement("form");
+    form.innerHTML = '<input type="text" maxlength="' + MAX_VIEW_NAME + '" aria-label="New name"><button type="submit" class="chip">Save name</button>';
+    form.firstChild.value = name;
+    form.addEventListener("submit", e => { e.preventDefault(); renameView(name, form.firstChild.value); });
+    el.parentElement.firstChild.replaceChildren(form);
+    form.firstChild.focus();
+  } else if (what === "delete" && !el.dataset.armed) {
+    el.dataset.armed = "1";   // deleting cannot be undone, so it takes a second click
+    el.textContent = "Click again to delete";
+  } else {
+    changeViews(store => {
+      const view = findView(name, store);
+      if (!view) return { error: "That view no longer exists." };
+      if (what === "default") {
+        store.default = store.default === view.name ? "" : view.name;
+        return { ok: store.default ? '"' + view.name + '" now opens when the address has no filters.' : "The dashboard opens without a saved view again." };
+      }
+      if (what === "copy") {
+        if (store.views.length >= MAX_VIEWS) return { error: "The limit is " + MAX_VIEWS + " saved views. Delete one first." };
+        const copy = { name: freeViewName(view.name, store), params: { ...view.params } };
+        store.views.push(copy);
+        return { ok: 'Copied to "' + copy.name + '".' };
+      }
+      if (what === "update") {
+        // Leave the existing view, including a default view, unchanged when the screen is invalid.
+        const checked = checkedScreenParams(view.name);
+        if (checked.error) return { error: checked.error };
+        view.params = checked.params;
+        return { ok: '"' + view.name + '" now matches the screen.' };
+      }
+      store.views = store.views.filter(v => v !== view);
+      if (store.default === view.name) store.default = "";
+      return { ok: 'Deleted "' + view.name + '".' };
+    });
+  }
+}
+
+/** Open or close the views or columns panel. One is open at a time. */
+function toggleMenu(btn) {
+  const open = document.getElementById(btn.dataset.gwValue).hidden;
+  document.querySelectorAll('[data-gw-action="menu"]').forEach(b => {
+    const on = open && b === btn;
+    document.getElementById(b.dataset.gwValue).hidden = !on;
+    b.setAttribute("aria-expanded", String(on));
+  });
+  if (open) { renderViews(); renderColumnsPanel(); }
+}
+
+document.getElementById("view-save-form").addEventListener("submit", e => {
+  e.preventDefault();
+  if (saveNewView(e.target.elements.view_name.value)) e.target.reset();
+});
+document.getElementById("view-import-file").addEventListener("change", async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  if (file.size > MAX_VIEWS_FILE) {
+    showNotice("Nothing was imported: the file is larger than " + MAX_VIEWS_FILE / 1024 + " KB.");
+  } else {
+    const text = await file.text();
+    changeViews(store => importViews(text, store));
+  }
+  e.target.value = "";   // so that choosing the same file again works
+});
+// End of saved views
 
 document.querySelectorAll("[data-chip]").forEach(b => b.addEventListener("click", () => toggleChip(b.dataset.chip)));
 document.querySelectorAll("[data-stream-view]").forEach(b => b.addEventListener("click", () => {
   incidentView = b.dataset.streamView === "incidents";
   openIncident = null;
   showChipState();
+  renderColumnsPanel();
   loadEvents(0);
 }));
-document.getElementById("btn-density").addEventListener("click", toggleDensity);
-document.getElementById("btn-trend").addEventListener("click", () => {
-  showTrend = !showTrend;
-  try { localStorage.setItem("gw-trend", showTrend ? "1" : "0"); } catch (e) { /* storage may be blocked */ }
-  showChipState();
-  loadEvents(currentOffset);
-});
+document.querySelectorAll("[data-density-toggle]").forEach(b => b.addEventListener("click", toggleDensity));
 
 /** Selectable rows on screen: events, or incidents and the events of the open one. */
 function streamRows() {
@@ -3785,8 +4462,6 @@ document.addEventListener("click", function (e) {
     toggleIncident(el);
   } else if (action === "incident-more") {
     loadIncidentEvents(el);
-  } else if (action === "unpin") {
-    pinFilters(d.gwValue === "window" ? NO_WINDOW : { [d.gwValue]: "" });
   } else if (action === "open-event") {
     openEventFrom(d.gwValue || "");
   } else if (action === "copy-event-link") {
@@ -3795,6 +4470,22 @@ document.addEventListener("click", function (e) {
     showFiltered({ group: d.gwGroup, since: d.gwSince, until: d.gwUntil }, "", d.gwNoise !== "1");
   } else if (action === "approx-events") {
     showApproximate(d.gwValue || "", Number(d.gwUntil || 0));
+  } else if (action === "sort") {
+    sortBy(d.gwValue);
+  } else if (action === "unfilter") {
+    removeFilter(d.gwValue);
+    (document.querySelector("#filter-row button") || document.querySelector("[data-stream-view]")).focus();
+  } else if (action === "clear-filters") {
+    resetFilters();
+    document.querySelector("[data-stream-view]").focus();
+  } else if (action === "menu") {
+    toggleMenu(el);
+  } else if (action.startsWith("column-")) {
+    changeColumns(action.slice(7), d.gwValue);
+  } else if (action.startsWith("view-")) {
+    viewAction(action.slice(5), d.gwValue || "", el);
+  } else if (action === "export-events") {
+    exportEvents(d.gwValue);
   } else if (action === "close-event") {
     closeEventDrawer();
   } else if (action === "pivot") {
@@ -4422,34 +5113,195 @@ async function loadScanners() {
   }
 }
 
-/** One event as a table row, used by the event list and inside an open incident. */
-function eventRowHtml(ev) {
-  const srcLabel = ev.src_name || ev.src_hostname || ev.src_ip || "unknown";
-  const srcSub = [ev.src_ip, ev.src_mac, ev.src_vendor].filter(Boolean).join(" · ");
-  const dstTxt = (ev.dst_ip || "-") + (ev.dst_port ? (":" + ev.dst_port) : "");
-  const protoTxt = [ev.protocol, ev.dst_network || (ev.dst_vlan ? "VLAN " + ev.dst_vlan : "")].filter(Boolean).join(" · ");
-  const rawTxt = [ev.policy_name || ev.signature, ev.title].filter((t, i, all) => t && all.indexOf(t) === i).join(" · ") || "-";
-  const say = ev.explain ? ev.explain.summary : "";
-
+/** Badges of the last default column: who blocked it, why it is quiet, and its flags. */
+function eventBadges(ev) {
   let badges = "";
   if (ev.crowdsec_blocked) badges += '<span class="badge b-CS" title="' + esc(ev.crowdsec_reason) + '">Blocked by CrowdSec</span> ';
   if (ev.noise_reason === "greenbone-scan") badges += '<span class="badge b-GB">Greenbone Scan</span> ';
   else if (ev.noise_reason) badges += '<span class="badge b-INFO">' + esc(ev.noise_reason) + '</span> ';
-  badges += flagBadges(ev);
+  return badges + flagBadges(ev);
+}
 
+/** Source cell: name, addresses, and a dossier button when one exists. */
+function eventSourceCell(ev) {
+  const label = ev.src_name || ev.src_hostname || ev.src_ip || "unknown";
+  const sub = [ev.src_ip, ev.src_mac, ev.src_vendor].filter(Boolean).join(" · ");
+  return '<td class="c-source"><div class="mono">' + esc(label) + (ev.src_ip && gwDossierIps.has(ev.src_ip) ? '<button type="button" class="dossier-chip" data-gw-action="dossier" data-gw-stop="1" data-gw-value="' + esc(ev.src_ip) + '">DOSSIER</button>' : '') + '</div><div class="dim">' + esc(sub) + '</div></td>';
+}
+
+/** Target cell: address and port, then protocol and network. */
+function eventTargetCell(ev) {
+  const proto = [ev.protocol, ev.dst_network || (ev.dst_vlan ? "VLAN " + ev.dst_vlan : "")].filter(Boolean).join(" · ");
+  return '<td><div class="mono">' + esc((ev.dst_ip || "-") + (ev.dst_port ? (":" + ev.dst_port) : "")) + '</div><div class="dim">' + esc(proto) + '</div></td>';
+}
+
+/** Description cell: the plain-English sentence when there is one, then the original text. */
+function eventWhatCell(ev) {
+  const raw = [ev.policy_name || ev.signature, ev.title].filter((t, i, all) => t && all.indexOf(t) === i).join(" · ") || "-";
+  const say = ev.explain ? ev.explain.summary : "";
+  return '<td>' + (say ? '<div class="ev-say">' + esc(say) + '</div><div class="dim ev-raw">' : '<div>') + esc(raw) + '</div></td>';
+}
+
+/** A cell with one plain value, or "-" when there is none. */
+function plainCell(value) {
+  return '<td class="mono">' + esc(value || "-") + '</td>';
+}
+
+// Columns of both tables in their default order. sorts maps API sort fields to header text.
+// "optional" columns start hidden. "what", the description, can be moved but never hidden.
+const COLUMNS = {
+  events: [
+    { id: "time", label: "Time (local)", sorts: { time: "Time (local)" }, cell: ev => '<td class="mono" style="white-space:nowrap">' + esc(ev.ts_local) + '</td>' },
+    { id: "risk", label: "Risk", sorts: { risk: "Risk" }, cell: ev => '<td><span class="badge b-' + esc(ev.risk_label) + '">' + esc(ev.risk_label) + '</span></td>' },
+    { id: "kind", label: "Kind", sorts: { tool: "Kind" }, cell: ev => '<td>' + toolBadgeHtml(ev.source_tool) + ' <span class="badge b-KIND">' + esc(ev.kind) + '</span></td>' },
+    { id: "source", label: "Source Device", sorts: { source: "Source Device" }, cell: eventSourceCell },
+    { id: "target", label: "Target", sorts: { target: "Target", port: "Port" }, cell: eventTargetCell },
+    { id: "what", label: "What Happened", cell: eventWhatCell },
+    { id: "flags", label: "Why It Was Flagged", cell: ev => '<td>' + eventBadges(ev) + '</td>' },
+    { id: "noise", label: "Suppression Reason", optional: true, cell: ev => plainCell(ev.known_noise ? ev.noise_reason || "known noise" : "") },
+    { id: "crowdsec", label: "CrowdSec", optional: true, cell: ev => plainCell(ev.crowdsec_blocked ? "Blocked" + (ev.crowdsec_reason ? ": " + ev.crowdsec_reason : "") : "") },
+    { id: "dst_vlan", label: "Target VLAN", optional: true, cell: ev => plainCell(ev.dst_vlan ? "VLAN " + ev.dst_vlan + (ev.dst_network ? " (" + ev.dst_network + ")" : "") : "") },
+    { id: "protocol", label: "Protocol", optional: true, cell: ev => plainCell(ev.protocol) },
+    { id: "ingested", label: "Ingested (local)", optional: true, cell: ev => '<td class="mono" style="white-space:nowrap">' + esc(ev.ingested_local || "-") + '</td>' },
+    { id: "trend", label: "Trend, 7 Days", title: "Events of the same type, from the same tool and source", optional: true, cell: ev => trendCellHtml(ev.trend) },
+  ],
+  incidents: [
+    { id: "priority", label: "Priority", sorts: { priority: "Priority" }, cell: i => '<td><span class="badge b-' + esc(i.priority_label) + '">' + esc(i.priority_label) + '</span>'
+      + (i.priority !== i.max_risk ? '<div class="dim">highest event: ' + esc(i.max_risk_label) + '</div>' : '') + '</td>' },
+    { id: "source", label: "Source", cell: incidentSourceCell },
+    { id: "what", label: "What Happened", cell: i => '<td><div title="' + esc(i.pattern_text) + '">' + esc(i.hits > 1 && i.pattern_label || i.title) + '</div><div class="dim">' + esc((i.hits > 1 && i.pattern_label ? i.title + " · " : "") + i.tools.join(", ")) + '</div></td>' },
+    { id: "hits", label: "Events", sorts: { hits: "Events" }, cell: i => '<td class="inc-num">' + Number(i.hits).toLocaleString() + '</td>' },
+    { id: "ports", label: "Ports", sorts: { ports: "Ports" }, cell: incidentPortsCell },
+    { id: "targets", label: "Targets", sorts: { targets: "Targets" }, cell: i => '<td class="inc-num">' + (i.target ? esc(i.target) : Number(i.distinct_targets) || "-") + '</td>' },
+    { id: "duration", label: "Duration", sorts: { duration: "Duration" }, cell: i => '<td class="inc-num">' + durationText(i.last_ms - i.first_ms) + '</td>' },
+    { id: "last_seen", label: "Last Seen", sorts: { last_seen: "Last Seen" }, cell: i => '<td class="inc-num" title="' + esc(i.last_local) + '">' + attAgo(i.last_ms, Date.now()) + '</td>' },
+    { id: "first_seen", label: "First Seen", optional: true, cell: i => '<td class="inc-num">' + attAgo(i.first_ms, Date.now()) + '</td>' },
+    { id: "src_vlan", label: "Source VLAN", optional: true, cell: i => plainCell(i.src_vlan ? "VLAN " + i.src_vlan : "") },
+    { id: "tools", label: "Source Tools", optional: true, cell: i => plainCell(i.tools.join(", ")) },
+    { id: "trend", label: "Trend, 7 Days", title: "All stored events of the source, whatever the filters", optional: true, cell: i => trendCellHtml(i.trend) },
+  ],
+};
+// These sort A to Z on the first click. Everything else starts with the highest or newest.
+const TEXT_SORTS = ["tool", "source", "target"];
+
+/** Column ids shown when nothing was chosen. */
+function defaultColumns(table) {
+  return COLUMNS[table].filter(c => !c.optional).map(c => c.id);
+}
+
+/** Read "time,risk,what" into column ids. Unknown and repeated ids are dropped; the description is always there. */
+function parseColumns(table, text) {
+  const known = COLUMNS[table].map(c => c.id);
+  const ids = [...new Set(String(text || "").split(","))].filter(id => known.includes(id));
+  if (!ids.length) return defaultColumns(table);
+  return ids.includes("what") ? ids : [...ids, "what"];
+}
+
+/** True for a "field:direction" sort that this table has. */
+function isSort(table, text) {
+  const [field, dir, extra] = String(text).split(":");
+  return extra === undefined && (dir === "asc" || dir === "desc")
+    && COLUMNS[table].some(c => Object.keys(c.sorts || {}).includes(field));
+}
+
+/** The visible cells of one event or incident, in the chosen order. */
+function rowCells(table, item) {
+  return visibleColumns[table].map(id => COLUMNS[table].find(c => c.id === id).cell(item)).join("");
+}
+
+/** Header row of a table. Sortable headers are buttons, and aria-sort names the current order. */
+function tableHeadHtml(table) {
+  const [field, dir] = sorts[table].split(":");
+  return visibleColumns[table].map(id => {
+    const col = COLUMNS[table].find(c => c.id === id);
+    const fields = Object.keys(col.sorts || {});
+    if (!fields.length) return '<th scope="col"' + (col.title ? ' title="' + esc(col.title) + '"' : '') + '>' + esc(col.label) + '</th>';
+    return '<th scope="col"' + (fields.includes(field) ? ' aria-sort="' + (dir === "asc" ? "ascending" : "descending") + '"' : '') + '>'
+      + fields.map(f => '<button type="button" class="th-sort' + (f === field ? " on" : "") + '" data-gw-action="sort" data-gw-value="' + f + '" title="Sort by '
+        + (f === "tool" ? "source tool" : esc(col.sorts[f].toLowerCase())) + '">' + esc(col.sorts[f]) + (f === field ? ' <span aria-hidden="true">' + (dir === "asc" ? "&#9650;" : "&#9660;") + '</span>' : '') + '</button>').join("")
+      + '</th>';
+  }).join("");
+}
+
+/** Draw both header rows, keeping keyboard focus on the header that was used. */
+function renderTableHeads() {
+  const used = document.activeElement && document.activeElement.closest(".th-sort");
+  for (const table in COLUMNS) document.getElementById(table + "-head").innerHTML = tableHeadHtml(table);
+  if (used) {
+    const again = document.querySelector("#" + streamTable() + '-head [data-gw-value="' + used.dataset.gwValue + '"]');
+    if (again) again.focus();
+  }
+}
+
+/** Name of the table on screen: "events" or "incidents". */
+function streamTable() {
+  return incidentView ? "incidents" : "events";
+}
+
+/** Sort the table on screen by a field. The same field again turns the order around. */
+function sortBy(field) {
+  const table = streamTable();
+  const [now, dir] = sorts[table].split(":");
+  const next = now === field ? (dir === "asc" ? "desc" : "asc") : (TEXT_SORTS.includes(field) ? "asc" : "desc");
+  sorts[table] = field + ":" + next;
+  renderTableHeads();
+  loadEvents(0);
+}
+
+/** Column chooser for the table on screen: shown columns in order, then hidden ones. */
+function renderColumnsPanel() {
+  const table = streamTable();
+  const shown = visibleColumns[table];
+  const rows = [...shown, ...COLUMNS[table].map(c => c.id).filter(id => !shown.includes(id))].map(id => {
+    const label = esc(COLUMNS[table].find(c => c.id === id).label);
+    const at = shown.indexOf(id);
+    const move = (way, arrow, off) => '<button type="button" class="chip" data-gw-action="column-' + way + '" data-gw-value="' + id + '" aria-label="Move ' + label + ' ' + (way === "up" ? "left" : "right") + '"' + (off ? " disabled" : "") + '>' + arrow + '</button>';
+    return '<div class="menu-row"><label class="toggle-lbl menu-name"><input type="checkbox" data-gw-action="column-toggle" data-gw-value="' + id + '"' + (at >= 0 ? " checked" : "") + (id === "what" ? " disabled" : "") + '> '
+      + label + (id === "what" ? ' <span class="dim">always shown</span>' : '') + '</label>'
+      + (at >= 0 ? move("up", "&larr;", at === 0) + move("down", "&rarr;", at === shown.length - 1) : "") + '</div>';
+  });
+  document.getElementById("columns-panel").innerHTML = '<strong>Columns of the ' + (table === "events" ? "event" : "incident") + ' list</strong>' + rows.join("")
+    + '<button type="button" class="chip" data-gw-action="column-reset">Reset columns</button>';
+}
+
+/** Show, hide, move or reset columns of the table on screen. what: toggle, up, down or reset. */
+function changeColumns(what, id) {
+  const table = streamTable();
+  let ids = [...visibleColumns[table]];
+  const at = ids.indexOf(id);
+  if (what === "reset") {
+    ids = defaultColumns(table);
+  } else if (what === "toggle" && at >= 0) {
+    ids.splice(at, 1);
+  } else if (what === "toggle") {
+    // Put it before the first shown column that follows it in the default order.
+    const order = COLUMNS[table].map(c => c.id);
+    const next = ids.findIndex(other => order.indexOf(other) > order.indexOf(id));
+    ids.splice(next < 0 ? ids.length : next, 0, id);
+  } else {
+    const to = at + (what === "up" ? -1 : 1);
+    if (at < 0 || to < 0 || to >= ids.length) return;
+    [ids[at], ids[to]] = [ids[to], ids[at]];
+  }
+  visibleColumns[table] = parseColumns(table, ids.join(","));
+  renderTableHeads();
+  renderColumnsPanel();
+  // Redrawing the chooser drops the focus, so return to the same control, or to the row's
+  // checkbox when its button went dark at the edge.
+  const panel = document.getElementById("columns-panel");
+  const same = panel.querySelector('[data-gw-action="column-' + what + '"]' + (id ? '[data-gw-value="' + id + '"]' : ""));
+  const box = panel.querySelector('input[data-gw-value="' + id + '"]:not(:disabled)');
+  (same && !same.disabled ? same : box || panel.querySelector("button:not(:disabled)")).focus();
+  loadEvents(currentOffset);
+}
+
+/** One event as a table row, used by the event list and inside an open incident. */
+function eventRowHtml(ev) {
   const risk = Number(ev.risk_code || 0);
   const rowCls = (risk >= 3 && ev.actionable && !ev.known_noise) ? " ev-alert-" + risk
     : ((risk <= 1 || ev.known_noise) ? " ev-quiet" : "");
   return '<tr class="clickable' + rowCls + '" data-gw-action="toggle-drawer" data-gw-value="' + esc(ev.event_id) + '">'
-    + '<td class="mono" style="white-space:nowrap">' + esc(ev.ts_local) + '</td>'
-    + '<td><span class="badge b-' + esc(ev.risk_label) + '">' + esc(ev.risk_label) + '</span></td>'
-    + '<td>' + toolBadgeHtml(ev.source_tool) + ' <span class="badge b-KIND">' + esc(ev.kind) + '</span></td>'
-    + '<td><div class="mono">' + esc(srcLabel) + (ev.src_ip && gwDossierIps.has(ev.src_ip) ? '<button type="button" class="dossier-chip" data-gw-action="dossier" data-gw-stop="1" data-gw-value="' + esc(ev.src_ip) + '">DOSSIER</button>' : '') + '</div><div class="dim">' + esc(srcSub) + '</div></td>'
-    + '<td><div class="mono">' + esc(dstTxt) + '</div><div class="dim">' + esc(protoTxt) + '</div></td>'
-    + '<td>' + (say ? '<div class="ev-say">' + esc(say) + '</div><div class="dim ev-raw">' : '<div>') + esc(rawTxt) + '</div></td>'
-    + '<td>' + badges + '</td>'
-    + (showTrend ? trendCellHtml(ev.trend) : "")
-    + '</tr>';
+    + rowCells("events", ev) + '</tr>';
 }
 
 const TREND_TEXT = {
@@ -4480,11 +5332,8 @@ function eventLinkHtml(eventId, title) {
   return eventId ? '<button type="button" class="linkish" data-gw-action="open-event" data-gw-value="' + esc(eventId) + '">' + esc(title) + '</button>' : esc(title);
 }
 
-async function loadEvents(offset) {
-  currentOffset = Math.max(0, offset);
-  saveViewToUrl();
-  const request = ++eventsRequest;
-  const fold = document.getElementById("f-rollup").checked;
+/** API parameters for the current filters, and for the sort of one table. */
+function streamParams(table) {
   const params = new URLSearchParams({
     q: document.getElementById("f-q").value.trim(),
     source_tool: activeTool,
@@ -4495,14 +5344,49 @@ async function loadEvents(offset) {
     range: document.getElementById("f-range").value,
     hide_noise: document.getElementById("f-hide-noise").checked ? "1" : "0",
     crowdsec_only: document.getElementById("f-cs-only").checked ? "1" : "0",
-    rollup: fold ? "1" : "0",
+    rollup: document.getElementById("f-rollup").checked ? "1" : "0",
     only: [...activeChips].join(","),
     ...pins,
-    explain: "1",
-    trend: showTrend ? "1" : "0",
-    limit: String(PAGE_LIMIT),
-    offset: String(currentOffset),
   });
+  if (sorts[table] !== DEFAULT_SORT[table]) {
+    const [field, dir] = sorts[table].split(":");
+    params.set("sort", field);
+    params.set("dir", dir);
+  }
+  return params;
+}
+
+/** Download the matching events in the event list's order. The server stops at its row limit. */
+async function exportEvents(format) {
+  const params = streamParams("events");
+  params.set("format", format);
+  showNotice("Preparing the export...");
+  try {
+    const r = await fetch("/api/events/export?" + params.toString(), { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const done = Number(r.headers.get("X-Exported")), total = Number(r.headers.get("X-Total-Matching"));
+    const name = /filename="([\w.-]+)"/.exec(r.headers.get("Content-Disposition") || "");
+    saveFile(await r.blob(), name ? name[1] : "goosewatch-events." + format);
+    showNotice(done < total
+      ? "Exported the first " + done.toLocaleString() + " of " + total.toLocaleString() + " matching events. That is the limit, so narrow the filters to get the rest."
+      : "Exported all " + total.toLocaleString() + " matching events.");
+  } catch (err) {
+    showNotice("The export failed: " + err.message);
+  }
+}
+
+async function loadEvents(offset) {
+  currentOffset = Math.max(0, offset);
+  saveViewToUrl();
+  renderFilterRow();
+  renderViewChips();
+  const request = ++eventsRequest;
+  const fold = document.getElementById("f-rollup").checked;
+  const params = streamParams(incidentView ? "incidents" : "events");
+  params.set("explain", "1");
+  if (visibleColumns[streamTable()].includes("trend")) params.set("trend", "1");
+  params.set("limit", String(PAGE_LIMIT));
+  params.set("offset", String(currentOffset));
 
   if (incidentView) return loadIncidents(params, request);
 
@@ -4521,7 +5405,7 @@ async function loadEvents(offset) {
 
   const tbody = document.getElementById("tbl-events");
   if (!d.events || d.events.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="' + (showTrend ? 8 : 7) + '" class="dim">No matching events. Try a longer time range, fewer one-click filters, or unchecking Hide suppressed.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="' + visibleColumns.events.length + '" class="dim">No matching events. Try a longer time range, fewer one-click filters, or unchecking Hide suppressed.</td></tr>';
     return;
   }
 
@@ -4639,6 +5523,8 @@ async function loadIncidents(params, request) {
   if (request !== eventsRequest) return;
   params.delete("offset");
   params.delete("limit");
+  params.delete("sort");   // sorts incidents; an incident's own events stay newest first
+  params.delete("dir");
   incidentQuery = params.toString();
   document.getElementById("events-table").hidden = true;
   document.getElementById("incidents-table").hidden = false;
@@ -4658,31 +5544,32 @@ async function loadIncidents(params, request) {
   const tbody = document.getElementById("tbl-incidents");
   const hadFocus = tbody.contains(document.activeElement);
   tbody.innerHTML = list.map(incidentRowHtml).join("")
-    || '<tr><td colspan="' + (showTrend ? 9 : 8) + '" class="dim">No matching incidents. Try a longer time range or fewer filters.</td></tr>';
+    || '<tr><td colspan="' + visibleColumns.incidents.length + '" class="dim">No matching incidents. Try a longer time range or fewer filters.</td></tr>';
   const again = openIncident && [...streamRows()].find(r => r.dataset.gwValue === openIncident);
   openIncident = null;
   if (again) toggleIncident(again);
   selectEventRow(selectedEventId, hadFocus);
 }
 
-function incidentRowHtml(i) {
+/** Incident source cell: name, then address and where it came from. */
+function incidentSourceCell(i) {
   const where = i.wan_inbound ? "Internet" : (i.src_vlan ? "VLAN " + Number(i.src_vlan) : "");
-  const ports = i.distinct_ports > 3
+  return '<td><div class="mono">' + esc(i.source) + '</div><div class="dim">' + esc([i.src_ip !== i.source ? i.src_ip : "", where].filter(Boolean).join(" · ")) + '</div></td>';
+}
+
+/** Incident ports cell: up to three ports by name, else how many and their range. */
+function incidentPortsCell(i) {
+  return '<td class="inc-num">' + (i.distinct_ports > 3
     ? Number(i.distinct_ports) + ' <span class="dim">(' + Number(i.port_min) + " to " + Number(i.port_max) + ")</span>"
-    : i.ports.map(p => esc((p.service ? p.service + " " : "") + p.dst_port)).join(", ") || "-";
+    : i.ports.map(p => esc((p.service ? p.service + " " : "") + p.dst_port)).join(", ") || "-") + '</td>';
+}
+
+/** One incident as a table row. */
+function incidentRowHtml(i) {
   const cls = i.needs_attention ? " ev-alert-" + Number(i.priority) : (i.priority <= 1 ? " ev-quiet" : "");
   return '<tr class="clickable' + cls + '" aria-expanded="false" data-gw-action="toggle-incident" data-gw-value="' + esc(i.group + "@" + i.last_ms) + '"'
     + ' data-group="' + esc(i.group) + '" data-since="' + Number(i.first_ms) + '" data-until="' + Number(i.last_ms) + '" data-hits="' + Number(i.hits) + '">'
-    + '<td><span class="badge b-' + esc(i.priority_label) + '">' + esc(i.priority_label) + '</span>'
-    + (i.priority !== i.max_risk ? '<div class="dim">highest event: ' + esc(i.max_risk_label) + '</div>' : '') + '</td>'
-    + '<td><div class="mono">' + esc(i.source) + '</div><div class="dim">' + esc([i.src_ip !== i.source ? i.src_ip : "", where].filter(Boolean).join(" · ")) + '</div></td>'
-    + '<td><div title="' + esc(i.pattern_text) + '">' + esc(i.hits > 1 && i.pattern_label || i.title) + '</div><div class="dim">' + esc((i.hits > 1 && i.pattern_label ? i.title + " · " : "") + i.tools.join(", ")) + '</div></td>'
-    + '<td class="inc-num">' + Number(i.hits).toLocaleString() + '</td>'
-    + '<td class="inc-num">' + ports + '</td>'
-    + '<td class="inc-num">' + (i.target ? esc(i.target) : Number(i.distinct_targets) || "-") + '</td>'
-    + '<td class="inc-num">' + durationText(i.last_ms - i.first_ms) + '</td>'
-    + '<td class="inc-num" title="' + esc(i.last_local) + '">' + attAgo(i.last_ms, Date.now()) + '</td>'
-    + (showTrend ? trendCellHtml(i.trend) : "") + '</tr>';
+    + rowCells("incidents", i) + '</tr>';
 }
 
 /** Open or close an incident's list of events. One is open at a time. */
@@ -4696,7 +5583,7 @@ function toggleIncident(row) {
   row.setAttribute("aria-expanded", "true");
   const detail = document.createElement("tr");
   detail.className = "inc-events";
-  detail.innerHTML = '<td colspan="' + (showTrend ? 9 : 8) + '"><table class="ev-compact"><tbody></tbody></table>'
+  detail.innerHTML = '<td colspan="' + visibleColumns.incidents.length + '"><table class="ev-compact"><tbody></tbody></table>'
     + '<button type="button" class="secondary" data-gw-action="incident-more">Loading...</button></td>';
   Object.assign(detail.dataset, { group: row.dataset.group, since: row.dataset.since, until: row.dataset.until, hits: row.dataset.hits });
   row.after(detail);
@@ -4713,6 +5600,7 @@ async function loadIncidentEvents(btn) {
   params.set("until", detail.dataset.until);
   params.set("offset", String(tbody.rows.length));
   params.set("limit", "25");
+  params.set("trend", visibleColumns.events.includes("trend") ? "1" : "0");  // its rows use the event columns
   btn.disabled = true;
   try {
     const d = await apiGet("/api/events?" + params.toString());
@@ -6301,6 +7189,19 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_download(self, text: str, fmt: str, filename: str, headers: dict[str, Any]) -> None:
+        """Send a CSV or JSON file for the browser to save, with extra headers that describe it."""
+        body = text.encode("utf-8", "replace")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", ("text/csv" if fmt == "csv" else "application/json") + "; charset=utf-8")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for name, value in headers.items():
+            self.send_header(name, str(value))
+        self.end_headers()
+        self.wfile.write(body)
+
     def send_static_icon(self, filename: str) -> None:
         """Serve a read-only HonkSec PNG icon after strict allowlist & path-containment checks."""
         if not filename.endswith(".png") or "/" in filename or "\\" in filename or ".." in filename:
@@ -6369,6 +7270,8 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                 self.handle_telemetry(qs)
             elif path == "/api/events":
                 self.handle_events(qs)
+            elif path == "/api/events/export":
+                self.handle_events_export(qs)
             elif path == "/api/incidents":
                 self.handle_incidents(qs)
             elif path == "/api/event":
@@ -6389,6 +7292,8 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                 self.handle_entity_get(qs)
             else:
                 self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+        except SortError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except Exception as exc:
             self.log_request_error(exc, HTTPStatus.INTERNAL_SERVER_ERROR)
             self.send_json({"error": "internal server error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -8436,43 +9341,14 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
     def handle_events(self, qs: dict[str, list[str]]) -> None:
         limit = min(500, max(1, int((qs.get("limit") or ["60"])[0])))
         offset = max(0, int((qs.get("offset") or ["0"])[0]))
-        rollup = (qs.get("rollup") or ["0"])[0] == "1"
-        join_sql, where_sql, params = event_filters(qs)
         conn = get_db()
         try:
-            total = conn.execute(
-                f"SELECT COUNT(*) FROM events e {join_sql} WHERE {where_sql}",
-                params,
-            ).fetchone()[0]
-            folded = 0
-            if rollup:
-                # The events of one opened incident fold exactly as they did in the incident list.
-                outer = {k: v for k, v in qs.items() if k not in ("group", "since", "until")}
-                fold_sql, fold_params = incident_fold_filter(conn, *event_filters(outer))
-                if fold_sql:
-                    matched = total
-                    where_sql += fold_sql
-                    params += fold_params
-                    total = conn.execute(
-                        f"SELECT COUNT(*) FROM events e {join_sql} WHERE {where_sql}",
-                        params,
-                    ).fetchone()[0]
-                    folded = matched - total
-            rows = conn.execute(
-                f"""
-                SELECT e.*
-                FROM events e
-                {join_sql}
-                WHERE {where_sql}
-                ORDER BY e.ts_ms DESC
-                LIMIT ? OFFSET ?
-                """,
-                params + [limit, offset],
-            ).fetchall()
+            total, folded, rows = select_events(conn, qs, limit, offset)
             events = []
             for r in rows:
                 d = dict(r)
                 d["ts_local"] = format_ts_local(int(d["ts_ms"] or 0))
+                d["ingested_local"] = ingested_local(d["ingested_at"])
                 events.append(d)
             reply = {"total": total, "folded_count": folded, "events": events}
             if (qs.get("explain") or ["0"])[0] == "1":
@@ -8483,6 +9359,36 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
             self.send_json(reply)
         finally:
             conn.close()
+
+    def handle_events_export(self, qs: dict[str, list[str]]) -> None:
+        """GET /api/events/export: the first EXPORT_MAX_EVENTS matching events, sorted, as CSV or JSON."""
+        fmt = (qs.get("format") or ["csv"])[0].strip().lower()
+        if fmt not in ("csv", "json"):
+            self.send_json({"error": "unknown export format; use csv or json"}, HTTPStatus.BAD_REQUEST)
+            return
+        conn = get_db()
+        try:
+            # Databases from before the device column existed do not have it.
+            present = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
+            columns = ", ".join(f"e.{c}" for c in EXPORT_COLUMNS if c in present)
+            total, _, rows = select_events(conn, qs, EXPORT_MAX_EVENTS, 0, columns)
+        finally:
+            conn.close()
+        events = []
+        for r in rows:
+            d = dict(r)
+            events.append({"event_id": d.pop("event_id"), "time_local": format_ts_local(int(d["ts_ms"] or 0)), **d})
+        if fmt == "json":
+            body = json.dumps({
+                "total_matching": total, "exported": len(events), "limit": EXPORT_MAX_EVENTS,
+                "truncated": total > len(events), "events": events,
+            }, indent=1)
+        else:
+            body = events_to_csv(events)
+        stamp = datetime.datetime.now(LOCAL_TZ).strftime("%Y%m%d-%H%M%S")
+        self.send_download(body, fmt, f"goosewatch-events-{stamp}.{fmt}", {
+            "X-Total-Matching": total, "X-Exported": len(events), "X-Export-Limit": EXPORT_MAX_EVENTS,
+        })
 
     def handle_incidents(self, qs: dict[str, list[str]]) -> None:
         """GET /api/incidents: the event stream's matches grouped into bursts per source."""
