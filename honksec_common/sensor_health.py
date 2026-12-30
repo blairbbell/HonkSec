@@ -23,6 +23,8 @@ Things to know:
     group may read or write it.
   - Error text is cleaned of passwords, tokens and keys before it is stored.
     That is a safety net, not a reason to pass secrets in.
+  - A plugin on another machine sends the same facts to GooseWatch as a run summary
+    in its metadata. clean_run_summary() defines and checks that format.
 ===============================================================================
 """
 
@@ -100,6 +102,38 @@ def redact(text: Any, limit: int = MAX_ERROR_CHARS) -> str:
         cleaned = pattern.sub(replacement, cleaned)
     cleaned = " ".join("".join(char if char.isprintable() else " " for char in cleaned).split())
     return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "…"
+
+
+# ---------------------------------------------------------------------------
+# Run summary: the same facts, sent to GooseWatch inside a plugin's metadata
+# ---------------------------------------------------------------------------
+def _count(value: Any) -> Optional[int]:
+    """Return a whole number of 0 or more, or None when the value is something else."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value < 2**53 else None
+
+
+def clean_run_summary(value: Any) -> Optional[dict[str, Any]]:
+    """
+    Return the known fields of a run summary with cleaned error text, or None if there is none.
+
+    Used on both ends: a plugin's summary goes through it before it is sent, and GooseWatch
+    does not trust what arrives. A status that is not in STATUSES becomes "degraded", so that
+    a plugin with a newer or misspelled word for a failure does not look healthy.
+    """
+    if not isinstance(value, Mapping):
+        return None
+    status, engine, error = value.get("status"), value.get("engine"), value.get("error")
+    if status not in STATUSES:
+        status, error = "degraded", "the plugin reported a status that is not known here"
+    return {
+        "status": status,
+        "engine": engine if engine in ENGINES else "",
+        "rows_processed": _count(value.get("rows_processed")),
+        "duration_ms": _count(value.get("duration_ms")),
+        "error": "" if status == "ok" else redact(error),
+    }
 
 
 # ---------------------------------------------------------------------------

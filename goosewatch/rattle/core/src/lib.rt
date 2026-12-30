@@ -5,7 +5,8 @@
 //!   Formally verified, panic-free, terminating (#![total]) risk classification
 //!   core for UniFi honeypot hits, IPS alerts, firewall blocks, and blocked
 //!   traffic flows. Also explains stored verdicts (explain mode) and scores
-//!   groups of related events (rollup mode).
+//!   groups of related events (rollup mode), and says how each plugin is doing
+//!   (health mode).
 //! 
 //! Security & Verification Invariants:
 //!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop
@@ -20,6 +21,8 @@
 //!     event never gets a "routine" or "noise" reason, and urgent containment
 //!     is suggested for critical events only.
 //!   - Incident priority is proved never below the highest risk in the group.
+//!   - A plugin whose recent run failed or was degraded is proved never ONLINE,
+//!     and neither is one whose heartbeat is late.
 //! ============================================================================
 
 #![total]
@@ -531,6 +534,85 @@ pub fn incident_priority(
 }
 
 // =============================================================================
+// Health mode: how a plugin is doing, from its heartbeat and its last run
+// =============================================================================
+
+/// Freshness codes (proved bounded in 0..=3).
+pub const FRESHNESS_NEVER: u8 = 0;
+pub const FRESHNESS_FRESH: u8 = 1;
+pub const FRESHNESS_LATE: u8 = 2;
+pub const FRESHNESS_FUTURE: u8 = 3;
+
+/// Results of a plugin's newest run. UNREADABLE means that the place where a
+/// result might be stored could not be read.
+pub const RUN_NONE: u8 = 0;
+pub const RUN_OK: u8 = 1;
+pub const RUN_DEGRADED: u8 = 2;
+pub const RUN_ERROR: u8 = 3;
+pub const RUN_UNREADABLE: u8 = 4;
+
+/// Plugin health codes (proved bounded in 0..=4).
+pub const HEALTH_UNKNOWN: u8 = 0;
+pub const HEALTH_ONLINE: u8 = 1;
+pub const HEALTH_DEGRADED: u8 = 2;
+pub const HEALTH_ERROR: u8 = 3;
+pub const HEALTH_STALE: u8 = 4;
+
+/// Says how recent a report is. ahead_ms is how far its time lies in the
+/// future; up to a minute is allowed, because clocks differ.
+pub fn freshness(seen: bool, age_ms: u32, ahead_ms: u32, limit_ms: u32) -> u8
+    ensures { result ≡ specs.freshness seen age_ms ahead_ms limit_ms }
+    ensures bounded { result ≤ 3 }
+    ensures fresh_is_recent { result ≡ 1 → age_ms ≤ limit_ms }
+{
+    if !seen {
+        FRESHNESS_NEVER
+    } else if ahead_ms > 60000 {
+        FRESHNESS_FUTURE
+    } else if age_ms <= limit_ms {
+        FRESHNESS_FRESH
+    } else {
+        FRESHNESS_LATE
+    }
+}
+
+/// Combines the heartbeat's freshness with the newest run's result. The first
+/// match wins. Proved never to hide a problem: a recent failed or degraded run
+/// always shows, and neither a late heartbeat nor an unreadable result is ONLINE.
+pub fn plugin_health(beat: u8, run: u8, run_seen: u8) -> u8
+    ensures { result ≡ specs.health beat run run_seen }
+    ensures bounded { result ≤ 4 }
+    ensures failure_shows { run ≡ 3 → run_seen ≡ 1 → result ≡ 3 }
+    ensures degraded_shows { run ≡ 2 → run_seen ≡ 1 → result ≡ 2 }
+    ensures late_is_not_online { beat ≡ 2 → specs.nat_eq result 1 ≡ false }
+    ensures unreadable_is_not_online { run ≡ 4 → specs.nat_eq result 1 ≡ false }
+{
+    if run_seen == FRESHNESS_FRESH && run == RUN_ERROR {
+        HEALTH_ERROR
+    } else if run_seen == FRESHNESS_FRESH && run == RUN_DEGRADED {
+        HEALTH_DEGRADED
+    } else if beat == FRESHNESS_FUTURE {
+        HEALTH_UNKNOWN
+    } else if run_seen == FRESHNESS_FRESH && run == RUN_OK {
+        if beat == FRESHNESS_LATE {
+            HEALTH_DEGRADED
+        } else {
+            HEALTH_ONLINE
+        }
+    } else if beat == FRESHNESS_FRESH {
+        if run == RUN_UNREADABLE {
+            HEALTH_UNKNOWN
+        } else {
+            HEALTH_ONLINE
+        }
+    } else if beat == FRESHNESS_LATE || run_seen == FRESHNESS_LATE {
+        HEALTH_STALE
+    } else {
+        HEALTH_UNKNOWN
+    }
+}
+
+// =============================================================================
 // Tests: worked examples, run by `bazel test //...`
 // =============================================================================
 
@@ -568,4 +650,18 @@ fn raises_only_internal_sweeps()
     assert!(incident_priority(6, 1, RISK_INFO, false, false, false, false) == RISK_INFO);
     assert!(incident_pattern(9, 6, 1, false, false, 5, false) == PATTERN_PORT_SWEEP);
     assert!(incident_pattern(9, 6, 1, false, false, 5, true) == PATTERN_WAN_SCANNER_BURST);
+}
+
+/// A failed run shows even when the heartbeat is recent, and silence is stale.
+#[test]
+fn a_recent_heartbeat_does_not_hide_a_failed_run()
+    panics_only_if { ⊤ }
+{
+    let limit: u32 = 900000;
+    assert!(freshness(true, limit, 0, limit) == FRESHNESS_FRESH);
+    assert!(freshness(true, limit + 1, 0, limit) == FRESHNESS_LATE);
+    assert!(freshness(true, 0, 60001, limit) == FRESHNESS_FUTURE);
+    assert!(plugin_health(FRESHNESS_FRESH, RUN_ERROR, FRESHNESS_FRESH) == HEALTH_ERROR);
+    assert!(plugin_health(FRESHNESS_LATE, RUN_OK, FRESHNESS_FRESH) == HEALTH_DEGRADED);
+    assert!(plugin_health(FRESHNESS_LATE, RUN_NONE, FRESHNESS_NEVER) == HEALTH_STALE);
 }

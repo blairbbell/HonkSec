@@ -28,11 +28,12 @@ UniFi's built-in security log is hard to search, and its retention is short (sys
 
 | Component | Language | Role |
 | --- | --- | --- |
-| `rattle/` | Rattle + AnTT | Formally verified `honeypot-audit` classifier CLI. Reads 10-column event TSV, writes 6-column verdict TSV. Also explains stored verdicts and scores groups of events. |
+| `rattle/` | Rattle + AnTT | Formally verified `honeypot-audit` classifier CLI. Reads 10-column event TSV, writes 6-column verdict TSV. Also explains stored verdicts, scores groups of events and rates the health of plugins. |
 | `collector/goosewatch-collector.py` | Python 3.9+ (stdlib only) | Polls UniFi, enriches, detects sweeps, applies noise logic, classifies via Rattle, archives to SQLite + FTS5. |
 | `web/goosewatch_plain_english.py` | Python 3.9+ (stdlib only) | Wording for the explanations the web UI shows. |
 | `web/goosewatch-web.py` | Python 3.9+ (stdlib only) | Serves the SPA and JSON API; manages suppression rules and re-scores affected events via Rattle. |
 | `web/goosewatch_explain.py` | Python 3.9+ (stdlib only) | Runs the scorer's explain and rollup modes one batch at a time, with a Python fallback when the scorer is missing. |
+| `web/goosewatch_plugin_health.py` | Python 3.9+ (stdlib only) | Works out the health of each plugin from its own reports and the local health database, and the wording for it. Optional. |
 
 ### Event kinds
 
@@ -130,7 +131,16 @@ printf 'e1\thoneypot\t2\t3\t22\t23\t4\t12\t1\n' | honeypot-audit --explain
 printf 'g1\t9\t6\t1\t2\t0\t0\t0\t5\t0\n' | honeypot-audit --rollup
 ```
 
-`web/goosewatch_explain.py` runs both modes from Python with one scorer process per batch. If the scorer is missing, too old or fails, it answers in Python instead and says so.
+`honeypot-audit --health` rates plugins. It decides whether a report is on time, and which state follows from that and the result of the latest run.
+
+```
+input:   plugin_id  heartbeat_seen  heartbeat_age  heartbeat_ahead  run_result  run_age  run_ahead  allowed_age
+output:  plugin_id  heartbeat_code  heartbeat_freshness  run_code  run_freshness  health_code  health
+```
+
+Times are milliseconds. `run_result` is `0` not reported, `1` ok, `2` degraded, `3` error, `4` the result could not be read. Codes and rules are in `rattle/core/src/lib.rt`.
+
+`web/goosewatch_explain.py` runs these modes from Python with one scorer process per batch. If the scorer is missing, too old or fails, it answers in Python instead and says so.
 
 ## Noise logic and integrations
 
@@ -179,6 +189,7 @@ Every setting can be given as an environment variable or a CLI flag (flag wins).
 | `HONEYPOT_WEB_PORT` | `--port` | `8095` | Listen port |
 | `GOOSEWATCH_DB_PATH` | `--db` | `/var/lib/honksec/honeypot-audit/events.db` | SQLite archive written by the collector |
 | `GOOSEWATCH_RATTLE_BIN` | – | `/usr/local/bin/honeypot-audit` | Local scorer used by `web/goosewatch_explain.py`. Set it to nothing to always use the Python fallback. |
+| `HONKSEC_HEALTH_DB` | – | `/var/lib/honksec/health/sensor_health.db` | Health database of the plugins on this machine. GooseWatch only reads it, and never creates it. |
 | `TZ` | – | system local | IANA time zone for displayed timestamps |
 | `INGEST_ALLOWED_IPS` | – | `127.0.0.1,::1,192.0.2.33` | Comma-separated IPs allowed to post sensor events (exact addresses, no CIDRs) |
 | `GOOSEWATCH_ADMIN_ALLOWED_IPS` | – | `127.0.0.1,::1` | Comma-separated IPs/CIDRs allowed to change suppression rules and BirdBrain triage state (IPv4, IPv6, IPv4-mapped IPv6) |
@@ -265,6 +276,27 @@ The reasons, service category, and suggested action come from `honeypot-audit --
 
 Install `goosewatch_explain.py` and `goosewatch_plain_english.py` in the same folder as `goosewatch-web.py`. Without them the dashboard still works, and shows the raw fields. Plugin explanations and payload checks also need the [`honksec_common`](../honksec_common/README.md#using-it) folder.
 
+### Plugin health and settings
+
+Each feed card shows one of five states, and **Details** opens a panel with the last heartbeat, the last successful run, the run's duration, rows and scoring engine, the latest error with secrets removed, 7 days of activity, and what to do next. Clicking the rest of the card works as before.
+
+| State | Meaning |
+| --- | --- |
+| `ONLINE` | The last report is on time, and the latest run worked if the plugin says how it went. |
+| `DEGRADED` | The latest run finished but a part of it did not work, or runs work but their reports do not reach GooseWatch. |
+| `ERROR` | The latest run failed, even if the heartbeat is recent. |
+| `STALE` | No report came within the allowed time. |
+| `UNKNOWN` | The source never reported in, its clock is ahead, or the health database cannot be read and the plugin does not say how its runs go. |
+
+- **When is a plugin late?** GooseWatch has a limit per plugin (26 hours for the daily PelicanBrief). A plugin can declare its own interval in `metadata.plugin_contract.heartbeat_interval_sec` (30 to 604800). It is then late after that interval plus half of it, where the extra is at least 10 minutes and at most 2 hours.
+- **Where the result comes from:** what the plugin sends to `/api/ingest`, and for plugins on the same machine also `HONKSEC_HEALTH_DB`. The newest report wins, and the panel says which it was. A missing health database is normal.
+- **Settings** are the ones the plugin chose to report: value in use, default, and whether it comes from the default, the environment or a command-line flag. Private settings show only "configured" or "not configured".
+- **Preview changes** checks values that you type and gives environment lines to copy. It stays in the page: nothing is saved, sent, started or stopped.
+
+Today GooseEye, GooseTrap and FlockWatch report their runs and settings. Other plugins are rated by their heartbeat alone.
+
+To install, put `goosewatch_plugin_health.py` in the same folder as `goosewatch-web.py`, with the `honksec_common` folder next to it or in the repository root. Without them the dashboard still works, and the cards show the old `ONLINE` and `STALE`. For a verified rating, rebuild `honeypot-audit` to 1.2.0 or newer; until then the Python fallback answers. **Update GooseWatch before the plugins**, because an older GooseWatch counts the report of a failed run as a heartbeat.
+
 ### Triage controls
 
 The event stream has a strip above it with actionable and total events for 24 hours and 7 days, a 7-day trend, the busiest sources and ports (click one to filter), and the age of the last collector poll. Below that:
@@ -280,6 +312,7 @@ The event stream has a strip above it with actionable and total events for 24 ho
 | Method & path | Purpose |
 | --- | --- |
 | `GET /api/summary` | KPI counts, sync status, scanner/CrowdSec state, VLAN list |
+| `GET /api/feeds` | Plugins with `status` (`ONLINE` or `STALE`, as before) and, new, `health_state`, `health_reason`, `health_next_step`, `health_source`, `last_run`, `declared_interval_sec`, `allowed_age_sec`, `plugin_settings` and `activity_7d` (28 counts of 6 hours). `health_db` says whether the local health database could be read |
 | `GET /api/telemetry` | Numbers for the strip above the event stream (`source_tool`) |
 | `GET /api/events` | Search and filter (`q`, `kind`, `risk`, `vlan`, `port`, `range`, `hide_noise`, `crowdsec_only`, `only`, `rollup`, `limit`, `offset`). `only` is a comma-separated list of `actionable`, `honeypot`, `cross_vlan`, `lateral_port`, `unknown_device`, `wan_inbound`, `port_sweep`, and `suppressed`; an event must match all of them. `src` (MAC or IP), `dst` (IP), and `dst_vlan` match exactly. `explain=1` adds an `explain` object with the plain-English text to each event (`null` for plugin events). `rollup=1` folds alerts into the GooseChain incident that lists them, if that incident matches the same filters and is at least as severe; `folded_count` says how many |
 | `GET /api/incidents` | Matching events grouped into bursts per source. Takes the filters of `/api/events`, `rollup`, `limit`, and `offset`. To list one incident's events, pass its `group`, `first_ms`, and `last_ms` to `/api/events` as `group`, `since`, and `until` |

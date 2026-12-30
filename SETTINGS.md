@@ -265,7 +265,7 @@ Environment variables read by the tools in this repository.
 - `HONKSEC_EVENTS_DB`: goosecage-gate/sensor/goosecage_trial.py, gooseeggs/sensor/honksec_registry.py, honksec-dedup/sensor/honksec_dedup.py
 - `HONKSEC_GIT_SERVICE_NAMES`: goosechain/sensor/goosechain.py, pelicanbrief/sensor/pelicanbrief.py
 - `HONKSEC_GUEST_VLANS`: gooseeggs/sensor/honksec_registry.py
-- `HONKSEC_HEALTH_DB`: honksec_common/sensor_health.py
+- `HONKSEC_HEALTH_DB`: honksec_common/sensor_health.py (used by GooseWatch, GooseEye, GooseTrap and FlockWatch)
 - `HONKSEC_INFRA_IPS`: gooseeggs/sensor/honksec_registry.py
 - `HONKSEC_IOT_VLANS`: gooseeggs/sensor/honksec_registry.py
 - `HONKSEC_MAINT_RECEIPTS`: goosechain/sensor/honksec_maint.py

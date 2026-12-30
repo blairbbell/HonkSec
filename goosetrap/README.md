@@ -58,3 +58,7 @@ python3 goosetrap/sensor/goosetrap.py \
 - `GOOSETRAP_WATCHED_CONTAINERS`: comma-separated container names whose logs are checked for authentication failures. Default: `caddy`. Names are shell-quoted before they are sent to the server. If the setting is empty, no container logs are collected and run metadata sets `server_container_auth_check` to `not_checked`.
 - `GOOSETRAP_GIT_CONTAINERS`: comma-separated git-service container names whose git handshake 401 responses are exempted. Default: empty, so no handshake is exempted.
 - `GOOSETRAP_LOGIN_SUCCESS_CONTAINERS`: comma-separated container names whose HTTP 200 responses count as a successful login even outside known auth endpoints. Default: empty. Successes on known auth endpoints still count.
+
+## Health reports
+
+Each run tells GooseWatch how it went (worked, partly worked, or failed), how long it took, and which non-sensitive settings are in use. It also records this in the local health database (`HONKSEC_HEALTH_DB`). This needs the `honksec_common` folder; without it the sensor works as before and sends only its heartbeat. Update GooseWatch before this sensor. See [Plugin health and settings](../goosewatch/README.md#plugin-health-and-settings).
