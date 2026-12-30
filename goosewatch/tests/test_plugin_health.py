@@ -322,6 +322,24 @@ class PluginHealth(unittest.TestCase):
             feed = self.feed()
         self.assertEqual((feed["health_state"], feed["plugin_settings"], feed["metadata"]), ("ONLINE", [], {"entities_evaluated": 5}))
 
+    def test_without_honksec_common_the_state_follows_the_heartbeat(self) -> None:
+        """As goosewatch/README.md says: ONLINE, STALE or UNKNOWN, whatever the plugin says about its run."""
+        with mock.patch.object(ph, "sensor_health", None):
+            self.send(run=FAILED)
+            self.send("late", run=OK, age=HOUR)
+            self.send("no-beat", events=[{"id": "e1", "kind": "recon", "title": "Demo", "risk_code": 1}])
+            self.conn.execute("DELETE FROM tool_feeds WHERE tool_id = 'no-beat'")
+            self.conn.commit()
+            self.assertEqual([self.feed(t)["health_state"] for t in ("demo", "late", "no-beat")], ["ONLINE", "STALE", "UNKNOWN"])
+            self.assertEqual(self.feed()["last_run"]["status"], "")
+
+    def test_a_huge_number_in_a_setting_does_not_lose_the_report(self) -> None:
+        event = {"id": "e1", "kind": "recon", "title": "Demo", "risk_code": 1}
+        self.send(run=OK, plugin_settings=[{**WINDOW, "name": "DEMO_BIG", "value": 10**400}, WINDOW], events=[event])
+        feed = self.feed()
+        self.assertEqual((feed["event_count"], feed["health_state"]), (1, "ONLINE"))
+        self.assertEqual([s["name"] for s in feed["plugin_settings"]], ["DEMO_WINDOW_MIN"])
+
     def test_flat_install_without_honksec_common(self) -> None:
         """The web server starts from a folder that holds only its own files."""
         with tempfile.TemporaryDirectory() as folder:

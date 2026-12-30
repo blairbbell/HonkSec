@@ -29,7 +29,6 @@ Declaring a setting (a plain dict, so a plugin needs no import to do it):
 
 from __future__ import annotations
 
-import math
 import os
 import re
 from collections.abc import Iterable, Mapping
@@ -57,7 +56,9 @@ def _is_private(name: str) -> bool:
 
 def _is_number(value: Any) -> bool:
     """True for a finite number that JSON and a browser can both hold exactly enough."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and abs(value) < 2**53
+    # The comparison is also False for NaN and infinity. math.isfinite() would raise OverflowError
+    # for a whole number that is too large for a float.
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < 2**53
 
 
 def _clean_one(raw: Any) -> Optional[dict[str, Any]]:
