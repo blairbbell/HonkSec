@@ -108,7 +108,7 @@ class Descriptors(unittest.TestCase):
         self.assertEqual((len(clean["flags"]), report["error_count"]), (64, 1))
         clean, report = self.clean(extra="x" * pc.MAX_DESCRIPTOR_BYTES)
         self.assertIsNone(clean)
-        self.assertEqual(report["contract_version"], 1)  # still declared, so bad events are still repaired
+        self.assertIsNone(report["contract_version"])
 
     def test_wrong_types_everywhere_never_raise(self) -> None:
         for bad in (None, 5, "x", [], [1], {}, {"a": None}, True, 1.5):
@@ -161,6 +161,23 @@ class Events(unittest.TestCase):
             self.assertEqual((event["risk_code"], event["risk_label"]), stored, (code, label))
             self.assertGreaterEqual(report["error_count"] + report["warning_count"], 1, (code, label))
         self.assertEqual(paths(check_event(risk_code=1, risk_label="HIGH")[1], "warnings"), ["events[0].risk_code"])
+
+    def test_empty_risk_is_noted_but_stored_as_before(self) -> None:
+        for contract in (True, False):
+            for empty in (None, "", [], {}, False, REMOVE):
+                event, report = check_event(contract, risk_code=empty, risk_label="")
+                self.assertEqual(paths(report, "warnings"), ["events[0].risk_code"], (contract, empty))
+                self.assertEqual((report["error_count"], event.get("risk_code")), (0, None if empty is REMOVE else empty))
+            for zero in (0, 0.0):  # a real zero without a label is INFO on purpose
+                self.assertEqual(check_event(contract, risk_code=zero, risk_label="")[1]["warning_count"], 0)
+
+    def test_an_ignored_descriptor_repairs_nothing(self) -> None:
+        for bad in ({"tool_id": "other"}, {"contract_version": 2}, {"extra": "x" * pc.MAX_DESCRIPTOR_BYTES}):
+            body = build_heartbeat(build_event(dst_port="https"), 5, descriptor=build_descriptor(**bad))
+            fixed, report = pc.review_ingest(body)
+            self.assertIs(fixed, body)
+            self.assertIsNone(report.contract_version)
+            self.assertIn("refuses the whole payload", report.errors[-2]["message"])
 
     def test_long_text_is_a_warning_and_stays_whole(self) -> None:
         event, report = check_event(title="x" * 301)
