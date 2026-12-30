@@ -18,9 +18,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -32,6 +34,15 @@ from honksec_common.plugin_testing import (  # noqa: E402
 
 LEGACY_REPLY = {"ok", "tool_id", "ingested", "suppressed", "heartbeat_ms"}
 VOLATILE = {"ingested_at"}
+
+
+def setUpModule() -> None:
+    """Use a temporary health database, so that a live one on this machine is never opened."""
+    tmp = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(tmp.cleanup)
+    env = mock.patch.dict(os.environ, HONKSEC_HEALTH_DB=os.path.join(tmp.name, "health.db"))
+    env.start()
+    unittest.addModuleCleanup(env.stop)
 
 
 class Ingest(unittest.TestCase):

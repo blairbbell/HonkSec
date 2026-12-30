@@ -4,9 +4,10 @@
 File: test_goosewatch_explain.py
 Project: HonkSec / GooseWatch web tests
 Purpose:
-  The explain and rollup wrapper, web/goosewatch_explain.py:
+  The explain, rollup and plugin health wrapper, web/goosewatch_explain.py:
     - the Python fallback gives the same answers as the verified scorer for
-      every kind, flags mask, risk level and port, and every rollup branch;
+      every kind, flags mask, risk level and port, and every rollup and health
+      branch;
     - a batch starts one scorer process, and an empty batch starts none;
     - a missing, old, slow or misbehaving scorer leads to the fallback;
     - bad rows are skipped without failing the batch.
@@ -53,6 +54,7 @@ SCORER = shutil.which(os.environ.get("GOOSEWATCH_RATTLE_BIN") or "") or ""
 RECORDED = {
     "--explain": "73108ba8c024d67aec96a184150b88191f1a7c85b6b3f9951bd78207bd0af494",
     "--rollup": "17cf831ecd555ce8695d0a27e15ac58ed0e0e702ca8d59da53b553f015d1cdcd",
+    "--health": "03c130042cd0ef95f4afd14dad1a92e47defa7aabb452043ebf54ae50324c5e9",
 }
 
 EXPLAIN_COLUMNS = ("kind", "src_vlan", "dst_vlan", "dst_port", "flags_mask", "risk_code",
@@ -62,6 +64,9 @@ ROLLUP_COLUMNS = ("hit_count", "distinct_ports", "distinct_targets", "max_risk_c
 
 EVENT = {"event_id": "e1", "kind": "honeypot", "src_vlan": 2, "dst_vlan": 3, "dst_port": 22,
          "flags_mask": 1 + 2 + 4 + 16, "risk_code": 4, "repeat_count_24h": 12, "distinct_ports_24h": 1}
+HEALTH_COLUMNS = ("heartbeat_seen", "heartbeat_age", "heartbeat_ahead", "run_result", "run_age", "run_ahead",
+                  "allowed_age")
+
 GROUP = {"group_id": "g1", "hit_count": 9, "distinct_ports": 6, "distinct_targets": 1, "max_risk_code": 2,
          "any_cross_vlan": 0, "any_lateral_port": 0, "any_unknown_device": 0, "span_minutes": 5,
          "any_wan_inbound": 0}
@@ -86,6 +91,22 @@ def rollup_grid() -> list[dict]:
     return [dict(zip(ROLLUP_COLUMNS, row)) for row in rows]
 
 
+def health_grid() -> list[dict]:
+    """Every run result, with both times never, on each side of the limit, and on each side of the clock slack."""
+    limit = 900_000
+    ages = (0, limit, limit + 1, -60_000, -60_001, 2**40)
+    return [{"plugin_id": "p", "heartbeat_age_ms": beat, "run": run, "run_age_ms": age, "allowed_age_ms": allowed}
+            for beat, run, age, allowed in itertools.product((None, *ages), ge.RUN_RESULTS, ages, (0, limit))]
+
+
+def health_columns(row: dict) -> dict:
+    """A plugin_states() item as the columns of a --health row."""
+    beat = row["heartbeat_age_ms"]
+    return dict(zip(HEALTH_COLUMNS, (
+        int(beat is not None), max(0, beat or 0), max(0, -(beat or 0)), ge.RUN_RESULTS[row["run"]],
+        max(0, row["run_age_ms"]), max(0, -row["run_age_ms"]), row["allowed_age_ms"])))
+
+
 def as_tsv(mode: str, results: list[dict]) -> str:
     """Write results the way honeypot-audit prints them, numbered from 0."""
     lines = []
@@ -94,6 +115,9 @@ def as_tsv(mode: str, results: list[dict]) -> str:
             cols = [i, r["service_code"], r["service_category"], r["primary_reason_code"], r["primary_reason"],
                     r["contributing_mask"], ",".join(r["contributing_reasons"]) or "none", r["action_code"],
                     r["suggested_action"], r["verdict_consistent"]]
+        elif mode == "--health":
+            code = {name: number for number, name in ge.FRESHNESS.items()}
+            cols = [i, code[r["heartbeat"]], r["heartbeat"], code[r["run"]], r["run"], r["health_code"], r["health"]]
         else:
             cols = [i, r["incident_priority"], r["priority_label"], r["pattern_code"], r["pattern"],
                     r["needs_attention"]]
@@ -108,6 +132,7 @@ def run_scorer(mode: str, text: str) -> subprocess.CompletedProcess:
 MODES = [
     ("--explain", ge.explain_events, explain_grid, EXPLAIN_COLUMNS),
     ("--rollup", ge.rollup_groups, rollup_grid, ROLLUP_COLUMNS),
+    ("--health", ge.plugin_states, health_grid, HEALTH_COLUMNS),
 ]
 
 
@@ -127,7 +152,8 @@ class Parity(unittest.TestCase):
         for mode, answer, grid, columns in MODES:
             with self.subTest(mode):
                 rows = grid()
-                text = "".join("\t".join(map(str, (i, *(r[c] for c in columns)))) + "\n" for i, r in enumerate(rows))
+                given = [health_columns(r) for r in rows] if mode == "--health" else rows
+                text = "".join("\t".join(map(str, (i, *(r[c] for c in columns)))) + "\n" for i, r in enumerate(given))
                 proc = run_scorer(mode, text)
                 self.assertEqual((proc.returncode, proc.stderr), (0, ""))
                 expected = proc.stdout.splitlines()
@@ -166,6 +192,13 @@ class Parity(unittest.TestCase):
                 constant = f"{prefix}_{'NONE' if name == 'no_action' else name.upper()}"
                 self.assertIn(f"pub const {constant}: u8 = {code};", core)
                 self.assertIn(f'honeypot_audit_core::{constant} => "{name}",', source)
+        for prefix, names in (("FRESHNESS", ge.FRESHNESS), ("HEALTH", ge.HEALTH)):
+            for code, name in names.items():
+                self.assertIn(f"pub const {prefix}_{name.upper()}: u8 = {code};", core)
+                self.assertIn(f'honeypot_audit_core::{prefix}_{name.upper()} => "{name}",', source)
+        for name, code in ge.RUN_RESULTS.items():
+            self.assertIn(f"pub const RUN_{name.upper()}: u8 = {code};", core)
+        self.assertIn(f"ahead_ms > {ge.CLOCK_SLACK_MS}", core)
 
 
 class Meaning(unittest.TestCase):
@@ -205,6 +238,14 @@ class Meaning(unittest.TestCase):
             "pattern": "port_sweep", "needs_attention": 1})
         self.assertEqual(self.rollup(any_wan_inbound=1)["pattern"], "wan_scanner_burst")
         self.assertEqual(self.rollup(any_wan_inbound=1)["incident_priority"], 2)
+
+    def test_plugin_health_never_hides_a_problem(self) -> None:
+        rows = health_grid()
+        for row, r in zip(rows, ge.plugin_states(rows, binary="").results):
+            if r["run"] == "fresh" and row["run"] in ("degraded", "error"):
+                self.assertEqual(r["health"], row["run"].upper())
+            if r["heartbeat"] in ("late", "future") or row["run"] == "unreadable":
+                self.assertNotEqual(r["health"], "ONLINE")
 
     def test_repeated_noise_stays_quiet(self) -> None:
         result = self.rollup(hit_count=5000, max_risk_code=0)

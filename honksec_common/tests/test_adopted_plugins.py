@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import os
 import re
 import subprocess
 import sys
@@ -29,7 +30,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from honksec_common import plugin_contract as pc  # noqa: E402
+from honksec_common import plugin_contract as pc, sensor_health  # noqa: E402
 from honksec_common.plugin_testing import Capture, GooseWatch  # noqa: E402
 
 PLUGINS = ("gooseeye", "goosetrap", "flockwatch")
@@ -52,6 +53,15 @@ def scorer_source(name: str) -> str:
     return (ROOT / name / "rattle" / "src" / "main.rt").read_text(encoding="utf-8")
 
 
+def setUpModule() -> None:
+    """Use a temporary health database, so that a live one on this machine is never opened."""
+    tmp = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(tmp.cleanup)
+    env = mock.patch.dict(os.environ, HONKSEC_HEALTH_DB=os.path.join(tmp.name, "health.db"))
+    env.start()
+    unittest.addModuleCleanup(env.stop)
+
+
 class AdoptedPlugins(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -64,6 +74,8 @@ class AdoptedPlugins(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertIn(run(), (0, None))
             self.assertEqual(sent.blocked, [])
+            recorded = {r["plugin_name"] for r in sensor_health.get_all_health(db_path=os.environ["HONKSEC_HEALTH_DB"])}
+            self.assertIn(tool, recorded, "the run belongs in the temporary health database")
             report = pc.validate_payload(sent.payloads[-1])
             self.assertEqual((report["contract_version"], report["errors"], report["warnings"]), (1, [], []))
             self.assertEqual(gw.feeds()[tool]["contract"]["tool_id"], tool)

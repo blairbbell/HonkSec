@@ -7,9 +7,10 @@
 //!   Command-line interface wrapping the formally verified #![total] Rattle
 //!   core (honeypot_audit_core). Reads tab-separated security event records
 //!   from stdin or --input PATH, classifies every record via the proved core
-//!   functions, and emits tab-separated risk verdicts on stdout. Two further
-//!   modes explain stored verdicts (--explain) and score groups of related
-//!   events (--rollup). Every mode reads a whole batch in one run.
+//!   functions, and emits tab-separated risk verdicts on stdout. Three further
+//!   modes explain stored verdicts (--explain), score groups of related events
+//!   (--rollup), and say how plugins are doing (--health). Every mode reads a
+//!   whole batch in one run.
 //!
 //! --classify input (10 columns per line; blank lines and # comments skipped):
 //!   event_id\tkind\tsrc_vlan\tdst_vlan\tdst_port\twan_inbound\tunknown_device\tport_sweep\tips_high_sev\tknown_noise
@@ -29,8 +30,15 @@
 //! --rollup output (6 columns per line):
 //!   group_id\tincident_priority\tpriority_label\tpattern_code\tpattern\tneeds_attention
 //!
-//! In --explain and --rollup, counts and minutes above the u32 limit are capped
-//! to it, so a very large group is still scored.
+//! --health input (8 columns per line; times are milliseconds):
+//!   plugin_id\theartbeat_seen\theartbeat_age\theartbeat_ahead\trun_result\trun_age\trun_ahead\tallowed_age
+//!   run_result: 0 none, 1 ok, 2 degraded, 3 error, 4 the store could not be read
+//!
+//! --health output (7 columns per line):
+//!   plugin_id\theartbeat_code\theartbeat_freshness\trun_code\trun_freshness\thealth_code\thealth
+//!
+//! In --explain, --rollup and --health, counts and times above the u32 limit are
+//! capped to it, so a very large group is still scored.
 //!
 //! Safety & Security Model:
 //!   - Strictly read-only: performs zero network calls, zero file writes, and
@@ -44,7 +52,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::process;
 
-const VERSION: &str = "1.1.0";
+const VERSION: &str = "1.2.0";
 
 /// What to do with the input rows.
 #[derive(Clone, Copy, PartialEq)]
@@ -52,6 +60,7 @@ enum Mode {
     Classify,
     Explain,
     Rollup,
+    Health,
 }
 
 /// Parsed CLI configuration.
@@ -96,12 +105,14 @@ fn print_usage() {
     println!("  honeypot-audit --classify [--input PATH] [--summary]");
     println!("  honeypot-audit --explain  [--input PATH] [--summary]");
     println!("  honeypot-audit --rollup   [--input PATH] [--summary]");
+    println!("  honeypot-audit --health   [--input PATH] [--summary]");
     println!("  honeypot-audit --help | --version");
     println!();
     println!("OPTIONS:");
     println!("  --classify        Read 10-column event TSV (stdin or --input) and emit 6-column verdict TSV");
     println!("  --explain         Read 9-column stored-verdict TSV and emit 10-column reason and action TSV");
     println!("  --rollup          Read 10-column event-group TSV and emit 6-column incident TSV");
+    println!("  --health          Read 8-column plugin-report TSV and emit 7-column plugin health TSV");
     println!("  --input PATH      Read event TSV from PATH instead of stdin");
     println!("  --summary         Print aggregate counts to stderr when done");
     println!("  -V, --version     Show version");
@@ -111,7 +122,7 @@ fn print_usage() {
 /// Records the chosen mode, refusing two different ones.
 fn choose_mode(current: Option<Mode>, wanted: Mode) -> Result<Option<Mode>, String> {
     match current {
-        Some(m) if m != wanted => Err("choose only one of --classify, --explain, --rollup".to_string()),
+        Some(m) if m != wanted => Err("choose only one of --classify, --explain, --rollup, --health".to_string()),
         _ => Ok(Some(wanted)),
     }
 }
@@ -141,6 +152,9 @@ fn parse_args() -> Result<Config, String> {
             }
             "--rollup" => {
                 mode = choose_mode(mode, Mode::Rollup)?;
+            }
+            "--health" => {
+                mode = choose_mode(mode, Mode::Health)?;
             }
             "--summary" => {
                 summary = true;
@@ -511,8 +525,65 @@ fn rollup_row(cols: &[&str]) -> Option<String> {
     ))
 }
 
-/// Runs --explain or --rollup over every line. Malformed rows are counted and
-/// skipped with a warning, like in --classify.
+/// Name of a verified freshness code (0..=3).
+fn freshness_name(code: u8) -> &'static str {
+    match code {
+        honeypot_audit_core::FRESHNESS_NEVER => "never",
+        honeypot_audit_core::FRESHNESS_FRESH => "fresh",
+        honeypot_audit_core::FRESHNESS_LATE => "late",
+        honeypot_audit_core::FRESHNESS_FUTURE => "future",
+        _ => "unknown",
+    }
+}
+
+/// Name of a verified plugin health code (0..=4).
+fn health_name(code: u8) -> &'static str {
+    match code {
+        honeypot_audit_core::HEALTH_UNKNOWN => "UNKNOWN",
+        honeypot_audit_core::HEALTH_ONLINE => "ONLINE",
+        honeypot_audit_core::HEALTH_DEGRADED => "DEGRADED",
+        honeypot_audit_core::HEALTH_ERROR => "ERROR",
+        honeypot_audit_core::HEALTH_STALE => "STALE",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Says how one plugin is doing. Returns None if the row is malformed.
+fn health_row(cols: &[&str]) -> Option<String> {
+    if cols.len() < 8 {
+        return None;
+    }
+    let beat_seen = parse_bool(cols[1])?;
+    let beat_age = parse_count(cols[2])?;
+    let beat_ahead = parse_count(cols[3])?;
+    let run = match cols[4].trim().parse::<u8>() {
+        Ok(v) if v <= honeypot_audit_core::RUN_UNREADABLE => v,
+        _ => return None,
+    };
+    let run_age = parse_count(cols[5])?;
+    let run_ahead = parse_count(cols[6])?;
+    let limit = parse_count(cols[7])?;
+    let has_run = run != honeypot_audit_core::RUN_NONE && run != honeypot_audit_core::RUN_UNREADABLE;
+
+    // Invoke formally verified #![total] Rattle core functions.
+    let beat = honeypot_audit_core::freshness(beat_seen, beat_age, beat_ahead, limit);
+    let run_seen = honeypot_audit_core::freshness(has_run, run_age, run_ahead, limit);
+    let health = honeypot_audit_core::plugin_health(beat, run, run_seen);
+
+    Some(format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        cols[0].trim(),
+        beat,
+        freshness_name(beat),
+        run_seen,
+        freshness_name(run_seen),
+        health,
+        health_name(health)
+    ))
+}
+
+/// Runs --explain, --rollup or --health over every line. Malformed rows are
+/// counted and skipped with a warning, like in --classify.
 fn process_rows<R: BufRead, W: Write>(
     mode: Mode,
     reader: R,
@@ -526,7 +597,13 @@ fn process_rows<R: BufRead, W: Write>(
             continue;
         }
         let cols: Vec<&str> = line.split('\t').collect();
-        let row = if mode == Mode::Explain { explain_row(&cols) } else { rollup_row(&cols) };
+        let row = if mode == Mode::Explain {
+            explain_row(&cols)
+        } else if mode == Mode::Health {
+            health_row(&cols)
+        } else {
+            rollup_row(&cols)
+        };
         match row {
             Some(text) => {
                 counts.total += 1;

@@ -160,6 +160,46 @@ GOOSEWATCH_SERVICE = os.environ.get("FLOCKWATCH_GW_SERVICE", "honeypot-web.servi
 
 HUNG_THRESHOLD_SEC = 300
 
+# The only settings that GooseWatch may show. Values of the sensitive ones never leave this
+# machine; they are listed so that the dashboard can say "configured", and so that they are
+# taken out of error texts.
+REPORTED_SETTINGS = (
+    {"name": "FLOCKWATCH_SSH_TIMEOUT", "label": "Seconds to wait for the scorer",
+     "value": SSH_TIMEOUT_SEC, "default": 20, "minimum": 1, "maximum": 300},
+    {"name": "FLOCKWATCH_REMOTE_SSH", "label": "SSH target of the scorer (empty: this machine)",
+     "value": REMOTE_SSH_TARGET, "sensitive": True},
+    {"name": "FLOCKWATCH_GOOSEWATCH_URL", "label": "GooseWatch address", "value": GOOSEWATCH_BASE_URL,
+     "sensitive": True},
+)
+
+
+def _load_run_report():
+    """
+    Return honksec_common's RunReport, which tells GooseWatch how a run went. Without that
+    package, return a stand-in whose methods do nothing, so the sensor works the same.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if os.path.isdir(os.path.join(root, "honksec_common")) and root not in sys.path:
+        sys.path.append(root)  # repository layout; a copy next to this file is found anyway
+    try:
+        from honksec_common.run_report import RunReport
+        return RunReport
+    except Exception:
+        class NoReport:
+            """Stands in for RunReport: every method accepts anything and returns an empty dict."""
+
+            def __init__(self, *_args, **_kwargs) -> None:
+                self.rows = 0
+
+            def __getattr__(self, _name):
+                return lambda *_args, **_kwargs: {}
+
+        return NoReport
+
+
+RunReport = _load_run_report()
+RUN = RunReport(TOOL_ID, engine="rattle", settings=REPORTED_SETTINGS)  # replaced at the start of each run
+
 
 def _ensure_user_bus_env() -> None:
     """
@@ -781,11 +821,29 @@ def http_post_json(url: str, payload: dict[str, Any]) -> dict[str, Any]:
         return json.loads(resp.read().decode("utf-8") or "{}")
 
 
+def report_failed_run(metadata: dict[str, Any]) -> None:
+    """Tell GooseWatch that this run failed. It does not count as a heartbeat there."""
+    http_post_json(
+        f"{GOOSEWATCH_BASE_URL}/api/ingest",
+        {
+            "tool_id": TOOL_ID,
+            "display_name": DISPLAY_NAME,
+            "version": VERSION,
+            "description": DESCRIPTION,
+            "metadata": metadata,
+            "events": [],
+        },
+    )
+
+
 # -----------------------------------------------------------------------------
 # Main Single-Shot Execution
 # -----------------------------------------------------------------------------
 def main() -> int:
+    """Run one check, unless another one is still running, and report how it went."""
+    global RUN
     start_ms = int(time.time() * 1000)
+    RUN = RunReport(TOOL_ID, engine="rattle", settings=REPORTED_SETTINGS)
 
     # Single-instance lock via fcntl.flock
     LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -822,6 +880,8 @@ def main() -> int:
         gw_vitals = collect_goosewatch_service(gw_restarts_1h)
         active_procs = scan_active_honksec_procs()
         feeds = read_registered_feeds()
+        if not feeds:
+            RUN.problem("no plugins were found in the GooseWatch archive, so none were checked")
 
         # Build 14-column TSV telemetry rows for Rattle flockwatch-audit
         # Columns: resource kind runtime_ms rss_kb cpu_pct_x10 heartbeat_age_sec
@@ -944,6 +1004,10 @@ def main() -> int:
 
         # Classify via the formally verified Rattle binary
         verdicts, summary = run_rattle_audit("\n".join(tsv_lines) + "\n")
+        RUN.rows = len(raw_metrics)
+        unjudged = len(set(raw_metrics) - {v["resource"] for v in verdicts})
+        if unjudged:
+            RUN.problem(f"the scorer gave no verdict for {unjudged} of {len(raw_metrics)} resources")
 
         # Execute strictly bounded self-healing if recommended
         heals = execute_bounded_heals(
@@ -1066,10 +1130,12 @@ def main() -> int:
                 "wal_size_mb": sqlite_vitals["wal_size_mb"],
                 "duration_ms": duration_ms,
                 "plugin_contract": PLUGIN_CONTRACT,
+                **RUN.metadata(),
             },
             "events": events_to_emit,
         }
         http_post_json(f"{GOOSEWATCH_BASE_URL}/api/ingest", ingest_payload)
+        RUN.record()
 
         print(
             f"flockwatch: OK grade={health_grade} score={health_score} "
@@ -1078,6 +1144,9 @@ def main() -> int:
             f"heals={len(heals)} events={len(events_to_emit)} duration_ms={duration_ms}"
         )
         return 0
+    except Exception as exc:
+        RUN.failed(exc, report_failed_run)
+        raise
     finally:
         try:
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)

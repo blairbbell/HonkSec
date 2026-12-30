@@ -183,6 +183,56 @@ DISCOVERY_PORTS = {137, 138, 139, 161, 1900, 5353}
 INFRA_DNS_IPS = {"127.0.0.1", "::1", LOCAL_IP, SERVER_IP}
 INFRA_KNOWN_IPS = {"127.0.0.1", "::1", LOCAL_IP, SERVER_IP, "192.0.2.1"}
 
+# The only settings that GooseWatch may show. Values of the sensitive ones never leave this
+# machine; they are listed so that the dashboard can say "configured", and so that they are
+# taken out of error texts.
+REPORTED_SETTINGS = (
+    {"name": "GOOSEEYE_WINDOW_MIN", "label": "Minutes of traffic checked per run",
+     "value": WINDOW_MINUTES, "default": 15, "minimum": 1, "maximum": 1440},
+    {"name": "GOOSEEYE_RDNS_TARGETS", "label": "Reverse-DNS names that count as a sweep",
+     "value": RDNS_TARGET_THRESHOLD, "default": 5, "minimum": 1, "maximum": 10000},
+    {"name": "GOOSEEYE_NXDOMAIN_TARGETS", "label": "Missing domain names that count as a burst",
+     "value": NXDOMAIN_TARGET_THRESHOLD, "default": 15, "minimum": 1, "maximum": 10000},
+    {"name": "GOOSEEYE_INTERNAL_NX_TARGETS", "label": "Missing internal names that count as a burst",
+     "value": INTERNAL_NX_THRESHOLD, "default": 8, "minimum": 1, "maximum": 10000},
+    {"name": "GOOSEEYE_PEER_FANOUT", "label": "LAN devices contacted that count as fan-out",
+     "value": PEER_FANOUT_THRESHOLD, "default": 6, "minimum": 1, "maximum": 10000},
+    {"name": "GOOSEEYE_DISCOVERY_EVENTS", "label": "Discovery packets that count as a flood",
+     "value": DISCOVERY_EVENT_THRESHOLD, "default": 10, "minimum": 1, "maximum": 100000},
+    {"name": "GOOSEEYE_ARP_FAILED", "label": "Unanswered ARP requests that count as a sweep",
+     "value": ARP_FAILED_THRESHOLD, "default": 10, "minimum": 1, "maximum": 100000},
+    {"name": "GOOSEEYE_SERVER_HOST", "label": "SSH target of the server", "value": SERVER_HOST, "sensitive": True},
+    {"name": "GOOSEWATCH_INGEST_URL", "label": "GooseWatch address", "value": GOOSEWATCH_INGEST_URL, "sensitive": True},
+)
+
+
+def _load_run_report():
+    """
+    Return honksec_common's RunReport, which tells GooseWatch how a run went. Without that
+    package, return a stand-in whose methods do nothing, so the sensor works the same.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if os.path.isdir(os.path.join(root, "honksec_common")) and root not in sys.path:
+        sys.path.append(root)  # repository layout; a copy next to this file is found anyway
+    try:
+        from honksec_common.run_report import RunReport
+        return RunReport
+    except Exception:
+        class NoReport:
+            """Stands in for RunReport: every method accepts anything and returns an empty dict."""
+
+            def __init__(self, *_args, **_kwargs) -> None:
+                self.rows = 0
+
+            def __getattr__(self, _name):
+                return lambda *_args, **_kwargs: {}
+
+        return NoReport
+
+
+RunReport = _load_run_report()
+RUN = RunReport(TOOL_ID, engine="rattle", settings=REPORTED_SETTINGS)  # replaced at the start of each run
+
 
 @dataclass
 class DeviceReconSignals:
@@ -377,8 +427,11 @@ def collect_pihole_dns_recon(signals: dict[str, DeviceReconSignals], since_epoch
             )
             if proc.returncode == 0:
                 ingest_rows(proc.stdout, "local_rows")
+            else:
+                RUN.problem("the local Pi-hole log could not be read")
         except Exception as exc:
             log(f"Local Pi-hole read skipped: {exc}")
+            RUN.problem("the local Pi-hole log could not be read")
 
     # 2. Server primary Pi-hole (read-only via SSH + sqlite3 ?mode=ro)
     if SERVER_HOST and SERVER_PIHOLE_DB:
@@ -390,8 +443,11 @@ def collect_pihole_dns_recon(signals: dict[str, DeviceReconSignals], since_epoch
             )
             if proc.returncode == 0:
                 ingest_rows(proc.stdout, "server_rows")
+            else:
+                RUN.problem("the server's Pi-hole log could not be read")
         except Exception as exc:
             log(f"Server Pi-hole read skipped: {exc}")
+            RUN.problem("the server's Pi-hole log could not be read")
 
     return stats
 
@@ -431,6 +487,7 @@ def collect_arp_neighbor_churn(signals: dict[str, DeviceReconSignals]) -> dict[s
                     sig.sample_proto = "ARP"
     except Exception as exc:
         log(f"Local ARP neigh check skipped: {exc}")
+        RUN.problem("the local ARP table could not be read")
 
     if SERVER_HOST:
         try:
@@ -446,8 +503,11 @@ def collect_arp_neighbor_churn(signals: dict[str, DeviceReconSignals]) -> dict[s
                     sig.arp_failed_count += n
                     if not sig.sample_proto:
                         sig.sample_proto = "ARP"
+            else:
+                RUN.problem("the server's ARP table could not be read")
         except Exception as exc:
             log(f"Server ARP neigh check skipped: {exc}")
+            RUN.problem("the server's ARP table could not be read")
 
     return stats
 
@@ -761,6 +821,7 @@ def _established_sessions_server() -> list[tuple[str, int, str]]:
             return _parse_ss_established(proc.stdout)
     except Exception:
         pass
+    RUN.problem("the server's open connections could not be read")
     return []
 
 
@@ -836,6 +897,8 @@ def run_scan(dry_run: bool = False) -> int:
     pihole_stats = collect_pihole_dns_recon(signals, since_sec)
     arp_stats = collect_arp_neighbor_churn(signals)
     flow_rows = collect_goosewatch_flow_recon(signals, since_ms)
+    if not os.path.exists(GOOSEWATCH_DB_PATH):
+        RUN.problem("the GooseWatch archive was not found, so its flows and known devices were not checked")
 
     candidates: list[dict] = []
     for src_ip, sig in sorted(signals.items()):
@@ -943,6 +1006,10 @@ def run_scan(dry_run: bool = False) -> int:
         })
 
     verdicts = classify_with_rattle(candidates)
+    RUN.rows = len(candidates)
+    unjudged = sum(c["id"] not in verdicts for c in candidates)
+    if unjudged:
+        RUN.problem(f"the scorer gave no verdict for {unjudged} finding(s), so they were not sent")
     ingest_events: list[dict] = []
     for c in candidates:
         v = verdicts.get(c["id"])
@@ -1055,14 +1122,17 @@ def run_scan(dry_run: bool = False) -> int:
         metadata["dedup_grouped"] = _dedup_stats["grouped"]
     except Exception as _dedup_exc:
         log(f"honksec_dedup skipped: {_dedup_exc}")
-    resp = push_to_goosewatch(ingest_events, metadata)
+    resp = push_to_goosewatch(ingest_events, {**metadata, **RUN.metadata()})
     eye_state["high_signal_emitted"] = emitted_ids
     _save_eye_state(eye_state)
+    RUN.record()
     log(f"Pushed to GooseWatch Commander: {resp}")
     return 0
 
 
 def main() -> int:
+    """Run one scan, unless another one is still running. A dry run reports no health."""
+    global RUN
     parser = argparse.ArgumentParser(description="HonkSec GooseEye passive LAN recon sensor")
     parser.add_argument("--dry-run", action="store_true", help="Print findings JSON instead of posting to GooseWatch")
     args = parser.parse_args()
@@ -1074,8 +1144,13 @@ def main() -> int:
         log("Another gooseeye instance is already running; exiting cleanly.")
         return 0
 
+    RUN = RunReport(TOOL_ID, engine="rattle", settings=REPORTED_SETTINGS)
     try:
         return run_scan(dry_run=args.dry_run)
+    except Exception as exc:
+        if not args.dry_run:
+            RUN.failed(exc, lambda metadata: push_to_goosewatch([], metadata))
+        raise
     finally:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
         lock_fh.close()

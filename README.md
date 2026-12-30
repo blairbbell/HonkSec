@@ -70,6 +70,27 @@ Any future HonkSec module can plug into GooseWatch by posting JSON to `POST /api
 
 GooseWatch automatically enriches missing device/VLAN fields from its `clients` table, applies user suppression rules, indexes every event in FTS5, and displays the module's live `ONLINE`/`STALE` status card in the **Commander Module Feeds** strip (`GET /api/feeds`).
 
+### Report how a run went (optional)
+
+Two optional keys in `metadata` let the card say more than "a heartbeat came". Payloads without them work as before.
+
+```json
+"metadata": {
+  "run_summary": { "status": "degraded", "engine": "rattle", "rows_processed": 12, "duration_ms": 850,
+                   "error": "one log could not be read" },
+  "plugin_settings": [
+    { "name": "DEMO_WINDOW_MIN", "label": "Minutes checked per run", "kind": "int",
+      "value": 15, "default": 15, "source": "default", "minimum": 1, "maximum": 1440 },
+    { "name": "DEMO_API_KEY", "label": "Key of the demo service", "sensitive": true, "configured": true }
+  ]
+}
+```
+
+- `run_summary.status` is `ok`, `degraded` (a part did not work) or `error` (the run failed). Passwords, tokens and keys are removed from `error` before it is stored.
+- A report with status `error` is **not a heartbeat**: the card turns to `ERROR`, and the plugin still goes stale if no run completes. **Update GooseWatch before the plugins**, because an older GooseWatch counts such a report as a heartbeat.
+- `plugin_settings` is an allowlist that the plugin writes itself. Only numbers, on/off values and fixed choices can show a value. For anything else, and for names that look private, GooseWatch keeps only whether it is configured.
+- `honksec_common/run_report.py` builds both keys. The states are explained in the [GooseWatch README](goosewatch/README.md#plugin-health-and-settings).
+
 Plugin authors can use the shared helpers in [`honksec_common/`](honksec_common/README.md) to run a Rattle scorer, record a plugin's health, look up what other plugins know, and check suppression rules.
 
 ### Explaining a plugin's events (optional)

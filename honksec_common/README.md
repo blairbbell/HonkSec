@@ -6,6 +6,8 @@ Small Python modules, so that plugins can share what they know instead of each h
 | --- | --- |
 | `rattle_runner` | Runs a compiled Rattle scorer once for a whole batch, with checked columns and an explicit Python fallback |
 | `sensor_health` | Records how each plugin's last run went, and reads all of them in one query |
+| `run_report` | Says how a run went, to GooseWatch and to `sensor_health`, without ever stopping the plugin |
+| `plugin_settings` | Turns a plugin's allowlist of settings into something safe to show |
 | `entity_lookup` | Tells what other plugins already know about a device, a container or an internet address |
 | `suppressions` | Checks an event against GooseWatch's suppression rules and maintenance windows |
 | `plugin_contract` | Checks what a plugin sends to GooseWatch, and the descriptor in which it explains its own flags. GooseWatch uses it too |
@@ -56,6 +58,25 @@ for plugin in sensor_health.get_all_health(stale_after_sec={"pelicanbrief": 9360
 
 - Use status `degraded` or `error` with `error=exc` when something went wrong. Passwords, tokens and keys are removed from the text before it is stored.
 - Every plugin that writes needs write access to the folder. The file is never readable by every user; for plugins under different accounts, use a shared group and umask `002`.
+
+### Report a run to GooseWatch
+
+```python
+from honksec_common.run_report import RunReport
+run = RunReport("demo", engine="rattle", settings=(
+    {"name": "DEMO_WINDOW_MIN", "label": "Minutes checked per run", "value": 15, "default": 15,
+     "minimum": 1, "maximum": 1440},
+    {"name": "DEMO_API_KEY", "label": "Key of the demo service", "value": key, "sensitive": True},
+))
+run.problem("one log could not be read")           # makes the run degraded
+push(events, {**metadata, **run.metadata()})
+run.record()                                       # after delivery, in the local health database
+```
+
+- When an exception ends the run, call `run.failed(exc, lambda metadata: push([], metadata))` and raise it again.
+- No method raises. A plugin should also keep working if this package is missing; see `_load_run_report()` in GooseEye.
+- The value of a sensitive setting stays in the plugin. Only whether it is configured is sent.
+- GooseWatch does not count a failed run as a heartbeat. Update GooseWatch before the plugins.
 
 ### Look something up
 

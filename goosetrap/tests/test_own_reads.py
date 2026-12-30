@@ -69,6 +69,7 @@ class OwnReads(unittest.TestCase):
                 classify_via_rattle=lambda cs: {c["id"]: (4, "CRITICAL", 1, "x", 1, True) for c in cs},
                 push_to_goosewatch=self.push),
             mock.patch.object(gt.subprocess, "run", side_effect=self.remote_shell),
+            mock.patch.dict(os.environ, {"HONKSEC_HEALTH_DB": str(base / "health.db")}),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
