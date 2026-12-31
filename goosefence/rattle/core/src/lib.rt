@@ -1,0 +1,222 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: goosefence-audit (HonkSec / GooseFence VLAN Rule Checker)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) decision core for
+//!   flows that a gateway reports between VLANs. The Python sensor parses
+//!   packets and matches addresses, protocols and ports. Everything that
+//!   decides whether a flow is allowed, how severe it is, whether it is an
+//!   alert and whether it may be learned is decided here. Pure logic: no
+//!   network, storage or enforcement (alert-only by construction).
+//!
+//!   Verdicts:
+//!     0 = OUT_OF_SCOPE        an endpoint is outside every declared VLAN
+//!     1 = SAME_VLAN           both endpoints are in the same VLAN
+//!     2 = ALLOWED             the policy allows the flow
+//!     3 = LIKELY_REPLY        no rule allows it, but it mirrors an allowed flow
+//!     4 = ALLOWED_NEW         allowed, but not in the frozen baseline
+//!     5 = BLOCKED_BY_DEFAULT  no rule matches and the default is deny
+//!     6 = DENY_VIOLATION      an explicit deny rule matches
+//!     7 = COULD_NOT_CHECK     the record lacks a field the policy needs
+//!   Severities: 0 INFO, 1 LOW, 2 MEDIUM, 3 HIGH, 4 CRITICAL.
+//!
+//!   Every function proves its exact result for every input (zero axioms).
+//!   All flags are bools, so no unexpected flag value exists inside the core;
+//!   src/main.rt refuses any row whose flags are not exactly 0 or 1. Verdict
+//!   arguments are u8, and codes above 7 are specified too.
+//!
+//!   Consequences of the exact specifications worth knowing:
+//!     - Only same-VLAN, out-of-scope or address-less records can avoid a
+//!       matching deny rule. Learning, a baseline, a matching allow rule, a
+//!       mirrored flow and an incomplete record cannot.
+//!     - Learning and the baseline never turn a blocked flow into an allowed
+//!       one, and they do not take part in the severity at all.
+//! ============================================================================
+
+#![total]
+
+pub const VERDICT_OUT_OF_SCOPE: u8 = 0;
+pub const VERDICT_SAME_VLAN: u8 = 1;
+pub const VERDICT_ALLOWED: u8 = 2;
+pub const VERDICT_LIKELY_REPLY: u8 = 3;
+pub const VERDICT_ALLOWED_NEW: u8 = 4;
+pub const VERDICT_BLOCKED_BY_DEFAULT: u8 = 5;
+pub const VERDICT_DENY_VIOLATION: u8 = 6;
+pub const VERDICT_COULD_NOT_CHECK: u8 = 7;
+
+pub const SEV_INFO: u8 = 0;
+pub const SEV_LOW: u8 = 1;
+pub const SEV_MEDIUM: u8 = 2;
+pub const SEV_HIGH: u8 = 3;
+pub const SEV_CRITICAL: u8 = 4;
+
+/// True iff a flow counts as new compared with the baseline: a baseline has
+/// been frozen, learning is off, and the baseline does not contain the flow.
+/// Without a frozen baseline there is nothing to compare with, so nothing is new.
+pub fn is_new_to_baseline(learning: bool, baseline_frozen: bool, in_baseline: bool) -> bool
+    ensures { result ≡ specs.is_new_to_baseline learning baseline_frozen in_baseline }
+{
+    if learning {
+        false
+    } else if baseline_frozen {
+        !in_baseline
+    } else {
+        false
+    }
+}
+
+/// True iff an unmatched flow is probably the reply half of an allowed flow.
+///
+/// Arguments:
+///   mirror_allow_match  the exact mirrored flow (addresses and ports swapped)
+///                       was seen in the same run and matches an allow rule
+///   mirror_deny_match   that mirrored flow also matches a deny rule
+///   sensitive_port      this flow's destination port is an admin port
+///   unprivileged_port   this flow's destination port is 1024 or higher
+///
+/// Clients pick unprivileged, non-admin source ports. A "reply" to any other
+/// port is more likely a connection opened from a well-known source port, so
+/// it does not count.
+pub fn is_likely_reply(
+    mirror_allow_match: bool,
+    mirror_deny_match: bool,
+    sensitive_port: bool,
+    unprivileged_port: bool,
+) -> bool
+    ensures { result ≡ specs.is_likely_reply mirror_allow_match mirror_deny_match sensitive_port unprivileged_port }
+{
+    if mirror_deny_match {
+        false
+    } else if sensitive_port {
+        false
+    } else if unprivileged_port {
+        mirror_allow_match
+    } else {
+        false
+    }
+}
+
+/// Classify one observed flow. The first matching rule wins:
+///   1. an address is missing                        -> COULD_NOT_CHECK
+///   2. an endpoint is in no declared VLAN           -> OUT_OF_SCOPE
+///   3. both endpoints are in one VLAN               -> SAME_VLAN
+///   4. a deny rule matches                          -> DENY_VIOLATION
+///   5. the protocol or port is missing              -> COULD_NOT_CHECK
+///   6. an allow rule matches, or the default allows -> ALLOWED, or ALLOWED_NEW
+///      when the frozen baseline does not contain the flow
+///   7. it is the likely reply to an allowed flow    -> LIKELY_REPLY
+///   8. otherwise                                    -> BLOCKED_BY_DEFAULT
+///
+/// Deny comes before the missing-field check because a deny rule only counts as
+/// matched when every field it names is present: the violation is then certain,
+/// whatever else is missing.
+pub fn classify_flow(
+    addresses_known: bool,
+    endpoints_mapped: bool,
+    same_vlan: bool,
+    service_known: bool,
+    deny_match: bool,
+    allow_match: bool,
+    default_deny: bool,
+    mirror_allow_match: bool,
+    mirror_deny_match: bool,
+    sensitive_port: bool,
+    unprivileged_port: bool,
+    learning: bool,
+    baseline_frozen: bool,
+    in_baseline: bool,
+) -> u8
+    ensures { result ≡ specs.classify_flow addresses_known endpoints_mapped same_vlan service_known deny_match allow_match default_deny mirror_allow_match mirror_deny_match sensitive_port unprivileged_port learning baseline_frozen in_baseline }
+    ensures bounded { result ≤ 7 }
+{
+    if !addresses_known {
+        VERDICT_COULD_NOT_CHECK
+    } else if !endpoints_mapped {
+        VERDICT_OUT_OF_SCOPE
+    } else if same_vlan {
+        VERDICT_SAME_VLAN
+    } else if deny_match {
+        VERDICT_DENY_VIOLATION
+    } else if !service_known {
+        VERDICT_COULD_NOT_CHECK
+    } else if allow_match || !default_deny {
+        if is_new_to_baseline(learning, baseline_frozen, in_baseline) {
+            VERDICT_ALLOWED_NEW
+        } else {
+            VERDICT_ALLOWED
+        }
+    } else if is_likely_reply(mirror_allow_match, mirror_deny_match, sensitive_port, unprivileged_port) {
+        VERDICT_LIKELY_REPLY
+    } else {
+        VERDICT_BLOCKED_BY_DEFAULT
+    }
+}
+
+/// Severity of a verdict:
+///   DENY_VIOLATION      CRITICAL from a restricted VLAN to an admin port, else HIGH
+///   BLOCKED_BY_DEFAULT  HIGH from a restricted VLAN or to an admin port, else MEDIUM
+///   ALLOWED_NEW         LOW
+///   COULD_NOT_CHECK     LOW (visible, because it may hide a violation)
+///   verdicts 0 to 3     INFO
+///   any other code      LOW, treated like COULD_NOT_CHECK
+pub fn evaluate_severity(verdict: u8, restricted_source: bool, sensitive_port: bool) -> u8
+    ensures { result ≡ specs.evaluate_severity verdict restricted_source sensitive_port }
+    ensures bounded { result ≤ 4 }
+{
+    if verdict == VERDICT_DENY_VIOLATION {
+        if restricted_source && sensitive_port {
+            SEV_CRITICAL
+        } else {
+            SEV_HIGH
+        }
+    } else if verdict == VERDICT_BLOCKED_BY_DEFAULT {
+        if restricted_source || sensitive_port {
+            SEV_HIGH
+        } else {
+            SEV_MEDIUM
+        }
+    } else if verdict <= VERDICT_LIKELY_REPLY {
+        SEV_INFO
+    } else {
+        SEV_LOW
+    }
+}
+
+/// True iff the verdict is reported as an event: ALLOWED_NEW and every higher
+/// code, including unknown codes, so that nothing unexpected is hidden.
+pub fn is_alert(verdict: u8) -> bool
+    ensures { result ≡ specs.is_alert verdict }
+{
+    verdict >= VERDICT_ALLOWED_NEW
+}
+
+/// True iff an alerting inter-VLAN flow is also absent from the frozen
+/// baseline. This is extra information next to the verdict, so a blocked flow
+/// keeps its own verdict and severity.
+pub fn deviates_from_baseline(
+    verdict: u8,
+    learning: bool,
+    baseline_frozen: bool,
+    in_baseline: bool,
+) -> bool
+    ensures { result ≡ specs.deviates_from_baseline verdict learning baseline_frozen in_baseline }
+{
+    if verdict == VERDICT_ALLOWED_NEW || verdict == VERDICT_BLOCKED_BY_DEFAULT || verdict == VERDICT_DENY_VIOLATION {
+        is_new_to_baseline(learning, baseline_frozen, in_baseline)
+    } else {
+        false
+    }
+}
+
+/// True iff learning mode may record the flow as a baseline candidate: only
+/// allowed flows and flows blocked by default. Explicit deny violations, likely
+/// replies and records that could not be checked are never learned.
+pub fn may_learn(verdict: u8, learning: bool) -> bool
+    ensures { result ≡ specs.may_learn verdict learning }
+{
+    if learning {
+        verdict == VERDICT_ALLOWED || verdict == VERDICT_ALLOWED_NEW || verdict == VERDICT_BLOCKED_BY_DEFAULT
+    } else {
+        false
+    }
+}

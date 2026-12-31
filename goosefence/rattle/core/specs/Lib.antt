@@ -1,0 +1,81 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: goosefence-audit (HonkSec / GooseFence VLAN Rule Checker)
+-- Purpose:
+--   Exact AnTT specifications for //core:goosefence_audit_core: one result for
+--   every input of every decision function.
+--   Verdicts: 0 out of scope, 1 same VLAN, 2 allowed, 3 likely reply,
+--   4 allowed but new, 5 blocked by default, 6 explicit deny violation,
+--   7 could not check. Severities: 0 INFO, 1 LOW, 2 MEDIUM, 3 HIGH, 4 CRITICAL.
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb, eqb
+from std.Bool use Bool, true, false, cond, ◌||◌
+
+-- New compared with the baseline: learning off, baseline frozen, flow not in it.
+abbrev pub is_new_to_baseline : Bool → Bool → Bool → Bool
+is_new_to_baseline learning baseline_frozen in_baseline =
+  cond learning
+    false
+    (cond baseline_frozen
+      (cond in_baseline false true)
+      false)
+
+-- Likely reply: the exact mirrored flow matches an allow rule and no deny rule,
+-- and this flow goes to an unprivileged port that is not an admin port.
+abbrev pub is_likely_reply : Bool → Bool → Bool → Bool → Bool
+is_likely_reply mirror_allow_match mirror_deny_match sensitive_port unprivileged_port =
+  cond mirror_deny_match
+    false
+    (cond sensitive_port
+      false
+      (cond unprivileged_port mirror_allow_match false))
+
+-- The verdict. First matching rule wins. The deny rule is tested before the
+-- missing service, the allow rule, the mirrored flow and the baseline, so none
+-- of those can hide a deny violation.
+abbrev pub classify_flow : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+classify_flow addresses_known endpoints_mapped same_vlan service_known deny_match allow_match default_deny mirror_allow_match mirror_deny_match sensitive_port unprivileged_port learning baseline_frozen in_baseline =
+  cond addresses_known
+    (cond endpoints_mapped
+      (cond same_vlan
+        1
+        (cond deny_match
+          6
+          (cond service_known
+            (cond (allow_match || cond default_deny false true)
+              (cond (is_new_to_baseline learning baseline_frozen in_baseline) 4 2)
+              (cond (is_likely_reply mirror_allow_match mirror_deny_match sensitive_port unprivileged_port)
+                3
+                5))
+            7)))
+      0)
+    7
+
+-- The severity. Codes 0 to 3 are INFO; 4, 7 and unknown codes are LOW.
+abbrev pub evaluate_severity : ℕ → Bool → Bool → ℕ
+evaluate_severity verdict restricted_source sensitive_port =
+  cond (eqb verdict 6)
+    (cond restricted_source (cond sensitive_port 4 3) 3)
+    (cond (eqb verdict 5)
+      (cond (restricted_source || sensitive_port) 3 2)
+      (cond (leb verdict 3) 0 1))
+
+-- Reported as an event: codes 4 and higher.
+abbrev pub is_alert : ℕ → Bool
+is_alert verdict = leb 4 verdict
+
+-- Alerting inter-VLAN verdicts (4, 5, 6) for a flow the baseline lacks.
+abbrev pub deviates_from_baseline : ℕ → Bool → Bool → Bool → Bool
+deviates_from_baseline verdict learning baseline_frozen in_baseline =
+  cond (eqb verdict 4 || (eqb verdict 5 || eqb verdict 6))
+    (is_new_to_baseline learning baseline_frozen in_baseline)
+    false
+
+-- Baseline candidates while learning: allowed (2, 4) or blocked by default (5).
+abbrev pub may_learn : ℕ → Bool → Bool
+may_learn verdict learning =
+  cond learning
+    (eqb verdict 2 || (eqb verdict 4 || eqb verdict 5))
+    false
