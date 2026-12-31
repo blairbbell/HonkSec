@@ -35,6 +35,23 @@ Environment variables read by the tools in this repository.
 - `CROWDSEC_CMD`: goosewatch/collector/goosewatch-collector.py
 - `DBUS_SESSION_BUS_ADDRESS`: flockwatch/sensor/flockwatch.py
 - `DB_PATH`: goosewatch/collector/goosewatch-collector.py
+- `FLIGHTSCHOOL_BUSY_HOOKS`: flightschool/slots.sh
+- `FLIGHTSCHOOL_CONFIG`: flightschool/slots.sh (all of them are explained in flightschool/config.example.env)
+- `FLIGHTSCHOOL_DISK_FLOOR_GB`: flightschool/slots.sh
+- `FLIGHTSCHOOL_HOOK_TIMEOUT_SEC`: flightschool/slots.sh
+- `FLIGHTSCHOOL_KEEP_RUNS`: flightschool/slots.sh
+- `FLIGHTSCHOOL_LOCK_FILE`: flightschool/slots.sh
+- `FLIGHTSCHOOL_MAX_LOAD`: flightschool/slots.sh
+- `FLIGHTSCHOOL_MAX_SLOTS`: flightschool/slots.sh
+- `FLIGHTSCHOOL_MEM_RESERVE_MB`: flightschool/slots.sh
+- `FLIGHTSCHOOL_POLL_SEC`: flightschool/slots.sh
+- `FLIGHTSCHOOL_RATTLE_BIN`: flightschool/tests/test_flightschool_core.py
+- `FLIGHTSCHOOL_RUN_MEMORY_MB`: flightschool/slots.sh
+- `FLIGHTSCHOOL_SCRATCH_DIR`: flightschool/slots.sh
+- `FLIGHTSCHOOL_SETTLE_SEC`: flightschool/slots.sh
+- `FLIGHTSCHOOL_SPACE_GUARD_PCT`: flightschool/slots.sh
+- `FLIGHTSCHOOL_STATE_DIR`: flightschool/slots.sh
+- `FLIGHTSCHOOL_UPS_HOOK`: flightschool/slots.sh
 - `FLIGHTSCHOOL_WORK`: flightschool/run_honksec_tests.py
 - `FLOCKWATCH_EVENTS_DB`: flockwatch/sensor/flockwatch.py
 - `FLOCKWATCH_GOOSEWATCH_URL`: flockwatch/sensor/flockwatch.py
@@ -271,6 +288,7 @@ Environment variables read by the tools in this repository.
 - `HONKSEC_DEDUP_VERDICTS_PATH`: honksec-dedup/sensor/honksec_dedup.py
 - `HONKSEC_DIR`: flightschool/run_honksec_tests.py
 - `HONKSEC_EVENTS_DB`: goosecage-gate/sensor/goosecage_trial.py, gooseeggs/sensor/honksec_registry.py, honksec-dedup/sensor/honksec_dedup.py
+- `HONKSEC_FLIGHTSCHOOL_RECORDS_DIR`: flightschool/slots.sh, honksec_common/flightschool_runs.py (used by CobraChicken, PelicanBrief, GooseSentinel and GooseSupply)
 - `HONKSEC_GIT_SERVICE_NAMES`: goosechain/sensor/goosechain.py, pelicanbrief/sensor/pelicanbrief.py
 - `HONKSEC_GUEST_VLANS`: gooseeggs/sensor/honksec_registry.py
 - `HONKSEC_HEALTH_DB`: honksec_common/sensor_health.py (used by GooseWatch, GooseEye, GooseTrap and FlockWatch)

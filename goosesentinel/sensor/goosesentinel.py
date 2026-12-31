@@ -69,6 +69,15 @@ from zoneinfo import ZoneInfo
 import hmac
 import http.client
 
+# Optional shared FlightSchool run recognizer (off unless HONKSEC_FLIGHTSCHOOL_RECORDS_DIR is set).
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _REPO_ROOT not in sys.path:
+    sys.path.append(_REPO_ROOT)
+try:
+    from honksec_common.flightschool_runs import drop_registered_containers as _drop_fs_containers
+except Exception:
+    _drop_fs_containers = None
+
 # ---------------------------------------------------------------------------
 # UniFi controller TLS certificate pinning
 # ---------------------------------------------------------------------------
@@ -731,6 +740,7 @@ def collect_server_snapshot() -> dict | None:
                         if m.get("RW") and src_p in SENSITIVE_RW_SOURCES:
                             rw_mounts.append(src_p)
                     containers[name] = {
+                        "container_id": str(obj.get("Id") or "").lower(),
                         "image": str(cfg.get("Image") or ""),
                         "privileged": bool(hc.get("Privileged")),
                         "caps": caps,
@@ -1256,6 +1266,27 @@ def diff_docker_layer(
                 })
 
 
+def skip_flightschool_containers(containers: dict) -> int:
+    """
+    Take registered FlightSchool test containers out of a fresh snapshot, so they
+    neither alert nor enter the baseline, and return how many there were.
+    They are recognized by the container ID in the runner's record, never by name
+    or label. A container with host-level access stays in even if it is registered:
+    FlightSchool never asks for that, so it is worth an alert.
+    """
+    if _drop_fs_containers is None:
+        return 0
+    harmless = {
+        name: info for name, info in containers.items()
+        if not (info.get("privileged") or info.get("pid_host") or info.get("net_host") or info.get("docker_sock"))
+    }
+    # The time now, not that of the start of this run: a test may have started in between.
+    names = _drop_fs_containers(harmless, int(time.time() * 1000))
+    for name in names:
+        del containers[name]
+    return len(names)
+
+
 def known_container_baseline(state: dict) -> dict:
     """
     Return the union of every Server container ever baselined (known_containers)
@@ -1348,6 +1379,7 @@ def main() -> int:
 
     local_snap = collect_local_snapshot()
     server_snap = collect_server_snapshot()
+    test_containers = skip_flightschool_containers(server_snap["containers"]) if server_snap is not None else 0
 
     # Query UniFi AUDIT events since last watermark (or last 24h on first run)
     default_since = now_ms - (24 * 3600 * 1000)
@@ -1492,6 +1524,7 @@ def main() -> int:
             else ("configured" if server_snap is not None else "unreachable")
         ),
         "server_containers_watched": len(server_ctrs),
+        "flightschool_containers_skipped": test_containers,
         "server_privileged_baseline": priv_ctrs,
         "unifi_audit_fetched": len(audit_items),
         "events_classified": len(ingest_events),

@@ -5,9 +5,15 @@ File: honksec_common/flightschool_runs.py
 Project: HonkSec — Registered FlightSchool Test-Run Recognition
 Purpose:
   Recognizes telemetry events belonging to an active, controller-registered
-  FlightSchool sandbox test run (such as mock docker binaries under /tmp or
-  synthetic registry.example.com lookups) WITHOUT using a blanket /tmp or
-  domain exclusion.
+  FlightSchool sandbox test run WITHOUT using a blanket /tmp or domain
+  exclusion. Several runs may be active at once; each has its own record.
+  Used by CobraChicken, PelicanBrief, GooseSentinel and GooseSupply.
+
+Records directory (written by flightschool/flightschool.sh):
+  <run_id>.json   One run: time window, slot, container name.
+  <run_id>.cid    The container ID, written by Docker itself (--cidfile).
+                  A record may carry the ID in "container_id" as well. If the
+                  two disagree, neither is used.
 
 Security & Threat Model:
   - Disabled by default unless a records directory is explicitly configured
@@ -15,6 +21,9 @@ Security & Threat Model:
   - Only trusts JSON registration records written by the FlightSchool host
     controller outside any test container. Self-claims inside untrusted event
     text, container labels, or command arguments NEVER match on their own.
+  - Anything that happened in a container matches by container ID only. A
+    container that merely has the name, labels or paths of a test does not
+    match, and neither does a process on the host.
   - Every record's time window is capped at MAX_WINDOW_SEC (2 hours) so a
     crashed or stale test run expires automatically.
   - Any missing directory, unreadable/malformed record, expired window, or
@@ -36,9 +45,14 @@ MAX_WINDOW_MS = MAX_WINDOW_SEC * 1000
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{5,79}$")
 CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+# Process sensors may report only the first part of the ID. Docker's own short form has 12 digits.
+SHORT_CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 DEFAULT_RECORDS_DIR = os.environ.get("HONKSEC_FLIGHTSCHOOL_RECORDS_DIR", "").strip()
+
+# Parsed records by file, so that callers that match many events do not parse every file each time.
+_CACHE: dict[str, tuple[tuple[int, ...], dict[str, Any] | None]] = {}
 
 
 def _parse_ts_ms(value: Any) -> int | None:
@@ -126,6 +140,35 @@ def _normalize_record(raw: Any) -> dict[str, Any] | None:
     }
 
 
+def _file_stamp(path: Path) -> tuple[int, int, int]:
+    """Identity, change time and size of a file; zeros if there is none."""
+    try:
+        st = path.stat()
+        return st.st_ino, st.st_mtime_ns, st.st_size
+    except OSError:
+        return 0, 0, 0
+
+
+def _read_record(path: Path) -> dict[str, Any] | None:
+    """Read one record and add the container ID from its --cidfile marker."""
+    try:
+        rec = _normalize_record(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return None
+    if rec is None or path.stem != rec["run_id"]:
+        # Without a marker of its own, a record stands alone.
+        return rec
+    try:
+        marker = path.with_suffix(".cid").read_text(encoding="utf-8").strip().lower()
+    except (OSError, ValueError):
+        return rec
+    if CONTAINER_ID_RE.match(marker) and rec["container_id"] in ("", marker):
+        rec["container_id"] = marker
+    elif marker:
+        rec["container_id"] = ""
+    return rec
+
+
 def load_registered_runs(records_dir: str | Path | None = None) -> list[dict[str, Any]]:
     """
     Load all valid FlightSchool registration JSON records from records_dir.
@@ -145,29 +188,21 @@ def load_registered_runs(records_dir: str | Path | None = None) -> list[dict[str
     for p in entries:
         if not p.is_file() or p.suffix.lower() != ".json":
             continue
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        rec = _normalize_record(data)
-        if rec is not None:
-            records.append(rec)
+        stamp = _file_stamp(p) + _file_stamp(p.with_suffix(".cid"))
+        cached = _CACHE.get(str(p))
+        if cached is None or cached[0] != stamp:
+            cached = (stamp, _read_record(p))
+            if len(_CACHE) > 4096:
+                _CACHE.clear()
+            _CACHE[str(p)] = cached
+        if cached[1] is not None:
+            records.append(cached[1])
     return records
 
 
-def _path_matches_registered(path_str: str, allowed_paths: list[str]) -> bool:
-    """Return True iff path_str equals or is strictly inside a registered mock path."""
-    if not path_str or not allowed_paths:
-        return False
-    norm = os.path.normpath(path_str.strip())
-    for allowed in allowed_paths:
-        a = os.path.normpath(allowed)
-        # Never allow a blanket /tmp or root directory exclusion.
-        if a in ("/", "/tmp", "/var/tmp", "/dev/shm"):
-            continue
-        if norm == a or norm.startswith(a + "/"):
-            return True
-    return False
+def _same_container(event_id: str, record_id: str) -> bool:
+    """True iff the event's container ID, possibly shortened by the sensor, is the registered one."""
+    return bool(record_id and SHORT_CONTAINER_ID_RE.match(event_id) and record_id.startswith(event_id))
 
 
 def match_registered_flightschool_run(
@@ -190,13 +225,16 @@ def match_registered_flightschool_run(
     Match rules (all required):
       1. ts_ms falls inside [record.started_ms, record.expires_ms].
       2. If both event and record carry image_digest, they must match exactly.
-      3. At least one registered identity matches:
-         - exact container_id (64-hex), OR
-         - exact container_name (flightschool-*), OR
-         - binary matches an explicitly registered allowed_mock_paths entry
-           (never a blanket /tmp exclusion), OR
-         - target_host / arguments / message references an explicitly registered
-           allowed_mock_hosts domain (e.g. registry.example.com).
+      3. Either
+         - the event's container_id is the registered one (sensors may shorten
+           it, but not below 12 digits), OR
+         - the event is about no process and no container at all, and its
+           target_host is exactly a registered allowed_mock_hosts entry
+           (e.g. a lookup of registry.example.com).
+
+    Names, paths, arguments and message text are never evidence: anybody can
+    choose them. container_name, arguments and message are accepted so that
+    callers can pass what they have, but they do not lead to a match.
     """
     if not isinstance(ts_ms, int) or ts_ms <= 0:
         return None
@@ -204,12 +242,10 @@ def match_registered_flightschool_run(
     if not recs:
         return None
 
-    ev_cname = (container_name or "").strip()
-    ev_cid = (container_id or "").strip().lower()
+    ev_cid = (container_id or "").strip().lower().removeprefix("docker://")
     ev_digest = (image_digest or "").strip().lower()
-    ev_bin = (binary or "").strip()
     ev_host = (target_host or "").strip().lower()
-    ev_text = f"{ev_host} {arguments or ''} {message or ''}".lower()
+    only_a_host = not (ev_cid or (binary or "").strip())
 
     for rec in recs:
         if not (rec["started_ms"] <= ts_ms <= rec["expires_ms"]):
@@ -217,23 +253,31 @@ def match_registered_flightschool_run(
         if rec["image_digest"] and ev_digest and rec["image_digest"] != ev_digest:
             continue
 
-        # 1. Exact container ID match
-        if rec["container_id"] and ev_cid and rec["container_id"] == ev_cid:
+        if _same_container(ev_cid, rec["container_id"]):
             return rec
-
-        # 2. Exact container name match (must be flightschool-* per _normalize_record)
-        if rec["container_name"] and ev_cname and rec["container_name"] == ev_cname:
-            if not rec["container_id"] or not ev_cid or rec["container_id"] == ev_cid:
-                return rec
-
-        # 3. Registered mock binary path (e.g. /tmp/flightschool-xyz/bin/docker)
-        if _path_matches_registered(ev_bin, rec["allowed_mock_paths"]):
+        if only_a_host and ev_host and ev_host in rec["allowed_mock_hosts"]:
             return rec
-
-        # 4. Registered synthetic test host (e.g. registry.example.com)
-        if rec["allowed_mock_hosts"]:
-            for host in rec["allowed_mock_hosts"]:
-                if ev_host == host or (host and host in ev_text):
-                    return rec
 
     return None
+
+
+def drop_registered_containers(
+    containers: dict[str, dict[str, Any]],
+    ts_ms: int,
+    records_dir: str | Path | None = None,
+) -> list[str]:
+    """
+    Remove the containers of registered, active test runs from a snapshot of
+    name -> details, and return their names. Details need the full container ID
+    in "container_id". Take the snapshot first and call this afterwards: a run
+    is registered before its container starts, so none can slip in between.
+    """
+    records = load_registered_runs(records_dir)
+    names = [
+        name for name, info in containers.items()
+        if match_registered_flightschool_run(
+            ts_ms=ts_ms, container_id=str(info.get("container_id") or ""), records=records)
+    ]
+    for name in names:
+        del containers[name]
+    return names

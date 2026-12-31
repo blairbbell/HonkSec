@@ -1,0 +1,17 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: flightschool-audit (HonkSec / FlightSchool Slot Admission)
+# Purpose:
+#   Bazel Bzlmod root module for flightschool-audit. Declares the local Rattle
+#   toolchain so the verified core (//core:flightschool_audit_core) and the CLI
+#   binary (//:flightschool-audit) build against a sibling Rattle checkout, as
+#   described in the root README ("Building the Rattle cores").
+# =============================================================================
+
+"""flightschool-audit: formally verified admission of extra test runs in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../../rattle/rattle",
+)

@@ -50,6 +50,10 @@ The default UniFi API key and TLS certificate pin paths moved from the former as
 
 GooseSupply owns reporting of plain new containers (with its image, digest, and registry checks). GooseSentinel does not emit `GOOSESENTINEL_UNEXPECTED_CONTAINER` for a new container without privilege flags. A new container with host-level privileges is still reported as `GOOSESENTINEL_NEW_PRIVILEGED_CONTAINER` (CRITICAL). A new container with other privilege flags (privileged mode, dangerous capabilities, sensitive RW mounts) is reported as `GOOSESENTINEL_CONTAINER_PRIV_DRIFT` ("New Container with Privilege Flags").
 
+## FlightSchool test containers
+
+With `HONKSEC_FLIGHTSCHOOL_RECORDS_DIR` set, containers of registered [FlightSchool](../flightschool/README.md#other-tools-on-the-same-host) runs do not alert and do not enter the baseline. They are recognized by container ID only. One with host-level access still alerts.
+
 ## Extra server persistence settings
 
 - `GOOSESENTINEL_SERVER_PERSISTENCE_FILES`: comma-separated extra files on the server to hash for persistence changes. Default: empty.

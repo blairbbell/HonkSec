@@ -1,0 +1,23 @@
+# =============================================================================
+# File: BUILD.bazel
+# Project: flightschool-audit (HonkSec / FlightSchool Slot Admission)
+# Purpose:
+#   Builds the flightschool-audit command line binary around the verified core.
+#   Build with: bazel build //:flightschool-audit
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "flightschool_audit",
+    o3 = True,
+    deps = [
+        "//core:flightschool_audit_core",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "flightschool-audit",
+    actual = ":flightschool_audit",
+)

@@ -31,6 +31,8 @@ Configuration (environment variables or CLI flags):
   GOOSESUPPLY_STATE_PATH         (default: ~/.local/share/goosesupply/state.json)
   GOOSESUPPLY_TRUSTED_REGISTRIES (comma-separated list of trusted registries)
   GOOSESUPPLY_UPDATE_WINDOW      (optional: 1/0 override for maintenance window)
+  HONKSEC_FLIGHTSCHOOL_RECORDS_DIR (optional: FlightSchool run records; containers of
+                                  registered test runs are then left out of the audit)
 ===============================================================================
 """
 
@@ -46,6 +48,15 @@ import time
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+# Optional shared FlightSchool run recognizer (off unless HONKSEC_FLIGHTSCHOOL_RECORDS_DIR is set).
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.append(_REPO_ROOT)
+try:
+    from honksec_common.flightschool_runs import drop_registered_containers as _drop_fs_containers
+except Exception:
+    _drop_fs_containers = None
 
 TOOL_ID = "goosesupply"
 DISPLAY_NAME = "GooseSupply"
@@ -269,6 +280,7 @@ def collect_container_snapshot(ssh_target: str) -> dict[str, dict[str, Any]] | N
 
         user_str = str(cfg.get("User") or "").strip()
         containers[name] = {
+            "container_id": str(obj.get("Id") or "").lower(),
             "image_ref": image_ref,
             "image_id": image_id,
             "repo_digest": repo_digests_by_id.get(image_id, ""),
@@ -618,6 +630,12 @@ def main() -> int:
     curr_containers = collect_container_snapshot(args.docker_ssh)
     if curr_containers is None:
         return 1
+    # Containers of registered FlightSchool runs come and go. They are recognized by the container ID
+    # in the runner's record, never by name or label. The time is read again because a test may have
+    # started since now_ms.
+    test_containers = (
+        _drop_fs_containers(curr_containers, int(time.time() * 1000)) if _drop_fs_containers is not None else []
+    )
 
     first_run = len(prev_containers) == 0
     update_win = is_known_update_window()
@@ -676,6 +694,7 @@ def main() -> int:
         "containers_total": total,
         "containers_running": running,
         "containers_stopped": total - running,
+        "flightschool_containers_skipped": len(test_containers),
         "unpinned_latest_count": unpinned_cnt,
         "registries_count": len({c["registry"] for c in curr_containers.values()}),
         "first_run": first_run,

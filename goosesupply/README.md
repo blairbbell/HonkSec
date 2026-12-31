@@ -43,6 +43,10 @@ python3 ../sensor/goosesupply.py \
   --rattle-bin ./bazel-bin/goosesupply_audit
 ```
 
+## FlightSchool test containers
+
+With `HONKSEC_FLIGHTSCHOOL_RECORDS_DIR` set, containers of registered [FlightSchool](../flightschool/README.md#other-tools-on-the-same-host) runs are left out of the audit and the baseline. They are recognized by container ID only.
+
 ## Phase 1: Single Owner for New Containers
 
 GooseSupply is the single owner of plain new-container reporting (image, digest, and registry checks). GooseSentinel reports a new container only when it carries privilege flags.

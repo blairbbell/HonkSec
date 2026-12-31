@@ -200,4 +200,4 @@ MIT. See [LICENSE](LICENSE).
 - Exports a compact weekly Greenbone (GVM/OpenVAS) LAN vulnerability snapshot (`latest-vulns.json`) so **GooseChain**, **BirdBrain**, **PelicanBrief**, and **GooseWatch** can leverage CVE and open-port intelligence all week while Greenbone stays powered off.
 
 ### FlightSchool Ephemeral Test Sandbox (`flightschool/`)
-- Builds a small `python:3.12-slim` image and runs the HonkSec test suite inside an ephemeral `--rm --network none` container with the checkout mounted read-only. Fixtures are synthetic and use only RFC 5737 documentation addresses. See [flightschool/README.md](flightschool/README.md).
+- Builds a small `python:3.12-slim` image and runs the HonkSec test suite inside an ephemeral `--rm --network none` container with the checkout mounted read-only. Fixtures are synthetic and use only RFC 5737 documentation addresses. Up to three tests run at once when the host has room; the others wait in line. See [flightschool/README.md](flightschool/README.md).
