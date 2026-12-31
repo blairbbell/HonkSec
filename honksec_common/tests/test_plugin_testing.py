@@ -107,6 +107,15 @@ class Capturing(unittest.TestCase):
         after = (urllib.request.urlopen, subprocess.Popen, os.system, socket.socket.connect, socket.create_connection)
         self.assertEqual(before, after)
 
+    def test_feeds_can_be_read_inside_capture_with_a_scorer_installed(self) -> None:
+        """An installed scorer is not started, and the setting is back afterwards."""
+        with mock.patch.dict(os.environ, GOOSEWATCH_RATTLE_BIN=sys.executable):
+            with GooseWatch() as gw, Capture(reply=gw.ingest) as sent:
+                post(build_heartbeat())
+                self.assertEqual(gw.feeds()["demo"]["health_state"], "ONLINE")
+            self.assertEqual(sent.blocked, [])
+            self.assertEqual(os.environ["GOOSEWATCH_RATTLE_BIN"], sys.executable)
+
     def test_captured_payload_can_go_into_goosewatch(self) -> None:
         with GooseWatch() as gw, Capture(reply=gw.ingest) as sent:
             reply = post(load_fixture("event_batch"))

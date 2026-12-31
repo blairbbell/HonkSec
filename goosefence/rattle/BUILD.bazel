@@ -1,0 +1,23 @@
+# =============================================================================
+# File: BUILD.bazel
+# Project: goosefence-audit (HonkSec / GooseFence VLAN Rule Checker)
+# Purpose:
+#   Builds the goosefence-audit command line binary around the verified core.
+#   Build with: bazel build //:goosefence-audit
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "goosefence_audit",
+    o3 = True,
+    deps = [
+        "//core:goosefence_audit_core",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "goosefence-audit",
+    actual = ":goosefence_audit",
+)

@@ -139,6 +139,14 @@ Environment variables read by the tools in this repository.
 - `GOOSEEYE_STATE_PATH`: gooseeye/sensor/gooseeye.py
 - `GOOSEEYE_TZ`: gooseeye/sensor/gooseeye.py
 - `GOOSEEYE_WINDOW_MIN`: gooseeye/sensor/gooseeye.py
+- `GOOSEFENCE_BIND`: goosefence/sensor/goosefence.py
+- `GOOSEFENCE_DATA_DIR`: goosefence/sensor/goosefence.py
+- `GOOSEFENCE_MAX_FLOWS`: goosefence/sensor/goosefence.py
+- `GOOSEFENCE_POLICY`: goosefence/sensor/goosefence.py
+- `GOOSEFENCE_PORT`: goosefence/sensor/goosefence.py
+- `GOOSEFENCE_RATTLE_BIN`: goosefence/sensor/goosefence.py, goosefence/tests/harness.py, goosefence/tests/test_goosefence_core.py
+- `GOOSEFENCE_RATTLE_TIMEOUT_SEC`: goosefence/sensor/goosefence.py
+- `GOOSEFENCE_SENSITIVE_PORTS`: goosefence/sensor/goosefence.py
 - `GOOSEINTEL_ABUSEIPDB_KEY`: gooseintel/sensor/gooseintel_osint.py
 - `GOOSEINTEL_ABUSEIPDB_MAX_LOOKUPS`: gooseintel/sensor/gooseintel_osint.py
 - `GOOSEINTEL_DB_PATH`: gooseintel/sensor/gooseintel.py

@@ -68,6 +68,27 @@ READ_ATTEMPTS = 3
 # How long after its last run a sensor still counts as online. These match the
 # GooseWatch dashboard (handle_feeds in goosewatch-web.py); a unit test compares them.
 DEFAULT_FRESH_MS = 15 * MINUTE_MS
+
+
+def _load_future_skew_ms() -> int:
+    """
+    Return honksec_common.clock_skew.FUTURE_SKEW_MS, the shared limit for how far
+    a timestamp may be in the future and still be trusted (the same 60 seconds
+    GooseWatch's Rattle core allows). Falls back to 60000 when the shared package
+    is not installed next to this script, so the check still applies.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    for root in (here, os.path.dirname(here), os.path.dirname(os.path.dirname(here))):
+        if os.path.isdir(os.path.join(root, "honksec_common")) and root not in sys.path:
+            sys.path.append(root)
+    try:
+        from honksec_common.clock_skew import FUTURE_SKEW_MS
+        return int(FUTURE_SKEW_MS)
+    except Exception:
+        return 60_000
+
+
+FUTURE_SKEW_MS = _load_future_skew_ms()
 FRESH_MS = {
     "pelicanbrief": 26 * HOUR_MS,
     "birdbrain": 45 * MINUTE_MS,
@@ -203,6 +224,11 @@ def read_sensors(conn: sqlite3.Connection, now_ms: int, ignore: set[str]) -> dic
             continue
         last_run = iso_utc(heartbeat)
         online = last_run is not None and now_ms - heartbeat <= FRESH_MS.get(tool_id, DEFAULT_FRESH_MS)
+        # A heartbeat more than FUTURE_SKEW_MS ahead of now cannot be trusted:
+        # its age is unknown, so the sensor is not reported online. Up to that
+        # much clock skew is allowed, as in GooseWatch's Rattle plugin health.
+        if online and heartbeat - now_ms > FUTURE_SKEW_MS:
+            online = False
         tools[tool_id] = {"status": "online" if online else "stale", "last_run": last_run}
     return summarize_sensors(tools)
 

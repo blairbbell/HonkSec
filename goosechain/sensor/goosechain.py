@@ -890,6 +890,177 @@ def _popcount(mask: int) -> int:
     return bin(mask & 0xFF).count("1")
 
 
+# Classification codes mirroring goosechain/rattle/core/src/lib.rt (CLASS_*).
+CLASS_TO_CODE = {
+    "isolated_noise": 0,
+    "correlated_warning": 1,
+    "high_risk_vuln_target": 2,
+    "multi_stage_suspect": 3,
+    "kill_chain_active": 4,
+}
+
+# Linkage policy codes mirroring goosechain/rattle/core/src/lib.rt (LINKAGE_*).
+LINKAGE_CODE_TO_LABEL = {
+    0: "not_critical",
+    1: "linked",
+    2: "unknown_kept_critical",
+    3: "non_shape_critical_kept",
+    4: "unlinked_downgraded_to_high",
+}
+
+# Emission decision codes mirroring goosechain/rattle/core/src/lib.rt (EMIT_*).
+EMIT_CODE_TO_LABEL = {
+    0: "suppressed",
+    1: "unchanged",
+    2: "quiet_downgrade",
+    3: "emit",
+}
+
+
+def _run_local_policy_rattle(lines: list[str]) -> list[list[str]] | None:
+    """
+    Invoke a local compiled goosechain-audit binary in --policy mode when
+    GOOSECHAIN_LOCAL_RATTLE_BIN is configured. Returns None when unavailable
+    or when an older binary without --policy is present, so callers fall back
+    cleanly to the exact-parity Python implementation.
+    """
+    local_bin = os.environ.get("GOOSECHAIN_LOCAL_RATTLE_BIN", LOCAL_RATTLE_BIN).strip()
+    if not local_bin or not os.path.isfile(local_bin) or not os.access(local_bin, os.X_OK):
+        return None
+    try:
+        proc = subprocess.run(
+            [local_bin, "--policy"],
+            input="\n".join(lines) + "\n",
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    rows = [ln.split("\t") for ln in proc.stdout.splitlines() if ln.strip()]
+    return rows if len(rows) == len(lines) else None
+
+
+def _is_critical_tactic_shape_py(mask: int) -> bool:
+    """Pure-Python fallback for is_critical_tactic_shape in exact parity with Rattle."""
+    m = mask & 0xFF
+    phases = _popcount(m)
+    cred = bool(m & PHASE_BITS["credential_access"])
+    persist = bool(m & PHASE_BITS["persistence_priv_esc"])
+    c2 = bool(m & PHASE_BITS["c2_beacon"])
+    exfil = bool(m & PHASE_BITS["exfiltration"])
+    return phases >= 3 or (cred and phases >= 2) or (persist and (c2 or exfil))
+
+
+def _cluster_is_critical_py(mask: int, item_count: int, has_strong: bool) -> bool:
+    """Pure-Python fallback for cluster_is_critical in exact parity with Rattle."""
+    if item_count < 2 or not has_strong:
+        return False
+    return _is_critical_tactic_shape_py(mask)
+
+
+def _evaluate_linkage_policy_py(
+    severity_code: int,
+    linked_critical: bool,
+    linkage_known: bool,
+    full_mask: int,
+    distinct_tools: int,
+) -> int:
+    """Pure-Python fallback for evaluate_linkage_policy in exact parity with Rattle."""
+    if severity_code != 4:
+        return 0
+    if linked_critical:
+        return 1
+    if not linkage_known:
+        return 2
+    shape_critical = distinct_tools >= 2 and _is_critical_tactic_shape_py(full_mask)
+    if not shape_critical:
+        return 3
+    return 4
+
+
+def _evaluate_emission_decision_py(
+    cur_sev: int,
+    cur_mask: int,
+    cur_class: int,
+    has_prev: bool,
+    prev_sev: int,
+    prev_mask: int,
+    prev_class: int,
+    prev_has_mask: bool,
+    ids_known_and_subset: bool,
+) -> int:
+    """Pure-Python fallback for evaluate_emission_decision in exact parity with Rattle."""
+    if cur_sev < 2:
+        return 0
+    if not has_prev:
+        return 3
+    unchanged = (
+        prev_has_mask
+        and (cur_mask & 0xFF) == (prev_mask & 0xFF)
+        and cur_sev == prev_sev
+        and cur_class == prev_class
+    )
+    if unchanged:
+        return 1
+    no_new_tactics = prev_has_mask and (((cur_mask & 0xFF) & (~(prev_mask & 0xFF) & 0xFF)) == 0)
+    if cur_sev <= prev_sev and no_new_tactics and ids_known_and_subset:
+        return 2
+    return 3
+
+
+def evaluate_emission_decision(
+    v: dict[str, Any],
+    prev: Any,
+    rec: dict[str, Any] | None,
+) -> str:
+    """
+    Decide emission action ('suppressed' | 'unchanged' | 'quiet_downgrade' | 'emit')
+    using the formally verified Rattle core (goosechain-audit --policy) when
+    available, with exact-parity Python fallback.
+    """
+    cur_sev = SEV_TO_RISK_CODE.get(str(v.get("severity") or "").upper(), 0)
+    cur_mask = int(v.get("phase_mask") or 0) & 0xFF
+    cur_cls = CLASS_TO_CODE.get(str(v.get("classification") or ""), 0)
+
+    has_prev = isinstance(prev, dict)
+    prev_sev = SEV_TO_RISK_CODE.get(str(prev.get("severity") or "").upper(), 0) if has_prev else 0
+    prev_has_mask = False
+    prev_mask = 0
+    if has_prev and prev.get("phase_mask") is not None:
+        try:
+            prev_mask = int(prev["phase_mask"]) & 0xFF
+            prev_has_mask = True
+        except (TypeError, ValueError):
+            prev_has_mask = False
+    prev_cls = CLASS_TO_CODE.get(str(prev.get("classification") or ""), 0) if has_prev else 0
+
+    ids_known_and_subset = False
+    if has_prev and isinstance(rec, dict):
+        stored_ids = prev.get("tactic_event_ids")
+        if isinstance(stored_ids, list) and all(isinstance(x, str) for x in stored_ids):
+            current_ids = tactic_event_ids(rec)
+            if current_ids is not None:
+                known = set(stored_ids)
+                ids_known_and_subset = all(eid in known for eid in current_ids)
+
+    rattle_rows = _run_local_policy_rattle([
+        f"emit\t0\t{cur_sev}\t{cur_mask}\t{cur_cls}\t{1 if has_prev else 0}\t"
+        f"{prev_sev}\t{prev_mask}\t{prev_cls}\t{1 if prev_has_mask else 0}\t"
+        f"{1 if ids_known_and_subset else 0}"
+    ])
+    if rattle_rows and len(rattle_rows[0]) == 4:
+        return EMIT_CODE_TO_LABEL.get(int(rattle_rows[0][2]), "emit")
+    code = _evaluate_emission_decision_py(
+        cur_sev, cur_mask, cur_cls, has_prev, prev_sev, prev_mask, prev_cls,
+        prev_has_mask, ids_known_and_subset,
+    )
+    return EMIT_CODE_TO_LABEL[code]
+
+
 def cluster_is_critical(mask: int, items: list[dict[str, Any]]) -> bool:
     """
     Mirror of the verified core's tactic-shape rules for CRITICAL, applied to
@@ -897,16 +1068,14 @@ def cluster_is_critical(mask: int, items: list[dict[str, Any]]) -> bool:
     or persistence/priv-esc plus C2 or exfiltration. Also needs 2+ events and
     at least one strong (HIGH+) event that is not routine.
     """
-    if len(items) < 2:
-        return False
-    if not any(_is_strong(it) for it in items):
-        return False
-    phases = _popcount(mask)
-    cred = bool(mask & PHASE_BITS["credential_access"])
-    persist = bool(mask & PHASE_BITS["persistence_priv_esc"])
-    c2 = bool(mask & PHASE_BITS["c2_beacon"])
-    exfil = bool(mask & PHASE_BITS["exfiltration"])
-    return phases >= 3 or (cred and phases >= 2) or (persist and (c2 or exfil))
+    item_count = min(65535, len(items))
+    has_strong = any(_is_strong(it) for it in items)
+    rattle_rows = _run_local_policy_rattle([
+        f"cluster\t0\t{mask & 0xFF}\t{item_count}\t{1 if has_strong else 0}"
+    ])
+    if rattle_rows and len(rattle_rows[0]) == 3:
+        return rattle_rows[0][2] == "1"
+    return _cluster_is_critical_py(mask, item_count, has_strong)
 
 
 def apply_linkage_policy(
@@ -942,38 +1111,29 @@ def apply_linkage_policy(
             linked_critical = linked_critical or ok
             details.append({"events": len(items), "mask": mask, "critical": ok})
         rec["linkage_clusters"] = details
-        if linked_critical:
-            v["linkage"] = "linked"
-            continue
-        if not known:
-            v["linkage"] = "unknown_kept_critical"
-            rec["linkage_note"] = "Linkage data missing; CRITICAL kept"
-            continue
-        # Was the core CRITICAL only because of the tactic shape? Other core
-        # reasons (backup degraded, vulnerability exposure) keep CRITICAL.
         full_mask = 0
         for p in PHASE_ORDER:
             if rec.get(p):
                 full_mask |= PHASE_BITS[p]
-        tools = len(rec.get("tools") or [])
-        shape_critical = tools >= 2 and (
-            _popcount(full_mask) >= 3
-            or (bool(full_mask & PHASE_BITS["credential_access"]) and _popcount(full_mask) >= 2)
-            or (
-                bool(full_mask & PHASE_BITS["persistence_priv_esc"])
-                and bool(full_mask & (PHASE_BITS["c2_beacon"] | PHASE_BITS["exfiltration"]))
+        tools = min(255, len(rec.get("tools") or []))
+        sev_code = SEV_TO_RISK_CODE.get(str(v.get("severity") or "").upper(), 0)
+        rattle_rows = _run_local_policy_rattle([
+            f"linkage\t0\t{sev_code}\t{1 if linked_critical else 0}\t{1 if known else 0}\t{full_mask & 0xFF}\t{tools}"
+        ])
+        if rattle_rows and len(rattle_rows[0]) == 4:
+            disp_code = int(rattle_rows[0][2])
+        else:
+            disp_code = _evaluate_linkage_policy_py(sev_code, linked_critical, known, full_mask, tools)
+        v["linkage"] = LINKAGE_CODE_TO_LABEL.get(disp_code, "not_critical")
+        if disp_code == 2:
+            rec["linkage_note"] = "Linkage data missing; CRITICAL kept"
+        elif disp_code == 4:
+            v["severity"] = "HIGH"
+            v["classification"] = "multi_stage_suspect"
+            rec["linkage_note"] = "Lowered from CRITICAL: tactics not linked (>%d min apart, no shared container/process)" % (
+                LINK_WINDOW_MS // 60000
             )
-        )
-        if not shape_critical:
-            v["linkage"] = "non_shape_critical_kept"
-            continue
-        v["severity"] = "HIGH"
-        v["classification"] = "multi_stage_suspect"
-        v["linkage"] = "unlinked_downgraded_to_high"
-        rec["linkage_note"] = "Lowered from CRITICAL: tactics not linked (>%d min apart, no shared container/process)" % (
-            LINK_WINDOW_MS // 60000
-        )
-        v["recommended_action"] = "investigate_unlinked_multi_tactic_activity"
+            v["recommended_action"] = "investigate_unlinked_multi_tactic_activity"
     return verdicts
 
 
@@ -1905,7 +2065,9 @@ def main() -> int:
             elif disp == "boosted_drift":
                 boosted_drift += 1
 
-            if sev not in EMIT_SEVERITIES:
+            prev = prev_entities.get(ent)
+            emit_action = evaluate_emission_decision(v, prev, entities.get(ent))
+            if emit_action == "suppressed":
                 suppressed_noise += 1
                 continue
 
@@ -1914,25 +2076,8 @@ def main() -> int:
                 "severity": sev,
                 "classification": v["classification"],
             }
-            prev = prev_entities.get(ent)
-            unchanged = (
-                isinstance(prev, dict)
-                and prev.get("phase_mask") == sig["phase_mask"]
-                and prev.get("severity") == sig["severity"]
-                and prev.get("classification") == sig["classification"]
-            )
-            # A verdict that changed without getting higher than the stored one
-            # (an earlier CRITICAL that is now HIGH, or a HIGH that lost a tactic
-            # because old rows left the window) is not a new incident. It is
-            # recorded quietly ONLY if no tactic was added and no new
-            # tactic-setting, non-routine event arrived (see
-            # downgrade_can_stay_quiet); otherwise it is emitted.
-            downgraded = (
-                isinstance(prev, dict)
-                and not unchanged
-                and SEVERITY_RANK.get(str(sev), 0) <= SEVERITY_RANK.get(str(prev.get("severity")), 0)
-                and downgrade_can_stay_quiet(prev, v, entities.get(ent))
-            )
+            unchanged = emit_action == "unchanged"
+            downgraded = emit_action == "quiet_downgrade"
             cur_ids = tactic_event_ids(entities.get(ent))
             if unchanged:
                 dedup_skipped += 1

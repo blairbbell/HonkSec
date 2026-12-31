@@ -5,12 +5,15 @@
 --   AnTT formal mathematical specifications for //core:birdbrain_audit_core.
 --   Specifies the anti-poisoning suppression gate (suppress_eligible),
 --   learning-mode predicate, and alertable-anomaly predicate discharged at
---   compile time with zero axioms.
+--   compile time with zero axioms. Also specifies the exact results of the
+--   clamped score addition, the host classifier and the severity mapper, so
+--   those three functions are pinned to one result per input instead of only
+--   an upper bound (issue #32).
 -- =============================================================================
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌+◌, min
 from native.Bool use leb, eqb
-from std.Bool use Bool, true, false, cond
+from std.Bool use Bool, true, false, cond, ◌||◌
 
 -- Anti-poisoning suppression gate:
 -- A host is eligible to down-weight/suppress downstream sensor alerts ONLY when:
@@ -59,3 +62,57 @@ admin_probe_alert baseline_frozen familiar history_ready already_alerted new_adm
         false)
       false)
     false
+
+-- =============================================================================
+-- Exact scoring specifications (issue #32)
+-- -----------------------------------------------------------------------------
+-- These mirror the branch order of the Rattle code exactly, so the verifier
+-- checks the value each function returns, not just that it stays in range.
+-- =============================================================================
+
+-- Clamped score addition:
+-- cur + delta, capped at 100. min is the smaller of its two arguments, and
+-- ℕ addition never wraps, so this is exactly what add_score_clamped computes:
+-- 100 when cur is already 100 or more, 100 when adding delta would reach or
+-- pass 100, and cur + delta otherwise.
+abbrev pub add_score_clamped : ℕ → ℕ → ℕ
+add_score_clamped cur delta = min 100 (cur + delta)
+
+-- Host classification (0=LEARNING, 1=NOMINAL, 2=MINOR_DRIFT,
+-- 3=BEHAVIORAL_ANOMALY, 4=SEVERE_DEVIATION). First matching rule wins:
+--   1. still learning (see in_learning_mode)                  -> 0 LEARNING
+--   2. deviation score >= 70 OR >= 2 sensitive port probes   -> 4 SEVERE_DEVIATION
+--   3. deviation score >= 45 OR >= 1 sensitive port probe    -> 3 BEHAVIORAL_ANOMALY
+--   4. deviation score >= 15                                 -> 2 MINOR_DRIFT
+--   5. otherwise                                             -> 1 NOMINAL
+abbrev pub classify_host : ℕ → ℕ → ℕ → ℕ → ℕ
+classify_host days_observed baseline_frozen sensitive_port_probes deviation_score =
+  cond (in_learning_mode days_observed baseline_frozen sensitive_port_probes)
+    0
+    (cond (leb 70 deviation_score || leb 2 sensitive_port_probes)
+      4
+      (cond (leb 45 deviation_score || leb 1 sensitive_port_probes)
+        3
+        (cond (leb 15 deviation_score)
+          2
+          1)))
+
+-- Severity mapping (0=INFO, 1=LOW, 2=MEDIUM, 3=HIGH, 4=CRITICAL), by the
+-- classification code. First matching rule wins:
+--   classification == 4 (SEVERE_DEVIATION):
+--       >= 2 sensitive port probes OR deviation score >= 85  -> 4 CRITICAL
+--       otherwise                                            -> 3 HIGH
+--   classification == 3 (BEHAVIORAL_ANOMALY):
+--       deviation score >= 60 OR >= 1 sensitive port probe   -> 3 HIGH
+--       otherwise                                            -> 2 MEDIUM
+--   classification == 2 (MINOR_DRIFT)                        -> 1 LOW
+--   anything else (LEARNING 0, NOMINAL 1, or any other code) -> 0 INFO
+abbrev pub evaluate_severity : ℕ → ℕ → ℕ → ℕ
+evaluate_severity classification deviation_score sensitive_port_probes =
+  cond (eqb classification 4)
+    (cond (leb 2 sensitive_port_probes || leb 85 deviation_score) 4 3)
+    (cond (eqb classification 3)
+      (cond (leb 60 deviation_score || leb 1 sensitive_port_probes) 3 2)
+      (cond (eqb classification 2)
+        1
+        0))

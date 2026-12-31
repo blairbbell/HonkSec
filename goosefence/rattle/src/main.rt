@@ -1,0 +1,134 @@
+#![dialect(Rust)]
+
+//! ============================================================================
+//! File: src/main.rt
+//! Project: goosefence-audit (HonkSec / GooseFence VLAN Rule Checker)
+//! Purpose:
+//!   CLI wrapper around //core:goosefence_audit_core. Reads TSV rows on stdin,
+//!   each with a key and 15 flags that are exactly 0 or 1:
+//!      0: key                 (string, echoed back)
+//!      1: addresses_known     2: endpoints_mapped    3: same_vlan
+//!      4: service_known       5: deny_match          6: allow_match
+//!      7: default_deny        8: mirror_allow_match  9: mirror_deny_match
+//!     10: restricted_source  11: sensitive_port     12: unprivileged_port
+//!     13: learning           14: baseline_frozen    15: in_baseline
+//!   Emits one JSON object per row on stdout:
+//!     {"key":...,"verdict":0..7,"verdict_name":...,"severity":0..4,
+//!      "alert":bool,"deviates":bool,"learn":bool}
+//!   Unlike older HonkSec wrappers, a malformed row is an error and not
+//!   skipped: a skipped row would be a flow that nobody checked. The program
+//!   then stops with exit status 2. No files, no network.
+//! ============================================================================
+
+use std::env;
+use std::io::{self, BufRead, Write};
+use std::process;
+
+const VERSION: &str = "1.0.0";
+const FLAGS: usize = 15;
+
+/// Escape a string for use inside a JSON string literal.
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Name of a verdict code.
+fn verdict_name(v: u8) -> &'static str {
+    match v {
+        0 => "OUT_OF_SCOPE",
+        1 => "SAME_VLAN",
+        2 => "ALLOWED",
+        3 => "LIKELY_REPLY",
+        4 => "ALLOWED_NEW",
+        5 => "BLOCKED_BY_DEFAULT",
+        6 => "DENY_VIOLATION",
+        _ => "COULD_NOT_CHECK",
+    }
+}
+
+/// Report an unusable input line and stop with a nonzero exit status.
+fn refuse(line_no: usize, why: &str) -> ! {
+    eprintln!("goosefence-audit: line {}: {}", line_no, why);
+    process::exit(2);
+}
+
+/// Read rows, ask the verified core about each one, and print the results.
+fn main() {
+    for arg in env::args().skip(1) {
+        if arg == "--version" || arg == "-V" {
+            println!("goosefence-audit {}", VERSION);
+            process::exit(0);
+        }
+        if arg == "--help" || arg == "-h" {
+            println!("goosefence-audit {}: formally verified inter-VLAN flow verdicts (TSV on stdin)", VERSION);
+            process::exit(0);
+        }
+        eprintln!("goosefence-audit: unknown argument");
+        process::exit(2);
+    }
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut line_no: usize = 0;
+
+    for line_res in stdin.lock().lines() {
+        line_no += 1;
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => refuse(line_no, "not readable as UTF-8 text"),
+        };
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() != FLAGS + 1 {
+            refuse(line_no, "expected a key and 15 flags");
+        }
+        if cols[0].is_empty() {
+            refuse(line_no, "empty key");
+        }
+        let mut f = [false; FLAGS];
+        for i in 0..FLAGS {
+            f[i] = match cols[i + 1] {
+                "0" => false,
+                "1" => true,
+                _ => refuse(line_no, "flags must be exactly 0 or 1"),
+            };
+        }
+        let (restricted, sensitive) = (f[9], f[10]);
+        let (learning, frozen, known) = (f[12], f[13], f[14]);
+
+        let v = goosefence_audit_core::classify_flow(
+            f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], sensitive, f[11], learning, frozen, known,
+        );
+        let sev = goosefence_audit_core::evaluate_severity(v, restricted, sensitive);
+        let alert = goosefence_audit_core::is_alert(v);
+        let deviates = goosefence_audit_core::deviates_from_baseline(v, learning, frozen, known);
+        let learn = goosefence_audit_core::may_learn(v, learning);
+
+        let written = writeln!(
+            out,
+            "{{\"key\":\"{}\",\"verdict\":{},\"verdict_name\":\"{}\",\"severity\":{},\"alert\":{},\"deviates\":{},\"learn\":{}}}",
+            json_escape(cols[0]),
+            v,
+            verdict_name(v),
+            sev,
+            alert,
+            deviates,
+            learn
+        );
+        if written.is_err() {
+            process::exit(3);
+        }
+    }
+    if out.flush().is_err() {
+        process::exit(3);
+    }
+}

@@ -20,6 +20,7 @@ bazel build //:birdbrain-audit
 
 - `core/src/lib.rt`: `#![total]` bounded drift scorer (`0..=100`), 5-state classifier (`LEARNING`, `NOMINAL`, `MINOR_DRIFT`, `BEHAVIORAL_ANOMALY`, `SEVERE_DEVIATION`), severity mapper, and anti-poisoning suppression gate.
 - `core/specs/Lib.antt` & `core/proofs/Lib.antt`: AnTT formal specifications discharged with zero axioms and zero `sorry`.
+- `add_score_clamped`, `classify_host` and `evaluate_severity` are proved exact against `specs.add_score_clamped`, `specs.classify_host` and `specs.evaluate_severity` (issue #32), so a wrong implementation such as one that always returns 0 no longer verifies. Their earlier range bounds (`result ≤ 100`, `result ≤ 4`) are kept as extra `bounded` clauses. `tests/test_birdbrain_exact_specs.py` fails if any of these exact postconditions is removed.
 
 ## GooseWatch API Endpoints
 
@@ -81,6 +82,7 @@ BB_RATTLE_BIN=/path/to/birdbrain-audit python3 birdbrain/tests/test_birdbrain_fa
 BB_RATTLE_BIN=/path/to/birdbrain-audit python3 birdbrain/tests/test_birdbrain_admin_probe.py
 python3 henhouse/tests/test_henhouse_false_alarms.py
 python3 birdbrain/tests/test_birdbrain_verdict_frozen.py
+python3 birdbrain/tests/test_birdbrain_exact_specs.py   # exact-spec regression check (issue #32), no Rattle toolchain needed
 ```
 
 The tests use temporary databases, synthetic devices, and generic RFC 1918 example addresses (`172.31.86.0/24`, `172.22.88.0/24`). Documentation addresses appear only in the cases that check they are ignored.

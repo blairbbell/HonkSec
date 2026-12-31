@@ -556,3 +556,122 @@ pub fn is_actionable(severity: u8) -> bool
 {
     severity >= SEV_HIGH
 }
+
+// ============================================================================
+// Linkage Policy & Emission Decision Cores (pure #![total] bitmask/u8/u16)
+// ============================================================================
+
+/// Linkage policy disposition codes (proved bounded in 0..=4).
+pub const LINKAGE_NOT_CRITICAL: u8 = 0;       // severity != CRITICAL
+pub const LINKAGE_LINKED: u8 = 1;             // CRITICAL backed by linked cluster
+pub const LINKAGE_UNKNOWN_KEPT: u8 = 2;       // linkage data missing; CRITICAL kept
+pub const LINKAGE_NON_SHAPE_KEPT: u8 = 3;     // CRITICAL for non-shape reason (e.g. backup/vuln)
+pub const LINKAGE_UNLINKED_DOWNGRADE: u8 = 4; // unlinked shape-only CRITICAL -> downgrade to HIGH
+
+/// Emission decision codes (proved bounded in 0..=3).
+pub const EMIT_SUPPRESSED: u8 = 0;      // severity < MEDIUM (not in EMIT_SEVERITIES)
+pub const EMIT_DEDUP_UNCHANGED: u8 = 1; // identical (phase_mask, severity, classification)
+pub const EMIT_QUIET_DOWNGRADE: u8 = 2; // non-escalating change with subset mask & known event IDs
+pub const EMIT_ALERT: u8 = 3;           // emit correlated incident alert
+
+/// Returns true iff a tactic bitmask matches the tactic-shape rules for CRITICAL:
+/// 3+ tactics, or credential access + another tactic, or persistence + (C2 or exfil).
+pub fn is_critical_tactic_shape(mask: u8) -> bool {
+    let phases: u8 = count_phases(mask);
+    let cred: bool = (mask & PHASE_CREDENTIAL_ACCESS) != 0;
+    let persist: bool = (mask & PHASE_PERSISTENCE_PRIV_ESC) != 0;
+    let c2: bool = (mask & PHASE_C2_BEACON) != 0;
+    let exfil: bool = (mask & PHASE_EXFILTRATION) != 0;
+    phases >= 3 || (cred && phases >= 2) || (persist && (c2 || exfil))
+}
+
+/// Evaluates whether one linked cluster of non-routine tactic events is itself
+/// critical. Requires at least 2 events, at least one strong (HIGH+) event,
+/// and a critical tactic shape.
+/// Proved never true for < 2 events or without a strong event.
+pub fn cluster_is_critical(mask: u8, item_count: u16, has_strong: bool) -> bool
+    ensures { (item_count < 2) → (result ≡ false) }
+    ensures { (has_strong ≡ false) → (result ≡ false) }
+{
+    if item_count < 2 || !has_strong {
+        false
+    } else {
+        is_critical_tactic_shape(mask)
+    }
+}
+
+/// Evaluates the CRITICAL linkage policy for one correlated entity verdict.
+/// Never raises a verdict; only decides whether a CRITICAL verdict stays
+/// CRITICAL (codes 1..=3) or downgrades to HIGH/multi_stage_suspect (code 4).
+/// Proved bounded in 0..=4.
+pub fn evaluate_linkage_policy(
+    severity: u8,
+    linked_critical: bool,
+    linkage_known: bool,
+    full_mask: u8,
+    distinct_tools: u8,
+) -> u8
+    ensures { result ≤ 4 }
+{
+    if severity != SEV_CRITICAL {
+        LINKAGE_NOT_CRITICAL
+    } else if linked_critical {
+        LINKAGE_LINKED
+    } else if !linkage_known {
+        LINKAGE_UNKNOWN_KEPT
+    } else {
+        let shape_critical: bool = distinct_tools >= 2 && is_critical_tactic_shape(full_mask);
+        if !shape_critical {
+            LINKAGE_NON_SHAPE_KEPT
+        } else {
+            LINKAGE_UNLINKED_DOWNGRADE
+        }
+    }
+}
+
+/// Evaluates whether a correlated verdict is suppressed, deduplicated as
+/// unchanged, recorded quietly as a safe downgrade, or emitted as an alert.
+///
+/// Safety invariants (discharged with zero axioms):
+///   - Result is bounded in 0..=3.
+///   - A first-time MEDIUM+ incident (!has_prev) always alerts (EMIT_ALERT).
+///   - A severity escalation (cur_sev > prev_sev) on MEDIUM+ always alerts.
+///   - Missing or newly added tactic event IDs (!ids_known_and_subset) can
+///     never be silently downgraded.
+pub fn evaluate_emission_decision(
+    cur_sev: u8,
+    cur_mask: u8,
+    cur_class: u8,
+    has_prev: bool,
+    prev_sev: u8,
+    prev_mask: u8,
+    prev_class: u8,
+    prev_has_mask: bool,
+    ids_known_and_subset: bool,
+) -> u8
+    ensures { result ≤ 3 }
+    ensures { (cur_sev ≥ 2) → (has_prev ≡ false) → (result ≡ 3) }
+    ensures { (cur_sev ≥ 2) → (has_prev ≡ true) → (cur_sev > prev_sev) → (result ≡ 3) }
+{
+    if cur_sev < SEV_MEDIUM {
+        EMIT_SUPPRESSED
+    } else if !has_prev {
+        EMIT_ALERT
+    } else {
+        let unchanged: bool = prev_has_mask
+            && cur_mask == prev_mask
+            && cur_sev == prev_sev
+            && cur_class == prev_class;
+        if unchanged {
+            EMIT_DEDUP_UNCHANGED
+        } else {
+            let no_new_tactics: bool = prev_has_mask && ((cur_mask & !prev_mask) == 0);
+            let can_quiet: bool = cur_sev <= prev_sev && no_new_tactics && ids_known_and_subset;
+            if can_quiet {
+                EMIT_QUIET_DOWNGRADE
+            } else {
+                EMIT_ALERT
+            }
+        }
+    }
+}

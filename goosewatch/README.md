@@ -323,7 +323,14 @@ Each feed card shows one of five states, and **Details** opens a panel with the 
 
 Today GooseEye, GooseTrap and FlockWatch report their runs and settings. Other plugins are rated by their heartbeat alone.
 
-To install, put `goosewatch_plugin_health.py` in the same folder as `goosewatch-web.py`, with the `honksec_common` folder next to it or in the repository root. Without them the dashboard still works, and the cards show the old `ONLINE` and `STALE`. For a verified rating, rebuild `honeypot-audit` to 1.2.0 or newer; until then the Python fallback answers. **Update GooseWatch before the plugins**, because an older GooseWatch counts the report of a failed run as a heartbeat.
+To install, put `goosewatch_plugin_health.py` in the same folder as `goosewatch-web.py`, with the `honksec_common` folder next to it or in the repository root. The dashboard also works without them:
+
+| Missing | What the cards show |
+| --- | --- |
+| `goosewatch_plugin_health.py` | The old `ONLINE` and `STALE`, and none of the health details. |
+| `honksec_common` only | `ONLINE`, `STALE` or `UNKNOWN` with the reason and next step, based on heartbeats alone. Run results and settings are dropped, so the report of a failed run counts as a heartbeat. |
+
+For a verified rating, rebuild `honeypot-audit` to 1.2.0 or newer; until then the Python fallback answers. **Update GooseWatch before the plugins**, because an older GooseWatch counts the report of a failed run as a heartbeat.
 
 ### Triage controls
 
