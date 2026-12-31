@@ -1,0 +1,14 @@
+{
+  "exporters": ["192.168.10.1"],
+  "vlans": [
+    {"name": "guest", "id": 20, "restricted": true, "cidrs": ["192.168.20.0/24", "2001:db8:20::/64"]},
+    {"name": "servers", "id": 30, "restricted": false, "cidrs": ["192.168.30.0/24", "2001:db8:30::/64"]},
+    {"name": "workstations", "id": 10, "restricted": false, "cidrs": ["192.168.10.0/24", "2001:db8:10::/64"]}
+  ],
+  "default_inter_vlan": "deny",
+  "rules": [
+    {"id": "workstations-to-web", "action": "allow", "src_vlan": "workstations", "dst_vlan": "servers", "dst": "192.168.30.10/32", "protocol": "tcp", "ports": [443]},
+    {"id": "guest-no-ssh", "action": "deny", "src_vlan": "guest", "dst_vlan": "servers", "dst": "192.168.30.10/32", "protocol": "tcp", "ports": [22]}
+  ],
+  "learning": {"enabled": false}
+}

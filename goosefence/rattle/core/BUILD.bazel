@@ -1,0 +1,15 @@
+# =============================================================================
+# File: core/BUILD.bazel
+# Project: goosefence-audit (HonkSec / GooseFence VLAN Rule Checker)
+# Purpose:
+#   Library target for the #![total] decision core. Building it checks
+#   core/src/lib.rt against core/specs/Lib.antt with the proofs in
+#   core/proofs/Lib.antt (zero axioms).
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "goosefence_audit_core",
+    visibility = ["//visibility:public"],
+)

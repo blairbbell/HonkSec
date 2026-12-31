@@ -1,0 +1,17 @@
+# =============================================================================
+# File: MODULE.bazel
+# Project: goosefence-audit (HonkSec / GooseFence VLAN Rule Checker)
+# Purpose:
+#   Bazel Bzlmod root module for goosefence-audit. Declares the local Rattle
+#   toolchain so the verified core (//core:goosefence_audit_core) and the CLI
+#   binary (//:goosefence-audit) build against a sibling Rattle checkout, as
+#   described in the root README ("Building the Rattle cores").
+# =============================================================================
+
+"""goosefence-audit: formally verified inter-VLAN flow verdicts in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../../rattle/rattle",
+)
