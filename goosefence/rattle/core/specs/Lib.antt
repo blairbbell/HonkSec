@@ -142,6 +142,8 @@ probe_severity verdict restricted_source sensitive_port =
       2
       (cond (eqb verdict 1) 0 1))
 
--- Reported as an event: everything except HOLDS (1).
-abbrev pub is_probe_alert : ℕ → Bool
-is_probe_alert verdict = cond (eqb verdict 1) false true
+-- How a verdict is reported: 0 not at all (HOLDS), 1 as its own event (VIOLATION,
+-- PATH_UNAVAILABLE), 2 in the summary (COULD_NOT_TEST and unknown codes).
+abbrev pub probe_report : ℕ → ℕ
+probe_report verdict =
+  cond (eqb verdict 1) 0 (cond (eqb verdict 2 || eqb verdict 3) 1 2)

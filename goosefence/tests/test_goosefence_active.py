@@ -348,7 +348,8 @@ class Evaluating(ProbeTest):
         """Verdict and severity of one outcome."""
         status, report = self.evaluate(self.result(outcome, vlan), health=health)
         self.assertEqual(status, 0, report)
-        return report["checks"][0]["verdict"], report["checks"][0]["severity"]
+        check = next(c for c in report["checks"] if c["src_vlan"] == vlan)
+        return check["verdict"], check["severity"]
 
     def test_blocked_path(self):
         up = self.health()
@@ -390,6 +391,54 @@ class Evaluating(ProbeTest):
         events = json.loads(ingest.read_text())["events"]
         self.assertEqual([(e["event_key"], e["risk_code"], e["src_ip"], e["dst_port"], e["known_noise"])
                           for e in events], [("GOOSEFENCE_PROBE_VIOLATION", 4, PROBE, 22, 0)])
+
+    def events(self, *results, health=None):
+        """Evaluate result files and return the events of the GooseWatch file."""
+        ingest = self.dir / "ingest.json"
+        status, report = self.evaluate(*results, health=health, extra=("--ingest-file", str(ingest)))
+        self.assertEqual(status, 0, report)
+        return report, json.loads(ingest.read_text())["events"]
+
+    def test_one_summary_for_everything_untested(self):
+        self.list_ports(*range(1, 7))
+        entries = [{**item, "ts_ms": self.NOW, "decision": "SEND", "outcome": outcome} for item, outcome in zip(
+            self.section["probes"], ("CONNECTED", "TIMED_OUT", "REFUSED", "UNREACHABLE", "ERROR"))]
+        entries.append({**self.section["probes"][5], "ts_ms": None, "decision": "LIMIT_REACHED",
+                        "outcome": "NOT_ATTEMPTED"})
+        report, events = self.events({**self.result("CONNECTED"), "results": entries})
+        self.assertEqual((report["findings_total"], report["untested_total"]), (1, 5))
+        self.assertEqual([(e["event_key"], e["risk_code"]) for e in events],
+                         [("GOOSEFENCE_PROBE_VIOLATION", 3), ("GOOSEFENCE_PROBE_COULD_NOT_TEST", 1)])
+        listed = {x["port"]: x["reason"] for x in json.loads(events[1]["raw_json"])["untested"]}
+        self.assertEqual(sorted(listed), [2, 3, 4, 5, 6])
+        for port, text in {2: "probe health is missing and target health is missing", 3: "refused", 4: "unreachable",
+                           5: "local error", 6: "limit of the run"}.items():
+            self.assertIn(text, listed[port])
+            self.assertIn(f"TCP/{port}: {listed[port]}.", events[1]["message"])
+        self.assertEqual({c["reported_as"] for c in report["checks"] if "reason" in c}, {"SUMMARY"})
+
+    def test_summary_names_paths_without_results(self):
+        report, events = self.events(self.result("CONNECTED", results=[]))
+        self.assertEqual({x["id"]: x["reason"] for x in json.loads(events[0]["raw_json"])["untested"]}, {
+            "guest-ssh-blocked": "it is not in the result file",
+            "workstation-web-open": "there is no result file from this VLAN"})
+        self.assertEqual((len(events), report["verdicts"]["COULD_NOT_TEST"]), (1, 2))
+
+    def test_no_summary_when_everything_was_tested(self):
+        _report, events = self.events(self.result("TIMED_OUT"), self.result("CONNECTED", "workstations"),
+                                      health=self.health())
+        self.assertEqual(events, [])
+
+    def test_summary_is_stable_and_short_enough(self):
+        self.section["probes"] = [{**self.section["probes"][0], "id": f"{'long-name-' * 5}{port}", "port": port}
+                                  for port in range(1, 51)]
+        self.section["max_connections"] = 50
+        data = {**self.result("CONNECTED"), "results": []}
+        first, second = self.events(data)[1], self.events(data)[1]
+        self.assertEqual(first, second)
+        self.assertLessEqual(len(first[0]["message"]), gf.MAX_MESSAGE)
+        self.assertIn("more are in the report", first[0]["message"])
+        self.assertEqual(len(json.loads(first[0]["raw_json"])["untested"]), 50)
 
     def test_problems_are_named(self):
         minute = 60_000
@@ -436,13 +485,14 @@ class Evaluating(ProbeTest):
         self.scorer = self.script("cat > /dev/null")
         status, report = self.evaluate(self.result("TIMED_OUT"), health=self.health())
         self.assertEqual((status, report["status"], report["checks"]), (3, "error", []))
-        self.assertEqual(report["verdicts"]["COULD_NOT_TEST"], 1)
+        self.assertEqual(report["verdicts"]["COULD_NOT_TEST"], 2, "the example lists two paths")
 
     def test_from_probe_to_verdict(self):
         self.net.outcomes[22] = TimeoutError()
         data = self.probe("--active")[2]
         _status, report = self.evaluate(data, health=self.health())
-        self.assertEqual(report["checks"][0]["verdict"], "HOLDS")
+        self.assertEqual({c["src_vlan"]: c["verdict"] for c in report["checks"]},
+                         {"guest": "HOLDS", "workstations": "COULD_NOT_TEST"})
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@
 //!      1 to 5: as for --plan  6: restricted_source   7: sensitive_port
 //!      8: outcome 0..5        9: probe health 0..3  10: target health 0..3
 //!     {"key":...,"expected":0..2,"expected_name":...,"verdict":0..3,
-//!      "verdict_name":...,"severity":0..4,"alert":bool}
+//!      "verdict_name":...,"severity":0..4,"report":0..2,"report_name":...}
 //!   This program opens no connection in any mode.
 //!   Unlike older HonkSec wrappers, a malformed row is an error and not
 //!   skipped: a skipped row would be a flow that nobody checked. The program
@@ -116,6 +116,15 @@ fn probe_verdict_name(v: u8) -> &'static str {
     }
 }
 
+/// Name of the way a probe verdict is reported.
+fn report_name(v: u8) -> &'static str {
+    match v {
+        0 => "NONE",
+        1 => "EVENT",
+        _ => "SUMMARY",
+    }
+}
+
 /// Judge one flow (default mode). c holds the 15 flags.
 fn flow_result(key: &str, c: &[u8]) -> String {
     let f: Vec<bool> = c.iter().map(|x| *x == 1).collect();
@@ -153,10 +162,10 @@ fn probe_result(key: &str, c: &[u8]) -> String {
     let expected = goosefence_audit_core::expected_result(f[0], f[1], f[2], f[3], f[4]);
     let v = goosefence_audit_core::probe_verdict(expected, c[7], c[8], c[9]);
     let sev = goosefence_audit_core::probe_severity(v, f[5], f[6]);
-    let alert = goosefence_audit_core::is_probe_alert(v);
+    let report = goosefence_audit_core::probe_report(v);
     format!(
-        "{{\"key\":\"{}\",\"expected\":{},\"expected_name\":\"{}\",\"verdict\":{},\"verdict_name\":\"{}\",\"severity\":{},\"alert\":{}}}",
-        key, expected, expected_name(expected), v, probe_verdict_name(v), sev, alert
+        "{{\"key\":\"{}\",\"expected\":{},\"expected_name\":\"{}\",\"verdict\":{},\"verdict_name\":\"{}\",\"severity\":{},\"report\":{},\"report_name\":\"{}\"}}",
+        key, expected, expected_name(expected), v, probe_verdict_name(v), sev, report, report_name(report)
     )
 }
 

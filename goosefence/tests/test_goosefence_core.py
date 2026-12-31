@@ -51,7 +51,7 @@ EXACT = {
                        "limits_remaining"),
     "probe_verdict": "expected outcome probe_health target_health",
     "probe_severity": "verdict restricted_source sensitive_port",
-    "is_probe_alert": "verdict",
+    "probe_report": "verdict",
 }
 
 
@@ -186,7 +186,8 @@ class ProbeTables(unittest.TestCase):
             if a["expected_name"] == "BLOCKED" and outcome == "CONNECTED":
                 self.assertEqual(a["verdict_name"], "VIOLATION")
                 self.assertGreaterEqual(a["severity"], 3)
-            self.assertEqual(a["alert"], a["verdict_name"] != "HOLDS")
+            self.assertEqual(a["report_name"], {"HOLDS": "NONE", "COULD_NOT_TEST": "SUMMARY"}.get(
+                a["verdict_name"], "EVENT"))
 
     @unittest.skipUnless(BINARY, "GOOSEFENCE_RATTLE_BIN is not set")
     def test_compiled_binary_matches_every_combination(self):

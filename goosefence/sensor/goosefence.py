@@ -70,6 +70,7 @@ MAX_BASELINE_FLOWS = 5000
 MAX_BASELINE_BYTES = 4 * 1024 * 1024
 MAX_FINDINGS = 1000  # listed in a report; the counts always cover everything
 MAX_EVENTS = 500     # written to the GooseWatch file
+MAX_MESSAGE = 4000   # longest event text that GooseWatch shows well
 
 DEFAULT_SENSITIVE_PORTS = "22,23,135,139,445,2375,2376,3306,3389,5432,5900,5985,5986,6379,8080,8443"
 
@@ -90,6 +91,7 @@ DECISIONS = ("NOT_ENABLED", "SEND", "WOULD_SEND", "HONEYPOT", "NOT_LISTED", "WRO
 OUTCOMES = ("NOT_ATTEMPTED", "CONNECTED", "TIMED_OUT", "REFUSED", "UNREACHABLE", "ERROR")
 HEALTH = ("MISSING", "UP", "DOWN", "STALE")
 PROBE_VERDICTS = ("COULD_NOT_TEST", "HOLDS", "VIOLATION", "PATH_UNAVAILABLE")
+PROBE_REPORTS = ("NONE", "EVENT", "SUMMARY")  # not at all, as its own event, in the summary event
 
 # Column order of goosefence-audit --plan; must match rattle/src/main.rt.
 PLAN_COLUMNS = ("endpoints_mapped", "same_vlan", "deny_match", "allow_match", "default_deny", "policy_enabled",
@@ -111,6 +113,14 @@ EXPLAIN_PROBE = {  # the same for test connections
     "VIOLATION": "The policy blocks this path, but the test connection succeeded.",
     "PATH_UNAVAILABLE": "The policy allows this path and both ends were up, but the test connection failed.",
     "COULD_NOT_TEST": "The test gave no clear answer. This is not a pass.",
+}
+
+NOT_SENT = {  # decision -> why there was no connection, for people
+    "NOT_ENABLED": "test connections were switched off",
+    "HONEYPOT": "the target is on the never-probe list",
+    "WRONG_SOURCE": "the source address did not belong to the probe machine",
+    "CONTRADICTION": "the written expectation contradicts the rules",
+    "LIMIT_REACHED": "a limit of the run was reached",
 }
 
 Network = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
@@ -770,7 +780,7 @@ class Matcher:
 # tuple of names for a code, which must come with a matching "<field>_name".
 FLOW_ANSWER = {"verdict": VERDICTS, "severity": SEVERITIES, "alert": bool, "deviates": bool, "learn": bool}
 PLAN_ANSWER = {"expected": EXPECTED, "decision": DECISIONS}
-RESULT_ANSWER = {"expected": EXPECTED, "verdict": PROBE_VERDICTS, "severity": SEVERITIES, "alert": bool}
+RESULT_ANSWER = {"expected": EXPECTED, "verdict": PROBE_VERDICTS, "severity": SEVERITIES, "report": PROBE_REPORTS}
 
 
 def _check_answer(raw: Any, shape: dict[str, Any]) -> dict[str, Any]:
@@ -1290,28 +1300,34 @@ def evaluate_results(files: list[dict[str, Any]], health: HealthSnapshot, policy
     problems, status = [], 0
     checks: list[dict[str, Any]] = []
     rows: list[dict[str, int]] = []
-    for data in files:
-        name = data["vlan"]
-        if data["stopped"]:
-            problems.append(f"the run in VLAN {name} was stopped early")
-        if data["policy_sha256"] != policy.digest:
-            problems.append(f"the probe in VLAN {name} used another version of the policy")
-        if not -5 * 60_000 <= now - data["ended_ms"] <= 2 * section.minutes_between_runs * 60_000:
-            problems.append(f"the results from VLAN {name} are not current")
+    by_vlan = {data["vlan"]: data for data in files}
+    for name in sorted({p.src_vlan for p in section.probes}):
+        data = by_vlan.get(name)
+        if data is None:
+            problems.append(f"there are no results from VLAN {name}")
+        else:
+            if data["stopped"]:
+                problems.append(f"the run in VLAN {name} was stopped early")
+            if data["policy_sha256"] != policy.digest:
+                problems.append(f"the probe in VLAN {name} used another version of the policy")
+            if not -5 * 60_000 <= now - data["ended_ms"] <= 2 * section.minutes_between_runs * 60_000:
+                problems.append(f"the results from VLAN {name} are not current")
         for probe in (p for p in section.probes if p.src_vlan == name):
             # A listed probe without a result is judged as well, so that it cannot go unnoticed.
-            result = data["results"].get(probe.id, {"ts_ms": None, "decision": None, "outcome": "NOT_ATTEMPTED"})
+            result = {"ts_ms": None, "decision": None, "outcome": "NOT_ATTEMPTED"}
+            missing = "there is no result file from this VLAN" if data is None else None
+            if data is not None:
+                result = data["results"].get(probe.id, result)
+                missing = None if probe.id in data["results"] else "it is not in the result file"
             states = (health.at((probe.src,), result["ts_ms"]),
                       health.at((probe.dst, probe.port), result["ts_ms"]))
             checks.append({**describe_probe(probe), "src_vlan_id": policy.vlans[probe.src_vlan].id,
                            "dst_vlan_id": policy.vlans[probe.dst_vlan].id,
-                           "ts_ms": result["ts_ms"], "run_ended_ms": data["ended_ms"],
+                           "ts_ms": result["ts_ms"], "run_ended_ms": data["ended_ms"] if data else None,
                            "decision": result["decision"], "outcome": result["outcome"],
-                           "probe_health": states[0], "target_health": states[1]})
+                           "probe_health": states[0], "target_health": states[1], "missing": missing})
             rows.append({**probe_flags(policy, settings, probe), "outcome": OUTCOMES.index(result["outcome"]),
                          "probe_health": HEALTH.index(states[0]), "target_health": HEALTH.index(states[1])})
-    for name in sorted({p.src_vlan for p in section.probes} - {d["vlan"] for d in files}):
-        problems.append(f"there are no results from VLAN {name}")
 
     verdicts = dict.fromkeys(PROBE_VERDICTS, 0)
     try:
@@ -1321,8 +1337,11 @@ def evaluate_results(files: list[dict[str, Any]], health: HealthSnapshot, policy
             verdict = answer["verdict_name"]
             verdicts[verdict] += 1
             check.update(expected=answer["expected_name"], verdict=verdict, severity=answer["severity"],
-                         severity_label=SEVERITIES[answer["severity"]], alert=answer["alert"],
+                         severity_label=SEVERITIES[answer["severity"]], reported_as=answer["report_name"],
                          meaning=EXPLAIN_PROBE[verdict])
+            missing = check.pop("missing")
+            if answer["report_name"] == "SUMMARY":
+                check["reason"] = missing or untested_reason(check)
         checks.sort(key=lambda c: -c["severity"])
         if verdicts["COULD_NOT_TEST"]:
             problems.append(f"{verdicts['COULD_NOT_TEST']} connection(s) could not be tested")
@@ -1335,15 +1354,59 @@ def evaluate_results(files: list[dict[str, Any]], health: HealthSnapshot, policy
         "problems": problems, "policy_sha256": policy.digest,
         "duration_ms": int((time.monotonic() - begun) * 1000),
         "verdicts": verdicts,
-        "findings_total": sum(c["alert"] for c in checks),
+        "findings_total": sum(c["reported_as"] == "EVENT" for c in checks),
+        "untested_total": sum(c["reported_as"] == "SUMMARY" for c in checks),
         "checks": checks,
         "note": "Only the listed connections were tested, at the time shown.",
     }, status
 
 
+def untested_reason(check: dict[str, Any]) -> str:
+    """Why a path could not be tested, in words. This explains the core's verdict and has no
+    influence on it."""
+    if check["outcome"] == "NOT_ATTEMPTED":
+        return NOT_SENT.get(check["decision"], "the run ended before this connection")
+    if check["outcome"] == "ERROR":
+        return "the probe machine had a local error or the run was interrupted"
+    if check["expected"] == "BLOCKED" and check["outcome"] in ("REFUSED", "UNREACHABLE"):
+        return f"{check['outcome'].lower()}, and the firewall or the target may have answered"
+    states = [f"{side} health is {check[f'{side}_health'].lower()}" for side in ("probe", "target")
+              if check[f"{side}_health"] != "UP"]
+    return f"{check['outcome'].lower().replace('_', ' ')}, but " + " and ".join(states)
+
+
+def _untested_event(checks: list[dict[str, Any]]) -> dict[str, Any]:
+    """One event for all paths of this evaluation that could not be tested. The message names
+    as many as fit; raw_json always holds the complete list."""
+    paths = [{**{k: c[k] for k in ("id", "src_vlan", "src", "dst_vlan", "dst", "port", "ts_ms", "run_ended_ms")},
+              "reason": c["reason"]} for c in checks]
+    worst = max(checks, key=lambda c: c["severity"])  # the core gives all of them the same severity
+    message = f"GooseFence could not test {len(paths)} listed path(s). This is not a pass."
+    for i, path in enumerate(paths):
+        line = f" {path['id']}: {path['src']} to {path['dst']}, TCP/{path['port']}: {path['reason']}."
+        if len(message) + len(line) > MAX_MESSAGE - 100:
+            message += f" {len(paths) - i} more are in the report."
+            break
+        message += line
+    identity = json.dumps(paths, sort_keys=True)
+    return {
+        # The same files give the same id, so submitting an evaluation twice adds no events.
+        "id": f"{TOOL_ID}:untested:{hashlib.sha256(identity.encode()).hexdigest()[:24]}",
+        "ts_ms": max(p["ts_ms"] or p["run_ended_ms"] or 0 for p in paths) or int(time.time() * 1000),
+        "kind": "vlan_policy",
+        "event_key": "GOOSEFENCE_PROBE_COULD_NOT_TEST",
+        "title": f"VLAN test connections: {len(paths)} path(s) could not be tested",
+        "message": message + " Alert only, no firewall rule was changed.",
+        "risk_code": worst["severity"], "risk_label": worst["severity_label"],
+        "flags_mask": 0, "flags_csv": "test_connection,could_not_test",
+        "actionable": 1, "known_noise": 0,
+        "raw_json": json.dumps({"untested": paths}),
+    }
+
+
 def _probe_event(check: dict[str, Any]) -> dict[str, Any]:
     """One judged test connection as a GooseWatch event."""
-    ts_ms = check["ts_ms"] or check["run_ended_ms"]
+    ts_ms = check["ts_ms"]
     identity = json.dumps([check[k] for k in ("id", "src", "dst", "port", "verdict")] + [ts_ms])
     return {
         "id": f"{TOOL_ID}:probe:{hashlib.sha256(identity.encode()).hexdigest()[:24]}",
@@ -1372,8 +1435,11 @@ def run_evaluate(args: argparse.Namespace, policy: Policy, settings: Settings) -
         raise GooseFenceError("two result files come from the same VLAN")
     health = HealthSnapshot(Path(args.health) if args.health else None, policy.active.health_max_age_minutes)
     report, status = evaluate_results(files, health, policy, settings)
-    events = [_probe_event(c) for c in report["checks"] if c["alert"]]
-    metadata = {k: report[k] for k in ("mode", "verdicts", "findings_total")}
+    events = [_probe_event(c) for c in report["checks"] if c["reported_as"] == "EVENT"]
+    untested = [c for c in report["checks"] if c["reported_as"] == "SUMMARY"]
+    if untested:
+        events.append(_untested_event(untested))  # always fits: MAX_PROBES is not above MAX_EVENTS
+    metadata = {k: report[k] for k in ("mode", "verdicts", "findings_total", "untested_total")}
     deliver(args, report, _payload(report, metadata, events[:MAX_EVENTS], len(report["checks"])))
     return status
 

@@ -264,6 +264,10 @@ pub const RESULT_HOLDS: u8 = 1;
 pub const RESULT_VIOLATION: u8 = 2;
 pub const RESULT_PATH_UNAVAILABLE: u8 = 3;
 
+pub const REPORT_NONE: u8 = 0;
+pub const REPORT_EVENT: u8 = 1;
+pub const REPORT_SUMMARY: u8 = 2;
+
 /// The result the policy expects from a test connection. It is read off
 /// classify_flow, so passive and active checks cannot disagree about the policy:
 /// an allowed flow is REACHABLE, a denied or by default blocked one is BLOCKED.
@@ -406,9 +410,21 @@ pub fn probe_severity(verdict: u8, restricted_source: bool, sensitive_port: bool
     }
 }
 
-/// True iff a probe verdict is reported as an event: everything except HOLDS.
-pub fn is_probe_alert(verdict: u8) -> bool
-    ensures { result ≡ specs.is_probe_alert verdict }
+/// How a probe verdict is reported:
+///   HOLDS                        NONE
+///   VIOLATION, PATH_UNAVAILABLE  EVENT, one for each path
+///   COULD_NOT_TEST               SUMMARY, one event for the whole evaluation,
+///                                and the same for any other code
+/// Exactly one of the three applies, so no path is reported twice or forgotten.
+pub fn probe_report(verdict: u8) -> u8
+    ensures { result ≡ specs.probe_report verdict }
+    ensures bounded { result ≤ 2 }
 {
-    verdict != RESULT_HOLDS
+    if verdict == RESULT_HOLDS {
+        REPORT_NONE
+    } else if verdict == RESULT_VIOLATION || verdict == RESULT_PATH_UNAVAILABLE {
+        REPORT_EVENT
+    } else {
+        REPORT_SUMMARY
+    }
 }

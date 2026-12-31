@@ -97,7 +97,8 @@ def result(**f: int) -> dict:
     verdict = table.get((expected, outcome), (0, 0))[0 if healthy else 1]
     severity = {0: 1, 1: 0, 2: 3 + (f["restricted_source"] & f["sensitive_port"]), 3: 2}[verdict]
     return {"expected": expected, "expected_name": EXPECTED[expected], "verdict": verdict,
-            "verdict_name": PROBE_VERDICTS[verdict], "severity": severity, "alert": verdict != 1}
+            "verdict_name": PROBE_VERDICTS[verdict], "severity": severity,
+            "report": (2, 0, 1, 1)[verdict], "report_name": ("SUMMARY", "NONE", "EVENT", "EVENT")[verdict]}
 
 
 MODES = {  # argument -> (columns, largest value of each, function)

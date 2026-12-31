@@ -277,9 +277,10 @@ python3 goosefence/sensor/goosefence.py evaluate guest.json workstations.json \
     --health health.json --report report.json
 ```
 
-`--ingest-file` works as it does for `listen`. A listed probe without a result
-counts as "couldn't test". Missing files, stopped runs, old results and another
-version of the policy are named in `problems`.
+`--ingest-file` works as it does for `listen`. Evaluate the files of all
+VLANs together: every listed probe without a result counts as "couldn't test",
+also if the whole file is missing. Missing files, stopped runs, old results and
+another version of the policy are named in `problems`.
 
 **Health.** A blocked connection looks the same as a target that is switched off.
 GooseFence therefore needs to know that both ends were up. It does not test this
@@ -316,10 +317,14 @@ target. Missing, stale or "down" information for either one is "not both up".
 
 | Verdict | Severity | GooseWatch event |
 | --- | --- | --- |
-| `VIOLATION` | HIGH; CRITICAL from a restricted VLAN to an admin port | yes |
-| `PATH_UNAVAILABLE` | MEDIUM | yes |
-| `COULD_NOT_TEST` | LOW | yes |
-| `HOLDS` | INFO | no |
+| `VIOLATION` | HIGH; CRITICAL from a restricted VLAN to an admin port | one for each path |
+| `PATH_UNAVAILABLE` | MEDIUM | one for each path |
+| `COULD_NOT_TEST` | LOW | one summary for the whole evaluation |
+| `HOLDS` | INFO | none |
+
+The summary names every path that could not be tested, each with the reason.
+If they do not all fit into its text, `raw_json` of the event and the report
+still list all of them. The verified core decides which verdict goes where.
 
 On a blocked path a refusal is no proof, because the firewall or the target may
 have sent it. If your firewall rejects instead of dropping, such a path stays at
