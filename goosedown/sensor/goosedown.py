@@ -572,6 +572,103 @@ def _resolve_host(host: str, containers: dict[str, dict[str, Any]], r2snap: dict
     return {x for x in (r2mod.parse_ip(v) for v in a["v4"] + a["v6"]) if x is not None}
 
 
+def _shares_namespace(rec: Optional[dict[str, Any]]) -> bool:
+    """True when the container's network mode joins another container's namespace."""
+    mode = str((rec or {}).get("mode") or "")
+    return mode.startswith("container:") or mode.startswith("service:")
+
+
+def namespace_owner(name: str, snap: dict[str, Any]) -> tuple[Optional[str], str]:
+    """
+    Find the container that owns the network namespace a container runs in.
+
+    A container with network mode "container:<ref>" or "service:<name>" uses the
+    namespace of another container. The owner is resolved from that reference
+    (container name, id or id prefix; Compose service in the same project), and
+    failing that from the network namespace inode: among the containers with the
+    same inode, the one that does not itself join another namespace owns it.
+    Chains of shared namespaces are followed to the final owner.
+
+    Returns (owner name, "own" | "shared" | "unresolved"). "own" means the
+    container has its own namespace. "unresolved" means it shares a namespace
+    whose owner could not be identified, so its network driver is unknown.
+    """
+    containers = snap["containers"]
+    seen: set[str] = set()
+    current = name
+    shared = False
+    while True:
+        if current in seen:
+            return None, "unresolved"
+        seen.add(current)
+        rec = containers.get(current)
+        if rec is None:
+            return None, "unresolved"
+        owner: Optional[dict[str, Any]] = None
+        mode = str(rec.get("mode") or "")
+        if mode.startswith("container:"):
+            owner, how = find_by_ref(containers, mode.split(":", 1)[1])
+            if how != "found":
+                owner = None
+        elif mode.startswith("service:"):
+            owner, how = find_compose_service(containers, rec, mode.split(":", 1)[1])
+            if how != "found":
+                owner = None
+        if owner is not None:
+            mine = (snap.get("netns", {}).get(current) or {}).get("inode")
+            theirs = (snap.get("netns", {}).get(owner.get("name")) or {}).get("inode")
+            if mine and theirs and mine != theirs:
+                # The referenced container restarted or is not running. Use the
+                # container that actually has this inode, if there is one.
+                owner = None
+            elif not is_running(owner) and owner.get("name") != current:
+                return None, "unresolved"
+        if owner is None:
+            inode = (snap.get("netns", {}).get(current) or {}).get("inode")
+            peers = []
+            if inode:
+                peers = [n for n, info in snap.get("netns", {}).items()
+                         if n != current and info.get("inode") == inode and n in containers
+                         and not _shares_namespace(containers[n])]
+            if len(peers) == 1:
+                owner = containers[peers[0]]
+            elif _shares_namespace(rec) or "shared" in ((snap.get("round2") or {}).get("drivers", {}).get(current) or []):
+                return None, "unresolved"
+            else:
+                return current, "shared" if shared else "own"
+        if owner.get("name") == current:
+            return None, "unresolved"
+        shared = True
+        current = owner["name"]
+
+
+def hidden_driver_containers_resolved(snap: dict[str, Any], names: list[str]) -> tuple[list[str], list[str]]:
+    """
+    Like goosedown_round2.hidden_driver_containers, but a container that shares
+    another container's network namespace is judged by the namespace owner's
+    drivers, because its traffic leaves through the owner's networks.
+    """
+    r2snap = snap.get("round2")
+    hidden: list[str] = []
+    unknown: list[str] = []
+    if r2snap is None or not r2snap.get("drivers_reported"):
+        return hidden, unknown
+    for n in names:
+        owner, how = namespace_owner(n, snap)
+        if owner is None:
+            unknown.append(n)
+            continue
+        # Check the container itself and, when it shares a namespace, the owner too.
+        h, u = r2mod.hidden_driver_containers(r2snap, [n] if owner == n else [n, owner])
+        d = r2snap["drivers"].get(owner)
+        if h:
+            hidden.append(n)
+        elif u or (d is not None and "shared" in d):
+            # The owner is itself unresolved, or still marked shared without an owner.
+            unknown.append(n)
+    return hidden, unknown
+
+
 def round2_group(g: dict[str, Any], snap: dict[str, Any], cfg: dict[str, Any],
                  deps_out: list[dict[str, Any]], proxy_apps: Optional[list[str]] = None) -> dict[str, Any]:
     """
@@ -641,7 +738,7 @@ def round2_group(g: dict[str, Any], snap: dict[str, Any], cfg: dict[str, Any],
         if unreadable:
             egress = _keep_found(egress, check(
                 COULDNT_CHECK, "could not read all addresses of " + ", ".join(unreadable)))
-        hidden, drv_unknown = r2mod.hidden_driver_containers(r2snap, checked_names)
+        hidden, drv_unknown = hidden_driver_containers_resolved(snap, checked_names)
         if hidden:
             egress = _keep_found(egress, check(
                 COULDNT_CHECK, f"{', '.join(hidden)} use(s) a macvlan or ipvlan network, whose traffic "
@@ -708,6 +805,23 @@ def round2_proxy_clients(cfg: dict[str, Any], snap: dict[str, Any],
                 bp = check(COULDNT_CHECK, f"{pc['app']} uses host networking; its connections cannot be attributed")
             else:
                 a, unread = _addrs_partial(r2snap, pc["app"])
+                # Connections made by any container in one network namespace use the
+                # same addresses. Include the namespace owner's addresses so a leak
+                # seen only under the owner is still found.
+                ns_owner, ns_how = namespace_owner(pc["app"], snap)
+                ns_problem = None
+                if ns_how == "shared" and ns_owner is not None:
+                    owner_addrs, owner_unread = _addrs_partial(r2snap, ns_owner)
+                    _merge(a, owner_addrs)
+                    owner_rec = containers.get(ns_owner) or {}
+                    owner_drivers = r2snap.get("drivers", {}).get(ns_owner) or []
+                    if str(owner_rec.get("mode")) == "host" or "host" in owner_drivers:
+                        ns_problem = (f"{pc['app']} shares the host network namespace through {ns_owner}; "
+                                      f"its connections cannot be attributed")
+                    elif owner_unread:
+                        ns_problem = f"could not read all addresses of {ns_owner}, whose network namespace {pc['app']} shares"
+                elif ns_how == "unresolved":
+                    ns_problem = f"could not resolve the network namespace shared by {pc['app']}"
                 if not a["v4"] and not a["v6"]:
                     bp = check(COULDNT_CHECK, f"could not read the addresses of {pc['app']}")
                 else:
@@ -717,13 +831,21 @@ def round2_proxy_clients(cfg: dict[str, Any], snap: dict[str, Any],
                                             f"proxy client {pc['app']}", exclude_proxy=excl)
                     if unread:
                         bp = _keep_found(bp, check(COULDNT_CHECK, f"could not read all addresses of {pc['app']}"))
-                    hidden, drv_unknown = r2mod.hidden_driver_containers(r2snap, [pc["app"]])
+                    if ns_problem:
+                        bp = _keep_found(bp, check(COULDNT_CHECK, ns_problem))
+                    # A proxy client that joins another container's namespace (network mode
+                    # "container:<id>" or "service:<name>", reported as driver "shared") is
+                    # checked through the container that owns that namespace.
+                    hidden, drv_unknown = hidden_driver_containers_resolved(snap, [pc["app"]])
                     if hidden:
                         bp = _keep_found(bp, check(
-                            COULDNT_CHECK, f"{pc['app']} uses a macvlan or ipvlan network, whose traffic "
+                            COULDNT_CHECK, f"{pc['app']} uses a macvlan or ipvlan network (directly or "
+                                           f"through a shared network namespace), whose traffic "
                                            f"does not pass through the host connection table"))
                     elif drv_unknown:
-                        bp = _keep_found(bp, check(COULDNT_CHECK, f"could not read the network driver of {pc['app']}"))
+                        bp = _keep_found(bp, check(
+                            COULDNT_CHECK, f"could not read the network driver of {pc['app']} or of the "
+                                           f"container whose network namespace it shares"))
             res.update(proxy_setting=ps, vpn_group=vg, bypass=bp)
         res["state"] = worst([res["proxy_setting"]["state"], res["vpn_group"]["state"], res["bypass"]["state"]])
         states = [res["proxy_setting"]["state"], res["bypass"]["state"]]
