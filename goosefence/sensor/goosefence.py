@@ -10,6 +10,7 @@ Purpose:
 
   Who does what:
     netflow.py        receives and decodes export datagrams
+    active.py         opens one test connection (probe command only)
     this file         loads the policy, maps addresses to VLANs, matches rules
                       mechanically (address, protocol, port), stores and
                       presents results
@@ -23,11 +24,14 @@ Purpose:
   Learning mode records observed flows and proposes a baseline. It never edits
   the policy, and only the separate freeze command puts a baseline into effect.
 
-  Nothing here sends network traffic. The optional GooseWatch file is only
-  written to disk, for another process to submit.
+  Listening and replaying send no network traffic. The only exception in this
+  tool is the opt-in probe command. It is off by default and needs both
+  "enabled": true in the policy and --active on the command line. The optional
+  GooseWatch file is only written to disk, for another process to submit.
 
 Exit status: 0 = checked (read the report's status and findings), 2 = bad
-  policy, settings or input file, 3 = the verified core could not be used.
+  policy, settings or input file, 3 = the verified core could not be used,
+  4 = a probe run was refused (not enabled, too soon, or one is running).
 ===============================================================================
 """
 from __future__ import annotations
@@ -52,10 +56,11 @@ from collections.abc import Collection, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Optional, Union
 
+import active
 import netflow
 
 TOOL_ID = "goosefence"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 MAX_POLICY_BYTES = 1024 * 1024
 MAX_EXPORTERS, MAX_VLANS, MAX_CIDRS, MAX_RULES = 32, 256, 32, 1000
@@ -82,17 +87,30 @@ SEVERITIES = ("INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL")
 EXPECTED = ("NONE", "REACHABLE", "BLOCKED")
 DECISIONS = ("NOT_ENABLED", "SEND", "WOULD_SEND", "HONEYPOT", "NOT_LISTED", "WRONG_SOURCE", "NO_EXPECTATION",
              "CONTRADICTION", "LIMIT_REACHED")
+OUTCOMES = ("NOT_ATTEMPTED", "CONNECTED", "TIMED_OUT", "REFUSED", "UNREACHABLE", "ERROR")
+HEALTH = ("MISSING", "UP", "DOWN", "STALE")
+PROBE_VERDICTS = ("COULD_NOT_TEST", "HOLDS", "VIOLATION", "PATH_UNAVAILABLE")
 
 # Column order of goosefence-audit --plan; must match rattle/src/main.rt.
 PLAN_COLUMNS = ("endpoints_mapped", "same_vlan", "deny_match", "allow_match", "default_deny", "policy_enabled",
                 "command_enabled", "dry_run", "honeypot", "target_listed", "source_matches", "limits_remaining",
                 "written")
+# Column order of goosefence-audit --result.
+RESULT_COLUMNS = ("endpoints_mapped", "same_vlan", "deny_match", "allow_match", "default_deny", "restricted_source",
+                  "sensitive_port", "outcome", "probe_health", "target_health")
 
 EXPLAIN = {  # verdict name -> what it means, for people
     "ALLOWED_NEW": "The policy allows this, but it is not in the frozen baseline.",
     "BLOCKED_BY_DEFAULT": "No rule allows this and the default between VLANs is deny.",
     "DENY_VIOLATION": "An explicit deny rule says this must not happen.",
     "COULD_NOT_CHECK": "The flow record lacks an address, protocol or port, so it could not be checked.",
+}
+
+EXPLAIN_PROBE = {  # the same for test connections
+    "HOLDS": "The test connection went as the policy expects.",
+    "VIOLATION": "The policy blocks this path, but the test connection succeeded.",
+    "PATH_UNAVAILABLE": "The policy allows this path and both ends were up, but the test connection failed.",
+    "COULD_NOT_TEST": "The test gave no clear answer. This is not a pass.",
 }
 
 Network = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
@@ -102,6 +120,10 @@ FlowKey = tuple[Optional[str], Optional[str], Optional[int], Optional[int], Opti
 
 class GooseFenceError(ValueError):
     """A problem with the policy, the settings or an input file. Exit status 2."""
+
+
+class RefusedError(RuntimeError):
+    """A probe run is not allowed now. Exit status 4."""
 
 
 class ScorerError(RuntimeError):
@@ -481,16 +503,16 @@ def parse_active(raw: Any, vlans: dict[str, Vlan]) -> ActiveChecks:
                 raise GooseFenceError(f"{spot} repeats probe {first.id} with another expectation")
             duplicates.append(probe_id)
 
-    active = ActiveChecks(_flag(raw["enabled"], f"{where}.enabled"), tuple(probes.values()), tuple(duplicates),
-                          tuple(never_networks), never_ports, **values)
-    for probe in active.probes:
-        if active.excluded(probe.dst, probe.port):
+    section = ActiveChecks(_flag(raw["enabled"], f"{where}.enabled"), tuple(probes.values()), tuple(duplicates),
+                           tuple(never_networks), never_ports, **values)
+    for probe in section.probes:
+        if section.excluded(probe.dst, probe.port):
             raise GooseFenceError(f"{where}: probe {probe.id} is aimed at a target on the never_probe list")
     # Silently leaving out what does not fit would look like a check that passed.
     for name in vlans:
-        if sum(p.src_vlan == name for p in active.probes) > active.max_connections:
+        if sum(p.src_vlan == name for p in section.probes) > section.max_connections:
             raise GooseFenceError(f"{where}: VLAN {name} has more probes than max_connections")
-    return active
+    return section
 
 
 def parse_policy(raw: Any) -> Policy:
@@ -748,6 +770,7 @@ class Matcher:
 # tuple of names for a code, which must come with a matching "<field>_name".
 FLOW_ANSWER = {"verdict": VERDICTS, "severity": SEVERITIES, "alert": bool, "deviates": bool, "learn": bool}
 PLAN_ANSWER = {"expected": EXPECTED, "decision": DECISIONS}
+RESULT_ANSWER = {"expected": EXPECTED, "verdict": PROBE_VERDICTS, "severity": SEVERITIES, "alert": bool}
 
 
 def _check_answer(raw: Any, shape: dict[str, Any]) -> dict[str, Any]:
@@ -880,14 +903,20 @@ def ingest_payload(report: dict[str, Any]) -> dict[str, Any]:
     metadata["learning"] = report["learning"]["enabled"]
     metadata["baseline_frozen"] = report["learning"]["baseline_frozen"]
     metadata["events_omitted"] = max(0, report["findings_total"] - MAX_EVENTS)
+    events = [_event(f) for f in report["findings"][:MAX_EVENTS]]
+    return _payload(report, metadata, events, report["flows"]["distinct"])
+
+
+def _payload(report: dict[str, Any], metadata: dict[str, Any], events: list[dict[str, Any]],
+             rows: int) -> dict[str, Any]:
+    """Wrap events the way POST /api/ingest expects them."""
     metadata["run_summary"] = {
-        "status": report["status"], "engine": "rattle", "rows_processed": report["flows"]["distinct"],
+        "status": report["status"], "engine": "rattle", "rows_processed": rows,
         "duration_ms": report["duration_ms"], "error": "; ".join(report["problems"])[:300],
     }
     return {
         "tool_id": TOOL_ID, "display_name": "GooseFence", "version": VERSION,
-        "description": "Passive check of declared rules between VLANs",
-        "metadata": metadata, "events": [_event(f) for f in report["findings"][:MAX_EVENTS]],
+        "description": "Check of declared rules between VLANs", "metadata": metadata, "events": events,
     }
 
 
@@ -1025,11 +1054,11 @@ def plan_probes(policy: Policy, settings: Settings, probes: Collection[Probe],
                 **switches: bool) -> list[dict[str, Any]]:
     """Ask the verified core whether each probe may be sent. switches are the flags that
     do not follow from the policy text."""
-    active = policy.active
+    section = policy.active
     rows = [{
         **probe_flags(policy, settings, probe),
-        "honeypot": active is None or active.excluded(probe.dst, probe.port),
-        "target_listed": active is not None and probe in active.probes,
+        "honeypot": section is None or section.excluded(probe.dst, probe.port),
+        "target_listed": section is not None and probe in section.probes,
         "written": probe.expect,
         **switches,
     } for probe in probes]
@@ -1064,10 +1093,289 @@ def run_probe(args: argparse.Namespace, policy: Policy, settings: Settings) -> i
     probes = [p for p in policy.active.probes if p.src_vlan == args.vlan]
     if not probes:
         raise GooseFenceError("the policy lists no probe from this VLAN")
-    if not args.dry_run:
-        raise GooseFenceError("only --dry-run is available yet")
-    print(json.dumps(dry_run(policy, settings, probes), indent=1))
-    return 0
+    if args.dry_run:
+        print(json.dumps(dry_run(policy, settings, probes), indent=1))
+        return 0
+
+    # Ask before anything else happens: without both enable steps no socket is even created.
+    first = plan_probes(policy, settings, probes, policy_enabled=still_enabled(policy, settings),
+                        command_enabled=args.active, dry_run=False, source_matches=True, limits_remaining=True)
+    if any(a["decision_name"] == "NOT_ENABLED" for a in first):
+        raise RefusedError("test connections are off; they need \"enabled\": true in the policy's active_checks,"
+                           f" --active on the command line, and no {STOP_FILE} file in the data folder")
+    with probe_lock(settings.data_dir):
+        check_interval(settings.data_dir, policy.active.minutes_between_runs)
+        results, status = send_probes(policy, settings, probes, args.active)
+        path = Path(args.results) if args.results else settings.data_dir / "probe-results.json"
+        write_json(path, {"version": 1, "kind": "probe_results", "policy_sha256": policy.digest, "vlan": args.vlan,
+                          **results})
+    sent = sum(r["outcome"] != "NOT_ATTEMPTED" for r in results["results"])
+    print(f"goosefence: {sent} of {len(probes)} connection(s) tried"
+          + (f"; stopped: {results['stopped']}" if results["stopped"] else ""))
+    return status
+
+
+STOP_FILE = "probes.disabled"  # an empty file with this name in the data folder stops all probes
+
+
+def still_enabled(policy: Policy, settings: Settings) -> bool:
+    """Read the switches again: the stop file, and the policy file itself. Any change to the
+    policy during a run also counts as off, because the run no longer matches it."""
+    if (settings.data_dir / STOP_FILE).exists() or policy.active is None or not policy.active.enabled:
+        return False
+    try:
+        return load_policy(settings.policy).digest == policy.digest
+    except GooseFenceError:
+        return False
+
+
+@contextlib.contextmanager
+def probe_lock(data_dir: Path) -> Iterator[None]:
+    """Allow one probe run at a time. Refuses instead of waiting, so runs cannot queue up."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with (data_dir / "goosefence-probe.lock").open("w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RefusedError("another probe run is active") from None
+        yield
+
+
+def check_interval(data_dir: Path, minutes: int) -> None:
+    """Refuse a run that comes too soon after the last one, and note the start of this one.
+    A start time in the future (a clock that was wrong) refuses as well."""
+    path = data_dir / "probe-last-run.json"
+    now = int(time.time() * 1000)
+    if path.exists():
+        raw = _fields(read_json(path, path.name, 4096), path.name, "started_ms")
+        last = _number(raw["started_ms"], f"{path.name}: started_ms", 0, 2**53)
+        if now - last < minutes * 60_000:
+            raise RefusedError(f"the last probe run started less than {minutes} minutes ago")
+    write_json(path, {"started_ms": now})
+
+
+def send_probes(policy: Policy, settings: Settings, probes: list[Probe], command_enabled: bool
+                ) -> tuple[dict[str, Any], int]:
+    """Open the listed connections one after another. The core is asked again right before
+    each one, with the switches, the source address and the limits as they are then."""
+    section = policy.active
+    assert section is not None
+    results = [{**describe_probe(p), "ts_ms": None, "decision": None, "outcome": "NOT_ATTEMPTED"} for p in probes]
+    started_ms, started = int(time.time() * 1000), time.monotonic()
+    connections, stopped, status = 0, None, 0
+
+    def time_left() -> float:
+        """Seconds until the limit for the whole run."""
+        return section.max_runtime_seconds - (time.monotonic() - started)
+
+    try:
+        for probe, result in zip(probes, results):
+            if connections:
+                time.sleep(min(section.seconds_between, max(0.0, time_left())))
+            enabled = still_enabled(policy, settings)
+            answer = plan_probes(
+                policy, settings, [probe], policy_enabled=enabled, command_enabled=command_enabled, dry_run=False,
+                source_matches=enabled and active.can_bind(probe.src),
+                limits_remaining=connections < section.max_connections and time_left() >= section.timeout_seconds,
+            )[0]
+            if answer["decision_name"] != "SEND":
+                result["decision"] = answer["decision_name"]
+            if answer["decision_name"] == "NOT_ENABLED":
+                stopped = "test connections were switched off or the policy changed"
+                break
+            if answer["decision_name"] != "SEND":
+                continue
+            if time_left() < section.timeout_seconds:  # the core itself took too long to answer
+                result["decision"] = "LIMIT_REACHED"
+                continue
+            connections += 1
+            # Set together, and before connecting: an interrupted connection is on record as ERROR.
+            result.update(ts_ms=int(time.time() * 1000), decision="SEND", outcome="ERROR")
+            result["outcome"] = active.connect_once(probe.src, probe.dst, probe.port, section.timeout_seconds)
+    except KeyboardInterrupt:
+        stopped = "interrupted"
+    except ScorerError as exc:
+        stopped, status = f"couldn't check: {exc}", 3
+    return {"started_ms": started_ms, "ended_ms": int(time.time() * 1000), "stopped": stopped,
+            "results": results}, status
+
+
+# ---------------------------------------------------------------------------
+# Evaluating collected results
+# ---------------------------------------------------------------------------
+def load_results(path: Path, policy: Policy) -> dict[str, Any]:
+    """Read one result file. Every result must belong to a probe that this policy lists in
+    exactly the same way: results that fit nothing are an error and not silently ignored."""
+    what = path.name
+    raw = _fields(read_json(path, what, MAX_BASELINE_BYTES), what,
+                  "version kind policy_sha256 vlan started_ms ended_ms stopped results")
+    _number(raw["version"], f"{what}: version", 1, 1)
+    _choice(raw["kind"], f"{what}: kind", ("probe_results",))
+    for name in ("started_ms", "ended_ms"):
+        _number(raw[name], f"{what}: {name}", 0, 2**53)
+    if raw["stopped"] is not None and not isinstance(raw["stopped"], str):
+        raise GooseFenceError(f"{what}: stopped must be text or null")
+    listed = {p.id: p for p in policy.active.probes if p.src_vlan == raw["vlan"]} if policy.active else {}
+    if not listed:
+        raise GooseFenceError(f"{what}: the policy lists no probe from this VLAN")
+    found: dict[str, dict[str, Any]] = {}
+    for i, item in enumerate(_list(raw["results"], f"{what}: results", MAX_PROBES, low=0)):
+        where = f"{what}: results[{i}]"
+        _fields(item, where, "id src_vlan src dst_vlan dst port ts_ms decision outcome")
+        probe = listed.get(item["id"]) if isinstance(item["id"], str) else None
+        if probe is None or describe_probe(probe) != {k: item[k] for k in describe_probe(probe)}:
+            raise GooseFenceError(f"{where} is not a probe of this policy")
+        if probe.id in found:
+            raise GooseFenceError(f"{where} appears twice")
+        _choice(item["outcome"], f"{where}.outcome", OUTCOMES)
+        attempted = item["outcome"] != "NOT_ATTEMPTED"
+        if item["decision"] is not None:
+            _choice(item["decision"], f"{where}.decision", DECISIONS)
+        if attempted != (item["decision"] == "SEND") or attempted != (item["ts_ms"] is not None):
+            raise GooseFenceError(f"{where} contradicts itself")
+        if attempted:
+            _number(item["ts_ms"], f"{where}.ts_ms", 0, 2**53)
+        found[probe.id] = item
+    raw["results"] = found
+    return raw
+
+
+class HealthSnapshot:
+    """What the operator's own monitoring says about probes and targets, with times."""
+
+    def __init__(self, path: Optional[Path], max_age_minutes: int) -> None:
+        """Read the snapshot strictly. Without a file everything counts as missing."""
+        self.max_age_ms = max_age_minutes * 60_000
+        self.entries: dict[tuple, tuple[bool, int]] = {}
+        if path is None:
+            return
+        what = path.name
+        raw = _fields(read_json(path, what, MAX_BASELINE_BYTES), what, "version probes targets")
+        _number(raw["version"], f"{what}: version", 1, 1)
+        for kind, names in (("probes", "src"), ("targets", "dst port")):
+            for i, item in enumerate(_list(raw[kind], f"{what}: {kind}", 5000, low=0)):
+                where = f"{what}: {kind}[{i}]"
+                _fields(item, where, f"{names} up checked_ms")
+                address = item["src" if kind == "probes" else "dst"]
+                try:
+                    if not isinstance(address, str):
+                        raise ValueError
+                    key: tuple = (netflow.canonical_ip(address),)
+                except ValueError:
+                    raise GooseFenceError(f"{where} needs a literal IP address") from None
+                if kind == "targets":
+                    key += (_number(item["port"], f"{where}.port", 1, 65535),)
+                if key in self.entries:
+                    raise GooseFenceError(f"{where} appears twice")
+                self.entries[key] = (_flag(item["up"], f"{where}.up"),
+                                     _number(item["checked_ms"], f"{where}.checked_ms", 0, 2**53))
+
+    def at(self, key: tuple, ts_ms: Optional[int]) -> str:
+        """State of a probe (address,) or target (address, port) at the time of a connection.
+        Information from long before or long after that moment says nothing about it."""
+        if key not in self.entries or ts_ms is None:
+            return "MISSING"
+        up, checked_ms = self.entries[key]
+        if abs(ts_ms - checked_ms) > self.max_age_ms:
+            return "STALE"
+        return "UP" if up else "DOWN"
+
+
+def evaluate_results(files: list[dict[str, Any]], health: HealthSnapshot, policy: Policy, settings: Settings
+                     ) -> tuple[dict[str, Any], int]:
+    """Have the verified core judge collected results and build the report and exit status."""
+    section = policy.active
+    assert section is not None
+    begun, now = time.monotonic(), int(time.time() * 1000)
+    problems, status = [], 0
+    checks: list[dict[str, Any]] = []
+    rows: list[dict[str, int]] = []
+    for data in files:
+        name = data["vlan"]
+        if data["stopped"]:
+            problems.append(f"the run in VLAN {name} was stopped early")
+        if data["policy_sha256"] != policy.digest:
+            problems.append(f"the probe in VLAN {name} used another version of the policy")
+        if not -5 * 60_000 <= now - data["ended_ms"] <= 2 * section.minutes_between_runs * 60_000:
+            problems.append(f"the results from VLAN {name} are not current")
+        for probe in (p for p in section.probes if p.src_vlan == name):
+            # A listed probe without a result is judged as well, so that it cannot go unnoticed.
+            result = data["results"].get(probe.id, {"ts_ms": None, "decision": None, "outcome": "NOT_ATTEMPTED"})
+            states = (health.at((probe.src,), result["ts_ms"]),
+                      health.at((probe.dst, probe.port), result["ts_ms"]))
+            checks.append({**describe_probe(probe), "src_vlan_id": policy.vlans[probe.src_vlan].id,
+                           "dst_vlan_id": policy.vlans[probe.dst_vlan].id,
+                           "ts_ms": result["ts_ms"], "run_ended_ms": data["ended_ms"],
+                           "decision": result["decision"], "outcome": result["outcome"],
+                           "probe_health": states[0], "target_health": states[1]})
+            rows.append({**probe_flags(policy, settings, probe), "outcome": OUTCOMES.index(result["outcome"]),
+                         "probe_health": HEALTH.index(states[0]), "target_health": HEALTH.index(states[1])})
+    for name in sorted({p.src_vlan for p in section.probes} - {d["vlan"] for d in files}):
+        problems.append(f"there are no results from VLAN {name}")
+
+    verdicts = dict.fromkeys(PROBE_VERDICTS, 0)
+    try:
+        answers = ask_core(rows, RESULT_COLUMNS, RESULT_ANSWER, settings.rattle_bin, settings.rattle_timeout,
+                           "--result")
+        for check, answer in zip(checks, answers):
+            verdict = answer["verdict_name"]
+            verdicts[verdict] += 1
+            check.update(expected=answer["expected_name"], verdict=verdict, severity=answer["severity"],
+                         severity_label=SEVERITIES[answer["severity"]], alert=answer["alert"],
+                         meaning=EXPLAIN_PROBE[verdict])
+        checks.sort(key=lambda c: -c["severity"])
+        if verdicts["COULD_NOT_TEST"]:
+            problems.append(f"{verdicts['COULD_NOT_TEST']} connection(s) could not be tested")
+    except ScorerError as exc:
+        problems.insert(0, f"couldn't check any result: {exc}")
+        verdicts["COULD_NOT_TEST"], checks, status = len(rows), [], 3
+    return {
+        "tool": TOOL_ID, "version": VERSION, "mode": "active",
+        "status": "error" if status else "degraded" if problems else "ok",
+        "problems": problems, "policy_sha256": policy.digest,
+        "duration_ms": int((time.monotonic() - begun) * 1000),
+        "verdicts": verdicts,
+        "findings_total": sum(c["alert"] for c in checks),
+        "checks": checks,
+        "note": "Only the listed connections were tested, at the time shown.",
+    }, status
+
+
+def _probe_event(check: dict[str, Any]) -> dict[str, Any]:
+    """One judged test connection as a GooseWatch event."""
+    ts_ms = check["ts_ms"] or check["run_ended_ms"]
+    identity = json.dumps([check[k] for k in ("id", "src", "dst", "port", "verdict")] + [ts_ms])
+    return {
+        "id": f"{TOOL_ID}:probe:{hashlib.sha256(identity.encode()).hexdigest()[:24]}",
+        "ts_ms": ts_ms,
+        "kind": "vlan_policy",
+        "event_key": f"GOOSEFENCE_PROBE_{check['verdict']}",
+        "title": f"VLAN test connection: {check['src_vlan']} to {check['dst_vlan']}, TCP/{check['port']}",
+        "message": f"GooseFence's own test {check['id']} from {check['src']} ({check['src_vlan']}) to {check['dst']}"
+                   f" ({check['dst_vlan']}), TCP/{check['port']}: {check['outcome'].lower().replace('_', ' ')}."
+                   f" {check['meaning']} Alert only, no firewall rule was changed.",
+        "src_ip": check["src"], "src_vlan": check["src_vlan_id"], "src_network": check["src_vlan"],
+        "dst_ip": check["dst"], "dst_vlan": check["dst_vlan_id"], "dst_network": check["dst_vlan"],
+        "dst_port": check["port"], "proto": "TCP",
+        "risk_code": check["severity"], "risk_label": check["severity_label"],
+        "flags_mask": 0, "flags_csv": f"test_connection,{check['verdict'].lower()}",
+        "actionable": 1, "known_noise": 0,
+    }
+
+
+def run_evaluate(args: argparse.Namespace, policy: Policy, settings: Settings) -> int:
+    """The evaluate command: import result files and judge them. Opens no connection."""
+    if policy.active is None:
+        raise GooseFenceError("the policy has no active_checks section")
+    files = [load_results(Path(name), policy) for name in args.files]
+    if len({data["vlan"] for data in files}) != len(files):
+        raise GooseFenceError("two result files come from the same VLAN")
+    health = HealthSnapshot(Path(args.health) if args.health else None, policy.active.health_max_age_minutes)
+    report, status = evaluate_results(files, health, policy, settings)
+    events = [_probe_event(c) for c in report["checks"] if c["alert"]]
+    metadata = {k: report[k] for k in ("mode", "verdicts", "findings_total")}
+    deliver(args, report, _payload(report, metadata, events[:MAX_EVENTS], len(report["checks"])))
+    return status
 
 
 # ---------------------------------------------------------------------------
@@ -1084,7 +1392,7 @@ def _minutes(text: str) -> float:
 def build_parser() -> argparse.ArgumentParser:
     """Define the commands."""
     parser = argparse.ArgumentParser(prog="goosefence.py",
-                                     description="Passive, alert-only check of rules between VLANs")
+                                     description="Alert-only check of rules between VLANs")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check-policy", help="check the policy and settings, then stop")
     listen = commands.add_parser("listen", help="receive flow exports for a limited time and check them")
@@ -1099,7 +1407,13 @@ def build_parser() -> argparse.ArgumentParser:
     probe = commands.add_parser("probe", help="test the listed connections from one VLAN (opt-in, off by default)")
     probe.add_argument("--vlan", required=True, metavar="NAME", help="the VLAN that this machine is in")
     probe.add_argument("--dry-run", action="store_true", help="only list the connections; opens none")
-    for command in (listen, replay):
+    probe.add_argument("--active", action="store_true",
+                       help="really open the connections; also needs \"enabled\": true in the policy")
+    probe.add_argument("--results", metavar="FILE", help="result file (default: probe-results.json in the data folder)")
+    evaluate = commands.add_parser("evaluate", help="judge collected probe result files; opens no connection")
+    evaluate.add_argument("files", nargs="+", metavar="RESULTS")
+    evaluate.add_argument("--health", metavar="FILE", help="snapshot that says which probes and targets were up")
+    for command in (listen, replay, evaluate):
         command.add_argument("--report", metavar="FILE", help="write the report here instead of to standard output")
         command.add_argument("--ingest-file", metavar="FILE",
                              help="also write a GooseWatch /api/ingest body here (nothing is sent)")
@@ -1125,8 +1439,14 @@ def run_check(args: argparse.Namespace, policy: Policy, settings: Settings) -> i
         if run.capture:
             run.capture.close()
     report, status = run.report()
+    deliver(args, report, ingest_payload(report))
+    return status
+
+
+def deliver(args: argparse.Namespace, report: dict[str, Any], payload: dict[str, Any]) -> None:
+    """Write the report and, if asked for, the GooseWatch file. Nothing is sent."""
     if args.ingest_file:
-        write_json(Path(args.ingest_file), ingest_payload(report))
+        write_json(Path(args.ingest_file), payload)
     if args.report:
         write_json(Path(args.report), report)
         print(f"goosefence: {report['status']}, {report['findings_total']} finding(s)")
@@ -1134,7 +1454,6 @@ def run_check(args: argparse.Namespace, policy: Policy, settings: Settings) -> i
         print(json.dumps(report, indent=1))
     for problem in report["problems"]:
         print(f"goosefence: {problem}", file=sys.stderr)
-    return status
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -1153,10 +1472,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0
         if args.command == "probe":
             return run_probe(args, policy, settings)
+        if args.command == "evaluate":
+            return run_evaluate(args, policy, settings)
         return run_check(args, policy, settings)
     except ScorerError as exc:
         print(f"goosefence: couldn't check: {exc}", file=sys.stderr)
         return 3
+    except RefusedError as exc:
+        print(f"goosefence: refused: {exc}", file=sys.stderr)
+        return 4
     except (GooseFenceError, netflow.CaptureError) as exc:
         print(f"goosefence: {exc}", file=sys.stderr)
         return 2
