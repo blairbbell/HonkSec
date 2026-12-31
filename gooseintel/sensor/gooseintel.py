@@ -616,6 +616,77 @@ def passive_shodan_internetdb(ip: str) -> dict:
 # ---------------------------------------------------------------------------
 # Upgrade 1 + Upgrade 4: GooseWatch SQLite Local Attack Profiler (?mode=ro)
 # ---------------------------------------------------------------------------
+# Tokens that indicate a failed, unauthorized, or security-sensitive admin
+# audit event; such events are NEVER treated as benign owner admin logins.
+_ADMIN_AUDIT_DENY_TOKENS = (
+    "fail", "failed", "denied", "reject", "invalid", "unauthorized",
+    "brute", "locked", "blocked", "suspicious", "compromis",
+)
+_ADMIN_AUDIT_MUTATION_TOKENS = (
+    "firewall", "nat", "vpn", "role", "user_added", "admin_added",
+    "password", "ssh_key", "authorized_keys", "policy", "port_forward",
+)
+_ADMIN_AUDIT_SUCCESS_PHRASES = (
+    "accessed network",
+    "admin accessed",
+    "logged in to unifi",
+    "accessed unifi",
+)
+
+
+def _row_field(row: sqlite3.Row | dict, key: str, default: str = "") -> str:
+    """Safely read a string field from either a sqlite3.Row or a plain dict."""
+    try:
+        if isinstance(row, dict):
+            val = row.get(key, default)
+        else:
+            val = row[key] if key in row.keys() else default
+    except (KeyError, IndexError, TypeError):
+        val = default
+    return str(val if val is not None else default)
+
+
+def _is_event_owner_admin_audit(row: sqlite3.Row | dict) -> bool:
+    """
+    Return True ONLY when an event is a successful, routine owner admin-audit
+    access event (for example, GooseSentinel/UniFi "Network Accessed" when the
+    owner opens the gateway UI or mobile app from a public IP).
+
+    Why this exists:
+      GooseSentinel is an internal sensor, so without this guard its UniFi
+      admin-login audit events look like post-perimeter "reached LAN" attacks
+      and get floored to score >= 70 (HIGH/CRITICAL).
+
+    Safety invariants:
+      - Only matches source_tool in ("goosesentinel", "unifi").
+      - Never matches failed/denied/brute-force logins.
+      - Never matches firewall, NAT, VPN, role, user, password, or SSH-key
+        mutations, so an attacker modifying gateway policy still scores high.
+    """
+    tool = _row_field(row, "source_tool").strip().lower()
+    if tool not in ("goosesentinel", "unifi"):
+        return False
+
+    code = _row_field(row, "event_code").strip().lower()
+    title = _row_field(row, "title").strip().lower()
+    msg = _row_field(row, "message").strip().lower()
+    noise_reason = _row_field(row, "noise_reason").strip().lower()
+    combined = f"{code} {title} {msg}"
+
+    if any(tok in combined for tok in _ADMIN_AUDIT_DENY_TOKENS):
+        return False
+    if any(tok in combined for tok in _ADMIN_AUDIT_MUTATION_TOKENS):
+        return False
+
+    if code.startswith("unifi_audit_network_accessed") or "network accessed" in title:
+        return True
+    if noise_reason == "routine-unifi-client-audit":
+        return True
+    if code.startswith("unifi_audit_") and any(p in combined for p in _ADMIN_AUDIT_SUCCESS_PHRASES):
+        return True
+    return False
+
+
 def _is_event_blocked(row: sqlite3.Row) -> bool:
     """
     Determine whether an event represents traffic blocked/dropped at the WAN
@@ -644,8 +715,12 @@ def _is_event_reached_lan(row: sqlite3.Row, is_blocked: bool) -> bool:
     Return True ONLY when an event shows an external IP genuinely reached an
     internal host/service, triggered an internal sensor (GooseTrap/Sentinel/Eye/
     Beacon), or passed through the perimeter without being blocked.
+    Successful owner admin-audit access events (e.g. UniFi "Network Accessed")
+    are excluded so routine gateway logins never count as reached-LAN attacks.
     """
     if is_blocked:
+        return False
+    if _is_event_owner_admin_audit(row):
         return False
     tool = str(row["source_tool"] or "").lower()
     kind = str(row["kind"] or "").lower()
@@ -718,8 +793,8 @@ def scan_external_ips_with_profiles() -> dict[str, dict]:
         rows_24h = con.execute(
             """
             SELECT ts_ms, src_ip, dst_ip, dst_port, severity, risk_code, risk_label,
-                   source_tool, kind, title, policy_name, wan_inbound, known_noise,
-                   crowdsec_blocked, actionable, raw_json
+                   source_tool, kind, event_code, title, message, policy_name, wan_inbound,
+                   known_noise, noise_reason, crowdsec_blocked, actionable, raw_json
             FROM events
             WHERE ts_ms >= ?
               AND src_ip != ''
@@ -735,6 +810,11 @@ def scan_external_ips_with_profiles() -> dict[str, dict]:
         for r in rows_24h:
             ip = str(r["src_ip"] or "").strip()
             if not is_public_routable_ip(ip):
+                continue
+
+            # Successful owner admin-audit events (e.g. UniFi "Network Accessed")
+            # are legitimate gateway management activity, not attack evidence.
+            if _is_event_owner_admin_audit(r):
                 continue
 
             s24 = ipv4_slash24(ip)
