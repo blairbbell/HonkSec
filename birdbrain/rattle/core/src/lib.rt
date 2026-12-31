@@ -34,10 +34,11 @@
 //!
 //! Verification Invariants (all discharged with ZERO axioms):
 //!   - Compiled under #![total]: guaranteed never to panic, overflow, or loop.
-//!   - add_score_clamped: proved bounded in 0..=100 without arithmetic wrap.
+//!   - add_score_clamped: proved exact against specs.add_score_clamped
+//!     (min(100, cur + delta)) and bounded in 0..=100 without arithmetic wrap.
 //!   - compute_deviation_score: proved bounded in 0..=100.
-//!   - classify_host: proved bounded in 0..=4.
-//!   - evaluate_severity: proved bounded in 0..=4.
+//!   - classify_host: proved exact against specs.classify_host and bounded in 0..=4.
+//!   - evaluate_severity: proved exact against specs.evaluate_severity and bounded in 0..=4.
 //!   - is_learning_mode: proved exact against specs.in_learning_mode.
 //!   - is_suppress_eligible: proved exact against specs.suppress_eligible.
 //!   - is_alertable: proved exact against specs.alertable.
@@ -65,9 +66,11 @@ pub const MIN_MATURITY_DAYS: u32 = 7;
 
 /// Safely adds a score increment to a running deviation score, clamping at 100
 /// without any possibility of u8 overflow.
-/// Proved bounded in 0..=100.
+/// Proved exact against specs.add_score_clamped, i.e. result == min(100, cur + delta),
+/// and still proved bounded in 0..=100.
 pub fn add_score_clamped(cur: u8, delta: u8) -> u8
-    ensures { result ≤ 100 }
+    ensures { result ≡ specs.add_score_clamped cur delta }
+    ensures bounded { result ≤ 100 }
 {
     if cur >= 100 {
         100
@@ -205,14 +208,16 @@ pub fn compute_deviation_score(
 /// During the initial 7-day learning window (days_observed < 7 and unfrozen),
 /// hosts without sensitive port probes classify as CLASS_LEARNING so brand-new
 /// devices never spam CRITICAL alerts on day one.
-/// Proved bounded in 0..=4.
+/// Proved exact against specs.classify_host (the same first-match rule order)
+/// and still proved bounded in 0..=4.
 pub fn classify_host(
     days_observed: u32,
     baseline_frozen: u8,
     sensitive_port_probes: u32,
     deviation_score: u8,
 ) -> u8
-    ensures { result ≤ 4 }
+    ensures { result ≡ specs.classify_host days_observed baseline_frozen sensitive_port_probes deviation_score }
+    ensures bounded { result ≤ 4 }
 {
     if is_learning_mode(days_observed, baseline_frozen, sensitive_port_probes) {
         CLASS_LEARNING
@@ -228,13 +233,15 @@ pub fn classify_host(
 }
 
 /// Maps a verified behavioral classification and score into a 0..=4 severity.
-/// Proved bounded in 0..=4.
+/// Proved exact against specs.evaluate_severity (the same first-match rule
+/// order) and still proved bounded in 0..=4.
 pub fn evaluate_severity(
     classification: u8,
     deviation_score: u8,
     sensitive_port_probes: u32,
 ) -> u8
-    ensures { result ≤ 4 }
+    ensures { result ≡ specs.evaluate_severity classification deviation_score sensitive_port_probes }
+    ensures bounded { result ≤ 4 }
 {
     if classification == CLASS_SEVERE_DEVIATION {
         if sensitive_port_probes >= 2 || deviation_score >= 85 {
