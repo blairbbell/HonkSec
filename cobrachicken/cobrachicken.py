@@ -35,6 +35,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+# Optional shared FlightSchool run-registration recognizer (off unless configured).
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+try:
+    from honksec_common.flightschool_runs import (
+        load_registered_runs as _load_fs_runs,
+        match_registered_flightschool_run as _match_fs_run,
+    )
+except Exception:
+    _load_fs_runs = None
+    _match_fs_run = None
+
 # ---------------------------------------------------------------------------
 # Configuration defaults (overridable via environment variables)
 # ---------------------------------------------------------------------------
@@ -537,6 +550,7 @@ def ingest_jsonl_stream(
     server_ssh: Optional[str] = None,
     dedup_window_sec: int = DEFAULT_DEDUP_WINDOW_SEC,
     allowlist: Iterable[tuple[str, str]] = DEFAULT_BENIGN_ALLOWLIST,
+    flightschool_records_dir: Optional[str | Path] = None,
 ) -> dict[str, int]:
     """
     Ingest a stream of Tetragon or tracefs-fallback JSONL lines, filter
@@ -547,11 +561,13 @@ def ingest_jsonl_stream(
     stats = {
         "parsed": 0,
         "allowlisted": 0,
+        "flightschool_recognized": 0,
         "deduped": 0,
         "stored": 0,
         "alertable": 0,
         "malformed": 0,
     }
+    fs_runs = _load_fs_runs(flightschool_records_dir) if _load_fs_runs is not None else []
 
     batch_events: list[ProcessEvent] = []
     batch_rows: list[tuple[str, IndicatorVector]] = []
@@ -601,6 +617,28 @@ def ingest_jsonl_stream(
             stats["deduped"] += 1
             continue
 
+        # Recognize events belonging to an active, controller-registered
+        # FlightSchool test run (never a blanket /tmp exclusion). Events are
+        # still recorded in SQLite for full auditability, but alertable is 0.
+        fs_match = (
+            _match_fs_run(
+                ts_ms=ev.ts_ms,
+                container_name=ev.container_name,
+                container_id=ev.container_id,
+                binary=ev.binary,
+                arguments=ev.arguments,
+                records=fs_runs,
+            )
+            if (_match_fs_run is not None and fs_runs)
+            else None
+        )
+        reason_codes = list(res["reason_codes"])
+        is_alertable = bool(res["alertable"])
+        if fs_match is not None:
+            is_alertable = False
+            reason_codes.append(f"registered-flightschool-run:{fs_match['run_id']}")
+            stats["flightschool_recognized"] += 1
+
         conn.execute(
             """
             INSERT OR IGNORE INTO cobrachicken_events (
@@ -628,14 +666,14 @@ def ingest_jsonl_stream(
                 str(res["severity"]),
                 int(res["severity_code"]),
                 int(res["reason_mask"]),
-                json.dumps(res["reason_codes"]),
-                1 if res["alertable"] else 0,
+                json.dumps(reason_codes),
+                1 if is_alertable else 0,
                 1,
                 now_ms,
             ),
         )
         stats["stored"] += 1
-        if res["alertable"]:
+        if is_alertable:
             stats["alertable"] += 1
 
     conn.commit()

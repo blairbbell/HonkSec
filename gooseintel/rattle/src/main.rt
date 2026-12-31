@@ -25,11 +25,12 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process;
 
-const VERSION: &str = "1.0.0";
+const VERSION: &str = "1.1.0";
 
 /// Parsed CLI options.
 struct Config {
     audit: bool,
+    guardrails: bool,
     input_path: Option<String>,
     summary: bool,
 }
@@ -66,7 +67,7 @@ impl SummaryCounts {
 /// Prints CLI usage instructions to stdout.
 fn print_usage() {
     println!(
-        "gooseintel-audit {} - Formally verified HonkSec passive threat-intel classifier\n\nUSAGE:\n  gooseintel-audit --audit [--input <path>] [--summary]\n  gooseintel-audit --version\n  gooseintel-audit --help\n\nINPUT TSV (11 columns, tab-separated):\n  ip  is_tor  crowdsec_banned  shodan_vuln_count  shodan_open_ports  is_scanner_tag  is_cloud_vps  is_bulletproof_or_proxy  event_count_24h  max_event_sev  in_kill_chain\n\nOUTPUT TSV (6 columns):\n  ip  category  severity  risk_score  actionable  attribution_note",
+        "gooseintel-audit {} - Formally verified HonkSec passive threat-intel classifier\n\nUSAGE:\n  gooseintel-audit --audit [--input <path>] [--summary]\n  gooseintel-audit --guardrails [--input <path>]\n  gooseintel-audit --version\n  gooseintel-audit --help\n\nINPUT TSV (11 columns, tab-separated):\n  ip  is_tor  crowdsec_banned  shodan_vuln_count  shodan_open_ports  is_scanner_tag  is_cloud_vps  is_bulletproof_or_proxy  event_count_24h  max_event_sev  in_kill_chain\n\nOUTPUT TSV (6 columns):\n  ip  category  severity  risk_score  actionable  attribution_note",
         VERSION
     );
 }
@@ -76,6 +77,7 @@ fn parse_args() -> Result<Config, String> {
     let args: Vec<String> = env::args().collect();
     let mut cfg = Config {
         audit: false,
+        guardrails: false,
         input_path: None,
         summary: false,
     };
@@ -94,6 +96,9 @@ fn parse_args() -> Result<Config, String> {
             "--audit" | "--classify" => {
                 cfg.audit = true;
             }
+            "--guardrails" => {
+                cfg.guardrails = true;
+            }
             "--summary" => {
                 cfg.summary = true;
             }
@@ -111,8 +116,8 @@ fn parse_args() -> Result<Config, String> {
         i += 1;
     }
 
-    if !cfg.audit {
-        return Err("missing required flag --audit (or --classify; use --help)".to_string());
+    if !cfg.audit && !cfg.guardrails {
+        return Err("missing required flag --audit or --guardrails (use --help)".to_string());
     }
     Ok(cfg)
 }
@@ -353,6 +358,68 @@ fn process_stream<R: BufRead, W: Write>(
     Ok(())
 }
 
+/// Parses an unsigned 8-bit integer safely, saturating values > 255.
+fn parse_u8_sat(tok: &str) -> Result<u8, String> {
+    let v: u64 = tok.trim().parse().map_err(|_| format!("invalid u8: '{}'", tok))?;
+    if v > 255 { Ok(255) } else { Ok(v as u8) }
+}
+
+/// Processes 7-column TSV rows for --guardrails mode and emits 5-column verdicts:
+///   Input:  ip  raw_score  raw_sev  raw_actionable  flags  reached_max_sev  raw_max_sev
+///   Output: ip  rattle_max_sev  risk_score  severity  actionable
+fn process_guardrails_stream<R: BufRead, W: Write>(
+    reader: R,
+    writer: &mut W,
+) -> io::Result<()> {
+    let mut line_num: u64 = 0;
+    for line_res in reader.lines() {
+        let line = line_res?;
+        line_num += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("ip\traw_score\t") {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() != 7 {
+            eprintln!(
+                "gooseintel-audit: skipping malformed guardrails line {} (expected 7 cols, got {})",
+                line_num,
+                cols.len()
+            );
+            continue;
+        }
+        let ip = cols[0].trim();
+        if ip.is_empty() {
+            continue;
+        }
+        let raw_score = match parse_u8_sat(cols[1]) { Ok(v) => v, Err(e) => { eprintln!("line {}: {}", line_num, e); continue; } };
+        let raw_sev = match parse_sev_u8(cols[2]) { Ok(v) => v, Err(e) => { eprintln!("line {}: {}", line_num, e); continue; } };
+        let raw_act = match parse_flag_u8(cols[3]) { Ok(v) => v != 0, Err(e) => { eprintln!("line {}: {}", line_num, e); continue; } };
+        let flags = match parse_u8_sat(cols[4]) { Ok(v) => v, Err(e) => { eprintln!("line {}: {}", line_num, e); continue; } };
+        let reached_max = match parse_u8_sat(cols[5]) { Ok(v) => v, Err(e) => { eprintln!("line {}: {}", line_num, e); continue; } };
+        let raw_max = match parse_u8_sat(cols[6]) { Ok(v) => v, Err(e) => { eprintln!("line {}: {}", line_num, e); continue; } };
+
+        let max_sev = gooseintel_audit_core::guardrail_rattle_max_sev(flags, reached_max, raw_max);
+        let score = gooseintel_audit_core::apply_guardrails_score(raw_score, flags);
+        let sev = gooseintel_audit_core::apply_guardrails_severity(raw_score, raw_sev, flags);
+        let act = gooseintel_audit_core::apply_guardrails_actionable(raw_score, raw_act, flags);
+
+        writeln!(
+            writer,
+            "{}\t{}\t{}\t{}\t{}",
+            ip,
+            max_sev,
+            score,
+            severity_label(sev),
+            if act { "1" } else { "0" },
+        )?;
+    }
+    Ok(())
+}
+
 fn main() {
     let cfg = match parse_args() {
         Ok(c) => c,
@@ -367,16 +434,26 @@ fn main() {
     let mut counts = SummaryCounts::new();
 
     let res = match cfg.input_path {
-        Some(ref path) => match File::open(path) {
-            Ok(f) => process_stream(BufReader::new(f), &mut out, &mut counts),
+        Some(path) => match File::open(&path) {
+            Ok(f) => {
+                if cfg.guardrails {
+                    process_guardrails_stream(BufReader::new(f), &mut out)
+                } else {
+                    process_stream(BufReader::new(f), &mut out, &mut counts)
+                }
+            }
             Err(e) => {
-                eprintln!("gooseintel-audit error: failed to open '{}': {}", path, e);
+                eprintln!("gooseintel-audit: failed to open '{}': {}", path, e);
                 process::exit(1);
             }
         },
         None => {
             let stdin = io::stdin();
-            process_stream(stdin.lock(), &mut out, &mut counts)
+            if cfg.guardrails {
+                process_guardrails_stream(stdin.lock(), &mut out)
+            } else {
+                process_stream(stdin.lock(), &mut out, &mut counts)
+            }
         }
     };
 

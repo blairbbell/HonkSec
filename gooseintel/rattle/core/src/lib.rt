@@ -272,3 +272,169 @@ pub fn is_high_risk(score: u8) -> bool
 {
     score >= HIGH_RISK_SCORE
 }
+
+// ============================================================================
+// HonkSec v1.1.0 Scoring Guardrails (pure #![total] bitmask & u8 core)
+// ============================================================================
+
+/// Guardrail context bitmask flags (8-bit u8 bitmask; no strings/collections).
+///   bit 0 (1):   reached_lan || allowed_count_24h > 0
+///   bit 1 (2):   real_internal_kill_chain
+///   bit 2 (4):   passive blocklist hit: feodo_c2
+///   bit 3 (8):   passive blocklist hit: spamhaus_drop
+///   bit 4 (16):  passive blocklist hit: firehol_level1
+///   bit 5 (32):  passive blocklist hit: any other feed
+///   bit 6 (64):  is_tor
+///   bit 7 (128): active_days_30d >= 2 (multi-day repeat offender)
+pub const GUARD_FLAG_REACHED_LAN: u8 = 1;
+pub const GUARD_FLAG_REAL_KILL_CHAIN: u8 = 2;
+pub const GUARD_FLAG_BL_FEODO: u8 = 4;
+pub const GUARD_FLAG_BL_SPAMHAUS: u8 = 8;
+pub const GUARD_FLAG_BL_FIREHOL: u8 = 16;
+pub const GUARD_FLAG_BL_OTHER: u8 = 32;
+pub const GUARD_FLAG_IS_TOR: u8 = 64;
+pub const GUARD_FLAG_REPEAT_30D: u8 = 128;
+
+pub const GUARD_HIGH_BL_MASK: u8 =
+    GUARD_FLAG_BL_FEODO | GUARD_FLAG_BL_SPAMHAUS | GUARD_FLAG_BL_FIREHOL;
+pub const GUARD_ANY_BL_MASK: u8 = GUARD_HIGH_BL_MASK | GUARD_FLAG_BL_OTHER;
+
+/// Computes the v1.1.0 max_event_sev fed into the GooseIntel classifier.
+/// Purely blocked WAN probes (neither reached_lan nor real_internal_kill_chain)
+/// are proved capped at <= SEV_MEDIUM (2). Always returns a value in 1..=4.
+pub fn guardrail_rattle_max_sev(
+    flags: u8,
+    reached_max_sev: u8,
+    raw_max_sev: u8,
+) -> u8
+    ensures { result ≥ 1 }
+    ensures { result ≤ 4 }
+{
+    let reached: bool = (flags & GUARD_FLAG_REACHED_LAN) != 0;
+    let real_kc: bool = (flags & GUARD_FLAG_REAL_KILL_CHAIN) != 0;
+    let has_feodo: bool = (flags & GUARD_FLAG_BL_FEODO) != 0;
+    let has_high_bl: bool = (flags & GUARD_HIGH_BL_MASK) != 0;
+    let has_any_bl: bool = (flags & GUARD_ANY_BL_MASK) != 0;
+    let is_tor: bool = (flags & GUARD_FLAG_IS_TOR) != 0;
+    let is_repeat: bool = (flags & GUARD_FLAG_REPEAT_30D) != 0;
+
+    if reached || real_kc {
+        let m1: u8 = if reached_max_sev >= raw_max_sev {
+            reached_max_sev
+        } else {
+            raw_max_sev
+        };
+        let base: u8 = if m1 >= SEV_HIGH { m1 } else { SEV_HIGH };
+        let elevated: u8 = if has_feodo {
+            if base >= SEV_CRITICAL { base } else { SEV_CRITICAL }
+        } else if has_high_bl {
+            if base >= SEV_HIGH { base } else { SEV_HIGH }
+        } else {
+            base
+        };
+        if elevated > SEV_CRITICAL { SEV_CRITICAL } else { elevated }
+    } else if has_any_bl || is_tor || is_repeat {
+        SEV_MEDIUM
+    } else {
+        SEV_LOW
+    }
+}
+
+/// Applies the passive blocklist score boost clamped to 0..=100.
+/// Proved bounded in 0..=100 without overflow.
+pub fn guardrail_boosted_score(raw_score: u8, flags: u8) -> u8
+    ensures { result ≤ 100 }
+{
+    let clamped_raw: u8 = if raw_score > 100 { 100 } else { raw_score };
+    let has_feodo: bool = (flags & GUARD_FLAG_BL_FEODO) != 0;
+    let has_spamhaus: bool = (flags & GUARD_FLAG_BL_SPAMHAUS) != 0;
+    let has_any_bl: bool = (flags & GUARD_ANY_BL_MASK) != 0;
+    let boost: u8 = if has_feodo {
+        15
+    } else if has_spamhaus {
+        10
+    } else if has_any_bl {
+        6
+    } else {
+        0
+    };
+    add_score_clamped(clamped_raw, boost)
+}
+
+/// Applies HonkSec v1.1.0 post-classification score guardrails.
+/// - Purely blocked WAN traffic is capped at 49 (blocklist/Tor/repeat) or 34.
+/// - Reached LAN or real kill chain is floored at 90 (Feodo C2) or 70.
+/// Proved bounded in 0..=100.
+pub fn apply_guardrails_score(raw_score: u8, flags: u8) -> u8
+    ensures { result ≤ 100 }
+{
+    let reached: bool = (flags & GUARD_FLAG_REACHED_LAN) != 0;
+    let real_kc: bool = (flags & GUARD_FLAG_REAL_KILL_CHAIN) != 0;
+    let has_feodo: bool = (flags & GUARD_FLAG_BL_FEODO) != 0;
+    let has_any_bl: bool = (flags & GUARD_ANY_BL_MASK) != 0;
+    let is_tor: bool = (flags & GUARD_FLAG_IS_TOR) != 0;
+    let is_repeat: bool = (flags & GUARD_FLAG_REPEAT_30D) != 0;
+    let s: u8 = guardrail_boosted_score(raw_score, flags);
+
+    if !reached && !real_kc {
+        let cap: u8 = if has_any_bl || is_tor || is_repeat { 49 } else { 34 };
+        if s > cap { cap } else { s }
+    } else if has_feodo {
+        if s < 90 { 90 } else { s }
+    } else if s >= HIGH_RISK_SCORE || reached {
+        if s < HIGH_RISK_SCORE { HIGH_RISK_SCORE } else { s }
+    } else {
+        s
+    }
+}
+
+/// Applies HonkSec v1.1.0 post-classification severity guardrails.
+/// Proved bounded in 0..=4.
+pub fn apply_guardrails_severity(raw_score: u8, raw_sev: u8, flags: u8) -> u8
+    ensures { result ≤ 4 }
+{
+    let reached: bool = (flags & GUARD_FLAG_REACHED_LAN) != 0;
+    let real_kc: bool = (flags & GUARD_FLAG_REAL_KILL_CHAIN) != 0;
+    let has_feodo: bool = (flags & GUARD_FLAG_BL_FEODO) != 0;
+    let s_boost: u8 = guardrail_boosted_score(raw_score, flags);
+    let s_final: u8 = apply_guardrails_score(raw_score, flags);
+    let clamped_sev: u8 = if raw_sev > SEV_CRITICAL { SEV_CRITICAL } else { raw_sev };
+
+    if !reached && !real_kc {
+        if s_final >= 35 {
+            SEV_MEDIUM
+        } else if s_final >= 15 {
+            SEV_LOW
+        } else {
+            SEV_INFO
+        }
+    } else if has_feodo {
+        SEV_CRITICAL
+    } else if s_boost >= HIGH_RISK_SCORE || reached {
+        if clamped_sev <= SEV_MEDIUM { SEV_HIGH } else { clamped_sev }
+    } else {
+        clamped_sev
+    }
+}
+
+/// Applies HonkSec v1.1.0 post-classification actionability guardrails.
+/// Purely blocked WAN traffic (neither reached_lan nor real_internal_kill_chain)
+/// is never actionable.
+pub fn apply_guardrails_actionable(
+    raw_score: u8,
+    raw_actionable: bool,
+    flags: u8,
+) -> bool {
+    let reached: bool = (flags & GUARD_FLAG_REACHED_LAN) != 0;
+    let real_kc: bool = (flags & GUARD_FLAG_REAL_KILL_CHAIN) != 0;
+    let has_feodo: bool = (flags & GUARD_FLAG_BL_FEODO) != 0;
+    let s_boost: u8 = guardrail_boosted_score(raw_score, flags);
+
+    if !reached && !real_kc {
+        false
+    } else if has_feodo || s_boost >= HIGH_RISK_SCORE || reached {
+        true
+    } else {
+        raw_actionable
+    }
+}
