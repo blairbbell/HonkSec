@@ -46,7 +46,7 @@ class SensorTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         self.policy = json.loads(json.dumps(EXAMPLE))
-        self.scorer = COMPILED or self.script(f'exec "{sys.executable}" "{HERE / "reference.py"}"')
+        self.scorer = COMPILED or self.script(f'exec "{sys.executable}" "{HERE / "reference.py"}" "$@"')
         self.env = {}
 
     def script(self, body, name="scorer"):

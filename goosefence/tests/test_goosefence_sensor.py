@@ -12,6 +12,7 @@ Run:
 ===============================================================================
 """
 import json
+import re
 import socket
 import subprocess
 import unittest
@@ -294,10 +295,21 @@ class Listening(SensorTest):
         self.assertEqual((status, report["status"]), (3, "error"))
         sock.bind.assert_not_called()
 
+    def test_passive_commands_never_test_connections(self):
+        # Even with test connections enabled in the policy.
+        self.policy["active_checks"]["enabled"] = True
+        refuse = mock.Mock(side_effect=AssertionError("a test connection was started"))
+        with mock.patch.multiple(gf.active, connect_once=refuse, can_bind=refuse):
+            self.assertEqual(self.listen()[0], 0)
+            self.assertEqual(self.replay(p.v5([(GUEST, SERVER, TCP, 1, 22)]))[0], 0)
+            self.assertEqual(self.run_main("check-policy")[0], 0)
+
     def test_source_has_no_network_client(self):
         for path in Path(gf.__file__).parent.glob("*.py"):
             text = path.read_text(encoding="utf-8")
-            self.assertNotRegex(text, r"\.(send|sendto|sendall|sendmsg|connect|connect_ex)\(")
+            self.assertNotRegex(text, r"\.(send|sendto|sendall|sendmsg|connect_ex|recv|recv_into)\(")
+            # active.py holds the only connection, which the opt-in probe command makes.
+            self.assertEqual(len(re.findall(r"\.connect\(", text)), 1 if path.name == "active.py" else 0)
             self.assertNotRegex(text, r"(?m)^\s*(import|from) (urllib|http|ssl|smtplib|ftplib|asyncio|requests)\b")
             self.assertNotIn("shell=True", text)
 

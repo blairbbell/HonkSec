@@ -7,11 +7,12 @@
 --   Verdicts: 0 out of scope, 1 same VLAN, 2 allowed, 3 likely reply,
 --   4 allowed but new, 5 blocked by default, 6 explicit deny violation,
 --   7 could not check. Severities: 0 INFO, 1 LOW, 2 MEDIUM, 3 HIGH, 4 CRITICAL.
+--   The codes of the test connections are listed in core/src/lib.rt.
 -- =============================================================================
 
 from Prim.Native.Nat use ℕ
 from native.Bool use leb, eqb
-from std.Bool use Bool, true, false, cond, ◌||◌
+from std.Bool use Bool, true, false, cond, ◌||◌, ◌&&◌
 
 -- New compared with the baseline: learning off, baseline frozen, flow not in it.
 abbrev pub is_new_to_baseline : Bool → Bool → Bool → Bool
@@ -79,3 +80,75 @@ may_learn verdict learning =
   cond learning
     (eqb verdict 2 || (eqb verdict 4 || eqb verdict 5))
     false
+
+-- =============================================================================
+-- Opt-in test connections
+-- =============================================================================
+
+-- Expected result: 1 reachable if the policy allows the flow, 2 blocked if it is
+-- blocked by default or denied, 0 none. Taken from classify_flow itself.
+abbrev pub expected_result : Bool → Bool → Bool → Bool → Bool → ℕ
+expected_result endpoints_mapped same_vlan deny_match allow_match default_deny =
+  cond (eqb (classify_flow true endpoints_mapped same_vlan true deny_match allow_match default_deny false false false false false false false) 2)
+    1
+    (cond (eqb (classify_flow true endpoints_mapped same_vlan true deny_match allow_match default_deny false false false false false false false) 5 || eqb (classify_flow true endpoints_mapped same_vlan true deny_match allow_match default_deny false false false false false false false) 6)
+      2
+      0)
+
+-- Whether a connection may be opened. Only 1 (SEND) permits it, and it needs
+-- both enable steps, no dry run, a listed target that is no honeypot, the right
+-- source, an expectation the operator does not contradict, and limits left.
+abbrev pub probe_decision : Bool → Bool → Bool → Bool → Bool → Bool → ℕ → ℕ → Bool → ℕ
+probe_decision policy_enabled command_enabled dry_run honeypot target_listed source_matches expected written limits_remaining =
+  cond (dry_run || (policy_enabled && command_enabled))
+    (cond honeypot
+      3
+      (cond target_listed
+        (cond source_matches
+          (cond (eqb expected 1 || eqb expected 2)
+            (cond (eqb written 0 || eqb written expected)
+              (cond limits_remaining
+                (cond dry_run 2 1)
+                8)
+              7)
+            6)
+          5)
+        4))
+    0
+
+-- Meaning of an outcome. Health only matters when the connection failed.
+abbrev pub probe_verdict : ℕ → ℕ → ℕ → ℕ → ℕ
+probe_verdict expected outcome probe_health target_health =
+  cond (eqb expected 1)
+    (cond (eqb outcome 1)
+      1
+      (cond ((eqb probe_health 1 && eqb target_health 1) && (eqb outcome 2 || (eqb outcome 3 || eqb outcome 4)))
+        3
+        0))
+    (cond (eqb expected 2)
+      (cond (eqb outcome 1)
+        2
+        (cond ((eqb probe_health 1 && eqb target_health 1) && eqb outcome 2)
+          1
+          0))
+      0)
+
+-- Severity of a probe verdict; unknown codes are LOW like COULD_NOT_TEST.
+abbrev pub probe_severity : ℕ → Bool → Bool → ℕ
+probe_severity verdict restricted_source sensitive_port =
+  cond (eqb verdict 2)
+    (cond restricted_source (cond sensitive_port 4 3) 3)
+    (cond (eqb verdict 3)
+      2
+      (cond (eqb verdict 1) 0 1))
+
+-- How a verdict is reported: 0 not at all (HOLDS), 1 as its own event (VIOLATION,
+-- PATH_UNAVAILABLE), 2 in the summary (COULD_NOT_TEST and unknown codes).
+abbrev pub probe_report : ℕ → ℕ
+probe_report verdict =
+  cond (eqb verdict 1) 0 (cond (eqb verdict 2 || eqb verdict 3) 1 2)
+
+-- A flow is a known test only with every piece of evidence.
+abbrev pub is_known_test : Bool → Bool → Bool → Bool
+is_known_test exact_connection in_time without_data =
+  exact_connection && (in_time && without_data)
