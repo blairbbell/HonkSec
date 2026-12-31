@@ -27,3 +27,6 @@ unifi-key*
 *.log
 .DS_Store
 *.swp
+
+# FlightSchool settings of this host
+flightschool/config.env

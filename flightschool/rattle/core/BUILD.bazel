@@ -1,0 +1,15 @@
+# =============================================================================
+# File: core/BUILD.bazel
+# Project: flightschool-audit (HonkSec / FlightSchool Slot Admission)
+# Purpose:
+#   Library target for the #![total] decision core. Building it checks
+#   core/src/lib.rt against core/specs/Lib.antt with the proofs in
+#   core/proofs/Lib.antt (zero axioms).
+# =============================================================================
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "flightschool_audit_core",
+    visibility = ["//visibility:public"],
+)

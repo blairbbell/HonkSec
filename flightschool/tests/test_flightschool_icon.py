@@ -59,6 +59,7 @@ class FlightSchoolIconTests(unittest.TestCase):
             "FAKE_DOCKER_LOG": str(self.log),
             "FLIGHTSCHOOL_ICON_CACHE_DIR": str(self.cache),
             "TMPDIR": str(self.root),
+            "FLIGHTSCHOOL_STATE_DIR": str(self.root / "state"),
         })
 
     def launch(self, value=None):
@@ -167,6 +168,7 @@ class FlightSchoolIconTests(unittest.TestCase):
         """Only stale, recognized test-container icons are removed."""
         stale = [
             "flightschool-test-10",
+            "flightschool-test-20261230-120000-abcdef0-123456-s2",
             "flightschool-repo-20261230-120000-abcdef0-123456",
             "flightschool-replay-11",
             "flightschool-inet-120000-abcdef-srv",

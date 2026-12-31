@@ -4,7 +4,8 @@
 File: test_noise_tuning.py
 Project: HonkSec / GooseChain tests
 Purpose:
-  Events quieted as birdbrain-nominal are still correlated, and an incident
+  Events quieted as birdbrain-nominal are still correlated, other known noise
+  (such as events of concurrent FlightSchool runs) is not, and an incident
   alerts again only for new activity, not when old evidence ages out.
   Offline, with temporary databases and invented data only.
 
@@ -51,7 +52,9 @@ class NominalEvents(unittest.TestCase):
         conn = sqlite3.connect(path)
         conn.executescript((ROOT / "flightschool" / "schema.sql").read_text(encoding="utf-8"))
         cols = "event_id, ts_ms, kind, source_api, event_code, title, message, raw_json, ingested_at, source_tool, risk_code, risk_label, flags_mask, flags_csv, actionable, known_noise, noise_reason"
-        for eid, noise, reason in (("loud", 0, ""), ("nominal", 1, "birdbrain-nominal"), ("other", 1, "greenbone-scan")):
+        for eid, noise, reason in (("loud", 0, ""), ("nominal", 1, "birdbrain-nominal"), ("other", 1, "greenbone-scan"),
+                                   ("test-run-1", 1, "registered-flightschool-test-run"),
+                                   ("test-run-2", 1, "registered-flightschool-test-run")):
             conn.execute(f"INSERT INTO events ({cols}) VALUES (?,?,'recon','','','','','{{}}',0,'gooseeye',2,'MEDIUM',0,'',0,?,?)",
                          (eid, NOW, noise, reason))
         conn.commit()

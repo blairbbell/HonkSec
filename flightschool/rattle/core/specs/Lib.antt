@@ -1,0 +1,35 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: flightschool-audit (HonkSec / FlightSchool Slot Admission)
+-- Purpose:
+--   Exact AnTT specification for //core:flightschool_audit_core: one admission
+--   code for every input.
+--   Codes: 0 admit, 1 a reading is missing, 2 on battery, 3 load, 4 memory,
+--   5 free disk space, 6 disk space guard, 7 readings still settling, 8 busy.
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb, ltb, eqb
+from std.Bool use Bool, cond
+
+-- May a run take this slot now? Slot 1 always; every other slot only on mains
+-- power and with room on the host. The first matching rule wins.
+abbrev pub admission_code : ℕ → Bool → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → Bool → Bool → ℕ
+admission_code slot readable load_x100 max_load_x100 mem_mb need_mb free_mb floor_mb used_pct guard_pct settled on_battery busy =
+  cond (eqb slot 1)
+    0
+    (cond on_battery
+      2
+      (cond readable
+        (cond (leb max_load_x100 load_x100)
+          3
+          (cond (ltb mem_mb need_mb)
+            4
+            (cond (ltb free_mb floor_mb)
+              5
+              (cond (leb guard_pct used_pct)
+                6
+                (cond settled
+                  (cond busy 8 0)
+                  7)))))
+        1))

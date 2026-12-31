@@ -1,0 +1,13 @@
+-- =============================================================================
+-- File: core/proofs/Lib.antt
+-- Project: flightschool-audit (HonkSec / FlightSchool Slot Admission)
+-- Purpose:
+--   Proof module for //core:flightschool_audit_core. Every postcondition in
+--   core/src/lib.rt is discharged by the default auto tactic, with zero axioms
+--   and zero sorry, so no extra lemmas are needed here.
+-- =============================================================================
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

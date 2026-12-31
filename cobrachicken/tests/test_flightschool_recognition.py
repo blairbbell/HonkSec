@@ -13,6 +13,10 @@ Purpose:
     - Expired registration record -> STILL alerts (alertable=1).
     - Blanket /tmp path inside a record -> ignored (STILL alerts).
     - Self-claim in arguments without a controller record -> STILL alerts.
+    - Several runs at once: each is recognized by its own container ID marker
+      (the runner's --cidfile), also when the sensor shortens the ID.
+    - A container with the name, path and registry host of a registered run but
+      another ID -> STILL alerts.
     - PelicanBrief classifies registered FlightSchool events (mock docker and
       registry.example.com) as 'registered-flightschool-test-run', and keeps
       unregistered events actionable.
@@ -143,6 +147,58 @@ class FlightSchoolRecognitionTest(unittest.TestCase):
         self.assertIn("registered-flightschool-run:20261230-230000-abcdef1-123456", rows[0][2])
         self.assertEqual(rows[1][1], 1)
         self.assertEqual(rows[2][1], 1)
+
+    def _register(self, slot: int, marker: str, **fields) -> dict:
+        """Register a run the way flightschool.sh does: a record, and the ID in a file from Docker."""
+        run_id = f"20261230-23000{slot}-abcdef{slot}-12345{slot}"
+        record = {"run_id": run_id, "slot": slot, "container_name": f"flightschool-test-{run_id}-s{slot}",
+                  "started_ms": BASE_TS_MS - 60_000, "expires_ms": BASE_TS_MS + 600_000, **fields}
+        (self.rec_dir / f"{run_id}.json").write_text(json.dumps(record), encoding="utf-8")
+        (self.rec_dir / f"{run_id}.cid").write_text(marker, encoding="utf-8")
+        return record
+
+    def _alertable(self, *lines: str) -> list[int]:
+        """Ingest events and return their alertable flags in order of time."""
+        db = self.tmp / "cc-slots.db"
+        cc.ingest_jsonl_stream(lines, db_path=db, rattle_bin="/nonexistent/rattle",
+                               flightschool_records_dir=self.rec_dir)
+        conn = sqlite3.connect(db)
+        self.addCleanup(conn.close)
+        return [r[0] for r in conn.execute("SELECT alertable FROM cobrachicken_events ORDER BY ts_ms")]
+
+    def test_concurrent_runs_are_each_recognized_by_their_marker(self) -> None:
+        cids = {slot: f"{slot}" * 64 for slot in (1, 2, 3)}
+        for slot, cid in cids.items():
+            self._register(slot, cid + "\n")
+        evil = ["/tmp/x/docker", "run --privileged alpine"]
+        lines = [_make_exec_line(BASE_TS_MS + slot, *evil, container_name=f"c{slot}", container_id=cid)
+                 for slot, cid in cids.items()]
+        # Tetragon reports only the first part of the ID; too short a part proves nothing.
+        lines.append(_make_exec_line(BASE_TS_MS + 4, *evil, container_name="c4", container_id="2" * 31))
+        lines.append(_make_exec_line(BASE_TS_MS + 5, *evil, container_name="c5", container_id="2" * 11))
+        lines.append(_make_exec_line(BASE_TS_MS + 6, *evil, container_name="c6", container_id="4" * 64))
+        self.assertEqual(self._alertable(*lines), [0, 0, 0, 0, 1, 1])
+
+    def test_lookalike_container_still_alerts(self) -> None:
+        """Name, mock path and registry host are copied from a registered run. Only the ID differs."""
+        name, path = self.record["container_name"], self.record["allowed_mock_paths"][0]
+        args = "pull registry.example.com/test:latest"
+        self.assertEqual(self._alertable(
+            _make_exec_line(BASE_TS_MS, path, args, container_name=name, container_id="b" * 64),
+            _make_exec_line(BASE_TS_MS + 1, path, "ps", container_name=name + "x", container_id=""),
+        ), [1, 1])
+        event = {"ts_ms": BASE_TS_MS, "source_tool": "cobrachicken", "kind": "edr", "event_code": "TMP_EXEC",
+                 "title": "Execution from /tmp", "message": args, "dst_ip": "registry.example.com",
+                 "raw_json": json.dumps({"binary": path, "container_name": name, "arguments": args})}
+        with mock.patch.dict(os.environ, {"HONKSEC_FLIGHTSCHOOL_RECORDS_DIR": str(self.rec_dir)}):
+            self.assertEqual(pb.classify_perimeter_noise(event), "")
+
+    def test_contradictory_or_broken_marker_is_no_evidence(self) -> None:
+        self._register(1, "1" * 64, container_id="2" * 64)
+        self._register(2, "not an id")
+        self.assertEqual(self._alertable(*[
+            _make_exec_line(BASE_TS_MS + n, "/tmp/x/docker", "run --privileged alpine", container_name=f"c{n}",
+                            container_id=str(n) * 64) for n in (1, 2)]), [1, 1])
 
     def test_blanket_tmp_record_is_rejected(self) -> None:
         bad_dir = self.tmp / "bad_records"

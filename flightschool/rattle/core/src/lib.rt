@@ -1,0 +1,85 @@
+//! ============================================================================
+//! File: core/src/lib.rt
+//! Project: flightschool-audit (HonkSec / FlightSchool Slot Admission)
+//! Purpose:
+//!   Formally verified, panic-free, terminating (#![total]) statement of when a
+//!   FlightSchool test may start next to others. Pure logic: the caller takes
+//!   the readings and adds up the memory that is needed.
+//!
+//!   The runner itself is a shell script that must work without a Rattle
+//!   toolchain, so it carries the same table in fs_admission_code
+//!   (flightschool/slots.sh). flightschool/tests/test_flightschool_core.py
+//!   compares the two, input by input.
+//!
+//!   Consequences of the exact specification worth knowing:
+//!     - Slot 1 is admitted whatever the readings say, so the first run in line
+//!       always gets to start once slot 1 is free.
+//!     - On battery power no other slot is ever admitted.
+//!     - A missing reading never admits a slot other than 1.
+//! ============================================================================
+
+#![total]
+
+pub const ADMIT: u8 = 0;
+pub const UNREADABLE: u8 = 1;
+pub const ON_BATTERY: u8 = 2;
+pub const LOAD: u8 = 3;
+pub const MEMORY: u8 = 4;
+pub const DISK_FREE: u8 = 5;
+pub const DISK_GUARD: u8 = 6;
+pub const SETTLING: u8 = 7;
+pub const BUSY: u8 = 8;
+
+/// Decide whether a run may take a slot now. The first matching rule wins:
+///   1. slot 1                                     -> ADMIT
+///   2. on battery power                           -> ON_BATTERY
+///   3. a reading is missing                       -> UNREADABLE
+///   4. the load is not below its limit            -> LOAD
+///   5. less memory than the reserve plus this run -> MEMORY
+///   6. less free space than the floor             -> DISK_FREE
+///   7. disk use is not below the space guard      -> DISK_GUARD
+///   8. another run has only just started          -> SETTLING
+///   9. a hook says the host is busy               -> BUSY
+///  10. otherwise                                  -> ADMIT
+///
+/// Loads are in hundredths, memory and disk space in MB, disk use in percent.
+pub fn admission_code(
+    slot: u32,
+    readable: bool,
+    load_x100: u32,
+    max_load_x100: u32,
+    mem_mb: u32,
+    need_mb: u32,
+    free_mb: u32,
+    floor_mb: u32,
+    used_pct: u32,
+    guard_pct: u32,
+    settled: bool,
+    on_battery: bool,
+    busy: bool,
+) -> u8
+    ensures { result ≡ specs.admission_code slot readable load_x100 max_load_x100 mem_mb need_mb free_mb floor_mb used_pct guard_pct settled on_battery busy }
+    ensures bounded { result ≤ 8 }
+{
+    if slot == 1 {
+        ADMIT
+    } else if on_battery {
+        ON_BATTERY
+    } else if !readable {
+        UNREADABLE
+    } else if load_x100 >= max_load_x100 {
+        LOAD
+    } else if mem_mb < need_mb {
+        MEMORY
+    } else if free_mb < floor_mb {
+        DISK_FREE
+    } else if used_pct >= guard_pct {
+        DISK_GUARD
+    } else if !settled {
+        SETTLING
+    } else if busy {
+        BUSY
+    } else {
+        ADMIT
+    }
+}
