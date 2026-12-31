@@ -48,11 +48,15 @@ class FoldIncidents(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.age = 0
+        # One fixed "now" for the whole test, so each event is exactly one second
+        # older than the one before even when inserts are slow. Reading the wall
+        # clock per insert made the expected newest-first order flaky.
+        self.base_ms = int(time.time() * 1000)
 
     def add(self, event_id: str, tool: str = "gooseeye", risk: int = 3, raw: str = "{}", **extra) -> None:
         """Store one event; each is a second older than the one before."""
         self.age += 1000
-        row = {"event_id": event_id, "ts_ms": int(time.time() * 1000) - self.age, "kind": "recon", "source_api": "t",
+        row = {"event_id": event_id, "ts_ms": self.base_ms - self.age, "kind": "recon", "source_api": "t",
                "source_tool": tool, "title": event_id, "src_ip": "192.0.2.7", "risk_code": risk, "risk_label": "X",
                "flags_mask": 0, "flags_csv": "", "actionable": 1, "known_noise": 0, "raw_json": raw,
                "ingested_at": 0, **extra}
