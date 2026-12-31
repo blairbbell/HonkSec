@@ -8603,7 +8603,7 @@ class HoneypotWebHandler(BaseHTTPRequestHandler):
                 res = (
                     cage.unifi_release_mac(target, confirmed=True, dry_run=dry_run, actor=actor, reason=reason)
                     if release
-                    else cage.unifi_quarantine_mac(target, target_ip=target_ip, confirmed=True, dry_run=dry_run, actor=actor, reason=reason)
+                    else cage.unifi_quarantine_mac(target, ip=target_ip or None, confirmed=True, dry_run=dry_run, actor=actor, reason=reason)
                 )
             elif target_type == "docker_container":
                 res = (
