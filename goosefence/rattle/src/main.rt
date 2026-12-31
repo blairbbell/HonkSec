@@ -15,6 +15,21 @@
 //!   Emits one JSON object per row on stdout:
 //!     {"key":...,"verdict":0..7,"verdict_name":...,"severity":0..4,
 //!      "alert":bool,"deviates":bool,"learn":bool}
+//!   With --plan it reads rows for test connections instead: a key, 12 flags
+//!   and the expectation the operator wrote (0 none, 1 reachable, 2 blocked):
+//!      1: endpoints_mapped    2: same_vlan           3: deny_match
+//!      4: allow_match         5: default_deny        6: policy_enabled
+//!      7: command_enabled     8: dry_run             9: honeypot
+//!     10: target_listed      11: source_matches     12: limits_remaining
+//!     13: written expectation
+//!     {"key":...,"expected":0..2,"expected_name":...,
+//!      "decision":0..8,"decision_name":...}
+//!   With --result it reads what became of them: a key, 7 flags and 3 codes:
+//!      1 to 5: as for --plan  6: restricted_source   7: sensitive_port
+//!      8: outcome 0..5        9: probe health 0..3  10: target health 0..3
+//!     {"key":...,"expected":0..2,"expected_name":...,"verdict":0..3,
+//!      "verdict_name":...,"severity":0..4,"alert":bool}
+//!   This program opens no connection in any mode.
 //!   Unlike older HonkSec wrappers, a malformed row is an error and not
 //!   skipped: a skipped row would be a flow that nobody checked. The program
 //!   then stops with exit status 2. No files, no network.
@@ -24,8 +39,20 @@ use std::env;
 use std::io::{self, BufRead, Write};
 use std::process;
 
-const VERSION: &str = "1.0.0";
-const FLAGS: usize = 15;
+const VERSION: &str = "1.1.0";
+
+/// Largest value allowed in each column after the key, for each mode.
+const FLOW_COLUMNS: [u8; 15] = [1; 15];
+const PLAN_COLUMNS: [u8; 13] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2];
+const RESULT_COLUMNS: [u8; 10] = [1, 1, 1, 1, 1, 1, 1, 5, 3, 3];
+
+/// What the rows on stdin describe.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Flow,
+    Plan,
+    Result,
+}
 
 /// Escape a string for use inside a JSON string literal.
 fn json_escape(s: &str) -> String {
@@ -55,6 +82,84 @@ fn verdict_name(v: u8) -> &'static str {
     }
 }
 
+/// Name of an expected result.
+fn expected_name(v: u8) -> &'static str {
+    match v {
+        1 => "REACHABLE",
+        2 => "BLOCKED",
+        _ => "NONE",
+    }
+}
+
+/// Name of a decision about opening a test connection.
+fn decision_name(v: u8) -> &'static str {
+    match v {
+        1 => "SEND",
+        2 => "WOULD_SEND",
+        3 => "HONEYPOT",
+        4 => "NOT_LISTED",
+        5 => "WRONG_SOURCE",
+        6 => "NO_EXPECTATION",
+        7 => "CONTRADICTION",
+        8 => "LIMIT_REACHED",
+        _ => "NOT_ENABLED",
+    }
+}
+
+/// Name of a probe verdict.
+fn probe_verdict_name(v: u8) -> &'static str {
+    match v {
+        1 => "HOLDS",
+        2 => "VIOLATION",
+        3 => "PATH_UNAVAILABLE",
+        _ => "COULD_NOT_TEST",
+    }
+}
+
+/// Judge one flow (default mode). c holds the 15 flags.
+fn flow_result(key: &str, c: &[u8]) -> String {
+    let f: Vec<bool> = c.iter().map(|x| *x == 1).collect();
+    let (restricted, sensitive) = (f[9], f[10]);
+    let (learning, frozen, known) = (f[12], f[13], f[14]);
+    let v = goosefence_audit_core::classify_flow(
+        f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], sensitive, f[11], learning, frozen, known,
+    );
+    let sev = goosefence_audit_core::evaluate_severity(v, restricted, sensitive);
+    let alert = goosefence_audit_core::is_alert(v);
+    let deviates = goosefence_audit_core::deviates_from_baseline(v, learning, frozen, known);
+    let learn = goosefence_audit_core::may_learn(v, learning);
+    format!(
+        "{{\"key\":\"{}\",\"verdict\":{},\"verdict_name\":\"{}\",\"severity\":{},\"alert\":{},\"deviates\":{},\"learn\":{}}}",
+        key, v, verdict_name(v), sev, alert, deviates, learn
+    )
+}
+
+/// Decide whether one test connection may be opened (--plan).
+fn plan_result(key: &str, c: &[u8]) -> String {
+    let f: Vec<bool> = c.iter().map(|x| *x == 1).collect();
+    let expected = goosefence_audit_core::expected_result(f[0], f[1], f[2], f[3], f[4]);
+    let decision = goosefence_audit_core::probe_decision(
+        f[5], f[6], f[7], f[8], f[9], f[10], expected, c[12], f[11],
+    );
+    format!(
+        "{{\"key\":\"{}\",\"expected\":{},\"expected_name\":\"{}\",\"decision\":{},\"decision_name\":\"{}\"}}",
+        key, expected, expected_name(expected), decision, decision_name(decision)
+    )
+}
+
+/// Judge the outcome of one test connection (--result).
+fn probe_result(key: &str, c: &[u8]) -> String {
+    let f: Vec<bool> = c.iter().map(|x| *x == 1).collect();
+    let expected = goosefence_audit_core::expected_result(f[0], f[1], f[2], f[3], f[4]);
+    let v = goosefence_audit_core::probe_verdict(expected, c[7], c[8], c[9]);
+    let sev = goosefence_audit_core::probe_severity(v, f[5], f[6]);
+    let alert = goosefence_audit_core::is_probe_alert(v);
+    format!(
+        "{{\"key\":\"{}\",\"expected\":{},\"expected_name\":\"{}\",\"verdict\":{},\"verdict_name\":\"{}\",\"severity\":{},\"alert\":{}}}",
+        key, expected, expected_name(expected), v, probe_verdict_name(v), sev, alert
+    )
+}
+
 /// Report an unusable input line and stop with a nonzero exit status.
 fn refuse(line_no: usize, why: &str) -> ! {
     eprintln!("goosefence-audit: line {}: {}", line_no, why);
@@ -63,19 +168,33 @@ fn refuse(line_no: usize, why: &str) -> ! {
 
 /// Read rows, ask the verified core about each one, and print the results.
 fn main() {
+    let mut mode = Mode::Flow;
     for arg in env::args().skip(1) {
         if arg == "--version" || arg == "-V" {
             println!("goosefence-audit {}", VERSION);
             process::exit(0);
         }
         if arg == "--help" || arg == "-h" {
-            println!("goosefence-audit {}: formally verified inter-VLAN flow verdicts (TSV on stdin)", VERSION);
+            println!("goosefence-audit {}: formally verified inter-VLAN flow verdicts (TSV on stdin; --plan, --result)", VERSION);
             process::exit(0);
+        }
+        if mode == Mode::Flow && arg == "--plan" {
+            mode = Mode::Plan;
+            continue;
+        }
+        if mode == Mode::Flow && arg == "--result" {
+            mode = Mode::Result;
+            continue;
         }
         eprintln!("goosefence-audit: unknown argument");
         process::exit(2);
     }
 
+    let columns: &[u8] = match mode {
+        Mode::Flow => &FLOW_COLUMNS,
+        Mode::Plan => &PLAN_COLUMNS,
+        Mode::Result => &RESULT_COLUMNS,
+    };
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -88,42 +207,31 @@ fn main() {
             Err(_) => refuse(line_no, "not readable as UTF-8 text"),
         };
         let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() != FLAGS + 1 {
-            refuse(line_no, "expected a key and 15 flags");
+        if cols.len() != columns.len() + 1 {
+            refuse(line_no, "wrong number of columns");
         }
         if cols[0].is_empty() {
             refuse(line_no, "empty key");
         }
-        let mut f = [false; FLAGS];
-        for i in 0..FLAGS {
-            f[i] = match cols[i + 1] {
-                "0" => false,
-                "1" => true,
-                _ => refuse(line_no, "flags must be exactly 0 or 1"),
+        let mut codes: Vec<u8> = Vec::with_capacity(columns.len());
+        for (text, largest) in cols[1..].iter().zip(columns.iter()) {
+            // One digit only: this refuses "01", "+1" and " 1", which parse() might accept.
+            let code = match text.as_bytes() {
+                [d] if d.is_ascii_digit() => *d - b'0',
+                _ => refuse(line_no, "every value must be a single digit"),
             };
+            if code > *largest {
+                refuse(line_no, "a value is out of range");
+            }
+            codes.push(code);
         }
-        let (restricted, sensitive) = (f[9], f[10]);
-        let (learning, frozen, known) = (f[12], f[13], f[14]);
-
-        let v = goosefence_audit_core::classify_flow(
-            f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], sensitive, f[11], learning, frozen, known,
-        );
-        let sev = goosefence_audit_core::evaluate_severity(v, restricted, sensitive);
-        let alert = goosefence_audit_core::is_alert(v);
-        let deviates = goosefence_audit_core::deviates_from_baseline(v, learning, frozen, known);
-        let learn = goosefence_audit_core::may_learn(v, learning);
-
-        let written = writeln!(
-            out,
-            "{{\"key\":\"{}\",\"verdict\":{},\"verdict_name\":\"{}\",\"severity\":{},\"alert\":{},\"deviates\":{},\"learn\":{}}}",
-            json_escape(cols[0]),
-            v,
-            verdict_name(v),
-            sev,
-            alert,
-            deviates,
-            learn
-        );
+        let key = json_escape(cols[0]);
+        let answer = match mode {
+            Mode::Flow => flow_result(&key, &codes),
+            Mode::Plan => plan_result(&key, &codes),
+            Mode::Result => probe_result(&key, &codes),
+        };
+        let written = writeln!(out, "{}", answer);
         if written.is_err() {
             process::exit(3);
         }

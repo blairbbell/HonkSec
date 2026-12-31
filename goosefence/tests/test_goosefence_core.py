@@ -11,7 +11,8 @@ Purpose:
      `bazel build //:goosefence-audit`.
   2. Safety properties of the decision table over all 32,768 flag combinations.
   3. If GOOSEFENCE_RATTLE_BIN names the compiled binary: all combinations are
-     compared with it, and bad rows must be refused. FlightSchool has no Rattle
+     compared with it, for flows and for test connections (--plan, --result),
+     and bad rows must be refused. FlightSchool has no Rattle
      toolchain, so there this part is skipped.
 Run:
   GOOSEFENCE_RATTLE_BIN=/path/to/goosefence-audit \\
@@ -45,6 +46,12 @@ EXACT = {
     "is_alert": "verdict",
     "deviates_from_baseline": "verdict learning baseline_frozen in_baseline",
     "may_learn": "verdict learning",
+    "expected_result": "endpoints_mapped same_vlan deny_match allow_match default_deny",
+    "probe_decision": ("policy_enabled command_enabled dry_run honeypot target_listed source_matches expected written "
+                       "limits_remaining"),
+    "probe_verdict": "expected outcome probe_health target_health",
+    "probe_severity": "verdict restricted_source sensitive_port",
+    "is_probe_alert": "verdict",
 }
 
 
@@ -137,6 +144,74 @@ class DecisionTable(unittest.TestCase):
                                       timeout=20)
                 self.assertEqual(proc.returncode, 2)
         self.assertEqual(subprocess.run([BINARY, "--nope"], capture_output=True, timeout=20).returncode, 2)
+
+
+def every(columns, largest):
+    """Every combination of values for the given columns."""
+    return [dict(zip(columns, values)) for values in itertools.product(*(range(high + 1) for high in largest))]
+
+
+class ProbeTables(unittest.TestCase):
+    """The decisions about test connections, over every combination."""
+
+    PLANS = every(*ref.MODES["--plan"][:2])
+    RESULTS = every(*ref.MODES["--result"][:2])
+
+    def test_a_connection_needs_every_condition(self):
+        needed = {"policy_enabled": 1, "command_enabled": 1, "dry_run": 0, "honeypot": 0, "target_listed": 1,
+                  "source_matches": 1, "limits_remaining": 1}
+        sent = 0
+        for f in self.PLANS:
+            a = ref.plan(**f)
+            if a["decision_name"] == "SEND":
+                sent += 1
+                self.assertEqual({k: f[k] for k in needed}, needed)
+                self.assertIn(a["expected_name"], ("REACHABLE", "BLOCKED"))
+                self.assertIn(f["written"], (0, a["expected"]))
+        self.assertEqual(sent, 2 * 8, "8 policy cases between two VLANs, each with and without a written expectation")
+
+    def test_expectation_agrees_with_the_passive_verdict(self):
+        meaning = {"ALLOWED": 1, "BLOCKED_BY_DEFAULT": 2, "DENY_VIOLATION": 2}
+        for f in every(ref.PLAN[:5], (1,) * 5):
+            flow = dict.fromkeys(ref.FLAGS, 0) | {"addresses_known": 1, "service_known": 1} | f
+            self.assertEqual(ref.expect(f), meaning.get(ref.decide(**flow)["verdict_name"], 0))
+
+    def test_no_false_pass(self):
+        for f in self.RESULTS:
+            a = ref.result(**f)
+            outcome, healthy = ref.OUTCOMES[f["outcome"]], f["probe_health"] == f["target_health"] == 1
+            if a["verdict_name"] == "HOLDS":
+                self.assertIn((a["expected_name"], outcome), (("REACHABLE", "CONNECTED"), ("BLOCKED", "TIMED_OUT")))
+                self.assertTrue(outcome == "CONNECTED" or healthy)
+            if a["expected_name"] == "BLOCKED" and outcome == "CONNECTED":
+                self.assertEqual(a["verdict_name"], "VIOLATION")
+                self.assertGreaterEqual(a["severity"], 3)
+            self.assertEqual(a["alert"], a["verdict_name"] != "HOLDS")
+
+    @unittest.skipUnless(BINARY, "GOOSEFENCE_RATTLE_BIN is not set")
+    def test_compiled_binary_matches_every_combination(self):
+        for mode, rows in (("--plan", self.PLANS), ("--result", self.RESULTS)):
+            with self.subTest(mode=mode):
+                text = "".join("\t".join([f"k{i}", *map(str, f.values())]) + "\n" for i, f in enumerate(rows))
+                proc = subprocess.run([BINARY, mode], input=text, capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual([json.loads(line) for line in proc.stdout.splitlines()],
+                                 [{"key": f"k{i}", **ref.MODES[mode][2](**f)} for i, f in enumerate(rows)])
+                self.assertEqual(len(rows), 12288)
+
+    @unittest.skipUnless(BINARY, "GOOSEFENCE_RATTLE_BIN is not set")
+    def test_compiled_binary_refuses_bad_rows(self):
+        for mode, (columns, largest, _) in list(ref.MODES.items())[1:]:
+            good = ["0"] * len(columns)
+            bad_rows = [good[:-1], good + ["0"]] + [good[:-1] + [x] for x in ("9", "-1", "+1", "01", "", " 0", "x")]
+            bad_rows += [good[:i] + [str(high + 1)] + good[i + 1:] for i, high in enumerate(largest)]
+            for row in bad_rows:
+                with self.subTest(mode=mode, row=row):
+                    proc = subprocess.run([BINARY, mode], input="k\t" + "\t".join(row) + "\n", capture_output=True,
+                                          text=True, timeout=20)
+                    self.assertEqual((proc.returncode, proc.stdout), (2, ""))
+        self.assertEqual(subprocess.run([BINARY, "--plan", "--result"], input=b"", capture_output=True,
+                                        timeout=20).returncode, 2)
 
 
 if __name__ == "__main__":

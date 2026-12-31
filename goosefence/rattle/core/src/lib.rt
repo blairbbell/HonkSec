@@ -6,7 +6,9 @@
 //!   flows that a gateway reports between VLANs. The Python sensor parses
 //!   packets and matches addresses, protocols and ports. Everything that
 //!   decides whether a flow is allowed, how severe it is, whether it is an
-//!   alert and whether it may be learned is decided here. Pure logic: no
+//!   alert and whether it may be learned is decided here. The same holds for
+//!   the opt-in test connections: what result the policy expects, whether a
+//!   connection may be opened, and what its outcome means. Pure logic: no
 //!   network, storage or enforcement (alert-only by construction).
 //!
 //!   Verdicts:
@@ -20,10 +22,21 @@
 //!     7 = COULD_NOT_CHECK     the record lacks a field the policy needs
 //!   Severities: 0 INFO, 1 LOW, 2 MEDIUM, 3 HIGH, 4 CRITICAL.
 //!
+//!   Test connections (see each function for the exact table):
+//!     expected result  0 NONE, 1 REACHABLE, 2 BLOCKED
+//!     decision         0 NOT_ENABLED, 1 SEND, 2 WOULD_SEND, 3 HONEYPOT,
+//!                      4 NOT_LISTED, 5 WRONG_SOURCE, 6 NO_EXPECTATION,
+//!                      7 CONTRADICTION, 8 LIMIT_REACHED
+//!     outcome          0 NOT_ATTEMPTED, 1 CONNECTED, 2 TIMED_OUT, 3 REFUSED,
+//!                      4 UNREACHABLE, 5 ERROR
+//!     health           0 MISSING, 1 UP, 2 DOWN, 3 STALE
+//!     probe verdict    0 COULD_NOT_TEST, 1 HOLDS, 2 VIOLATION,
+//!                      3 PATH_UNAVAILABLE
+//!
 //!   Every function proves its exact result for every input (zero axioms).
 //!   All flags are bools, so no unexpected flag value exists inside the core;
-//!   src/main.rt refuses any row whose flags are not exactly 0 or 1. Verdict
-//!   arguments are u8, and codes above 7 are specified too.
+//!   src/main.rt refuses any row whose flags are not exactly 0 or 1. Codes are
+//!   u8, and the codes that have no meaning are specified too.
 //!
 //!   Consequences of the exact specifications worth knowing:
 //!     - Only same-VLAN, out-of-scope or address-less records can avoid a
@@ -219,4 +232,183 @@ pub fn may_learn(verdict: u8, learning: bool) -> bool
     } else {
         false
     }
+}
+
+// ----------------------------------------------------------------------------
+// Opt-in test connections
+// ----------------------------------------------------------------------------
+
+pub const EXPECT_NONE: u8 = 0;
+pub const EXPECT_REACHABLE: u8 = 1;
+pub const EXPECT_BLOCKED: u8 = 2;
+
+pub const PROBE_NOT_ENABLED: u8 = 0;
+pub const PROBE_SEND: u8 = 1;
+pub const PROBE_WOULD_SEND: u8 = 2;
+pub const PROBE_HONEYPOT: u8 = 3;
+pub const PROBE_NOT_LISTED: u8 = 4;
+pub const PROBE_WRONG_SOURCE: u8 = 5;
+pub const PROBE_NO_EXPECTATION: u8 = 6;
+pub const PROBE_CONTRADICTION: u8 = 7;
+pub const PROBE_LIMIT_REACHED: u8 = 8;
+
+pub const OUTCOME_CONNECTED: u8 = 1;
+pub const OUTCOME_TIMED_OUT: u8 = 2;
+pub const OUTCOME_REFUSED: u8 = 3;
+pub const OUTCOME_UNREACHABLE: u8 = 4;
+
+pub const HEALTH_UP: u8 = 1;
+
+pub const RESULT_COULD_NOT_TEST: u8 = 0;
+pub const RESULT_HOLDS: u8 = 1;
+pub const RESULT_VIOLATION: u8 = 2;
+pub const RESULT_PATH_UNAVAILABLE: u8 = 3;
+
+/// The result the policy expects from a test connection. It is read off
+/// classify_flow, so passive and active checks cannot disagree about the policy:
+/// an allowed flow is REACHABLE, a denied or by default blocked one is BLOCKED.
+/// Between endpoints that are not in two declared VLANs nothing is expected.
+/// A test connection is no reply, and a baseline does not change what is
+/// allowed, so those inputs are fixed to false.
+pub fn expected_result(
+    endpoints_mapped: bool,
+    same_vlan: bool,
+    deny_match: bool,
+    allow_match: bool,
+    default_deny: bool,
+) -> u8
+    ensures { result ≡ specs.expected_result endpoints_mapped same_vlan deny_match allow_match default_deny }
+    ensures bounded { result ≤ 2 }
+{
+    let verdict = classify_flow(
+        true, endpoints_mapped, same_vlan, true, deny_match, allow_match, default_deny,
+        false, false, false, false, false, false, false,
+    );
+    if verdict == VERDICT_ALLOWED {
+        EXPECT_REACHABLE
+    } else if verdict == VERDICT_BLOCKED_BY_DEFAULT || verdict == VERDICT_DENY_VIOLATION {
+        EXPECT_BLOCKED
+    } else {
+        EXPECT_NONE
+    }
+}
+
+/// Whether one test connection may be opened. The first matching rule wins:
+///   1. not a dry run, and the policy setting or the command flag is off
+///                                              -> NOT_ENABLED
+///   2. the target is on the never-probe list   -> HONEYPOT
+///   3. the target is not explicitly listed     -> NOT_LISTED
+///   4. the source is not in the declared VLAN  -> WRONG_SOURCE
+///   5. the policy expects no result            -> NO_EXPECTATION
+///   6. the operator wrote another expectation  -> CONTRADICTION
+///   7. a limit of this run is used up          -> LIMIT_REACHED
+///   8. a dry run                               -> WOULD_SEND
+///   9. otherwise                               -> SEND
+/// Only SEND permits a connection. written is what the operator expects: 0 if
+/// nothing was written, else a code of expected_result.
+pub fn probe_decision(
+    policy_enabled: bool,
+    command_enabled: bool,
+    dry_run: bool,
+    honeypot: bool,
+    target_listed: bool,
+    source_matches: bool,
+    expected: u8,
+    written: u8,
+    limits_remaining: bool,
+) -> u8
+    ensures { result ≡ specs.probe_decision policy_enabled command_enabled dry_run honeypot target_listed source_matches expected written limits_remaining }
+    ensures bounded { result ≤ 8 }
+{
+    if !dry_run && !(policy_enabled && command_enabled) {
+        PROBE_NOT_ENABLED
+    } else if honeypot {
+        PROBE_HONEYPOT
+    } else if !target_listed {
+        PROBE_NOT_LISTED
+    } else if !source_matches {
+        PROBE_WRONG_SOURCE
+    } else if expected != EXPECT_REACHABLE && expected != EXPECT_BLOCKED {
+        PROBE_NO_EXPECTATION
+    } else if written != EXPECT_NONE && written != expected {
+        PROBE_CONTRADICTION
+    } else if !limits_remaining {
+        PROBE_LIMIT_REACHED
+    } else if dry_run {
+        PROBE_WOULD_SEND
+    } else {
+        PROBE_SEND
+    }
+}
+
+/// What the outcome of a test connection means:
+///
+///   expected   outcome                 both UP            otherwise
+///   REACHABLE  CONNECTED               HOLDS              HOLDS
+///   REACHABLE  TIMED_OUT, REFUSED or
+///              UNREACHABLE             PATH_UNAVAILABLE   COULD_NOT_TEST
+///   BLOCKED    CONNECTED               VIOLATION          VIOLATION
+///   BLOCKED    TIMED_OUT               HOLDS              COULD_NOT_TEST
+///   BLOCKED    REFUSED or UNREACHABLE  COULD_NOT_TEST     COULD_NOT_TEST
+///   anything else                      COULD_NOT_TEST     COULD_NOT_TEST
+///
+/// "Both UP" means fresh health information for the probe and for the target.
+/// A connection that succeeds needs no health information: it is its own proof.
+/// A refusal under BLOCKED stays open because the target itself may have sent
+/// it. Under REACHABLE it does not matter who refused: the path did not work.
+pub fn probe_verdict(expected: u8, outcome: u8, probe_health: u8, target_health: u8) -> u8
+    ensures { result ≡ specs.probe_verdict expected outcome probe_health target_health }
+    ensures bounded { result ≤ 3 }
+{
+    let both_up = probe_health == HEALTH_UP && target_health == HEALTH_UP;
+    if expected == EXPECT_REACHABLE {
+        if outcome == OUTCOME_CONNECTED {
+            RESULT_HOLDS
+        } else if both_up && (outcome == OUTCOME_TIMED_OUT || outcome == OUTCOME_REFUSED || outcome == OUTCOME_UNREACHABLE) {
+            RESULT_PATH_UNAVAILABLE
+        } else {
+            RESULT_COULD_NOT_TEST
+        }
+    } else if expected == EXPECT_BLOCKED {
+        if outcome == OUTCOME_CONNECTED {
+            RESULT_VIOLATION
+        } else if both_up && outcome == OUTCOME_TIMED_OUT {
+            RESULT_HOLDS
+        } else {
+            RESULT_COULD_NOT_TEST
+        }
+    } else {
+        RESULT_COULD_NOT_TEST
+    }
+}
+
+/// Severity of a probe verdict:
+///   VIOLATION         CRITICAL from a restricted VLAN to an admin port, else HIGH
+///   PATH_UNAVAILABLE  MEDIUM
+///   HOLDS             INFO
+///   COULD_NOT_TEST    LOW, and the same for any other code
+pub fn probe_severity(verdict: u8, restricted_source: bool, sensitive_port: bool) -> u8
+    ensures { result ≡ specs.probe_severity verdict restricted_source sensitive_port }
+    ensures bounded { result ≤ 4 }
+{
+    if verdict == RESULT_VIOLATION {
+        if restricted_source && sensitive_port {
+            SEV_CRITICAL
+        } else {
+            SEV_HIGH
+        }
+    } else if verdict == RESULT_PATH_UNAVAILABLE {
+        SEV_MEDIUM
+    } else if verdict == RESULT_HOLDS {
+        SEV_INFO
+    } else {
+        SEV_LOW
+    }
+}
+
+/// True iff a probe verdict is reported as an event: everything except HOLDS.
+pub fn is_probe_alert(verdict: u8) -> bool
+    ensures { result ≡ specs.is_probe_alert verdict }
+{
+    verdict != RESULT_HOLDS
 }
