@@ -606,6 +606,17 @@ def _endpoint_rule(t: list[str]) -> Optional[dict[str, Any]]:
     return None
 
 
+def _terminal_policy(chain: str, table: dict[str, Any], res: _Walk) -> str:
+    """Fate given by a built-in chain's policy to a packet that leaves it without a verdict."""
+    policy = table["policies"].get(chain)
+    if policy in _TERMINAL_SAFE:
+        return "drop"
+    if policy == "ACCEPT":
+        return "accept"
+    res.unknown.append(f"policy of {chain} is not understood")
+    return "unknown"
+
+
 def _walk(chain: str, table: dict[str, Any], tunnels: set, res: _Walk, depth: int) -> str:
     """
     Follow one chain for dangerous packets.
@@ -619,7 +630,23 @@ def _walk(chain: str, table: dict[str, Any], tunnels: set, res: _Walk, depth: in
         return "return"
     rules = table["chains"].get(chain, [])
     falls_through = True
+    returned_early = False       # some dangerous packets returned before the end of the chain
     outcome = "return"
+
+    def finish(result: str) -> str:
+        """Apply an early conditional RETURN to the result of the rest of the chain."""
+        if not returned_early:
+            return result
+        if chain in table["policies"]:
+            # RETURN in a built-in chain applies that chain's policy.
+            policy_fate = _terminal_policy(chain, table, res)
+            if "accept" in (result, policy_fate):
+                return "accept"
+            return result if policy_fate == "drop" else "unknown"
+        # RETURN in a user-defined chain goes back to the caller, so the caller
+        # must process those packets even if this chain drops everything else.
+        return "return"
+
     for t in rules:
         m = rule_match(t, tunnels)
         if m == "none":
@@ -647,6 +674,10 @@ def _walk(chain: str, table: dict[str, Any], tunnels: set, res: _Walk, depth: in
                 falls_through = False
                 outcome = "return"
                 break
+            # A RETURN that matches only some dangerous packets sends those packets
+            # back to the caller. Track them separately: a later DROP in this chain
+            # only drops the packets that did not match this rule.
+            returned_early = True
         elif tgt in _NEUTRAL_TARGETS:
             continue
         elif tgt in table["chains"] or tgt in table["policies"]:
@@ -655,6 +686,8 @@ def _walk(chain: str, table: dict[str, Any], tunnels: set, res: _Walk, depth: in
                 res.unknown.append(f"jump to built-in chain {tgt}")
                 continue
             sub = _walk(tgt, table, tunnels, res, depth + 1)
+            if sub == "unknown":
+                continue
             if kind == "-g":
                 # goto: when the target chain ends, processing does not come back here.
                 if m == "all":
@@ -672,9 +705,9 @@ def _walk(chain: str, table: dict[str, Any], tunnels: set, res: _Walk, depth: in
             res.unknown.append(f"unsupported target {tgt}")
     if falls_through:
         if chain in table["policies"]:
-            return "drop" if table["policies"][chain] in _TERMINAL_SAFE else "accept"
+            return finish("drop" if table["policies"][chain] in _TERMINAL_SAFE else "accept")
         return "return"
-    return outcome
+    return finish(outcome)
 
 
 def analyze_backend(rules: list[str], tunnels: Optional[set] = None) -> dict[str, Any]:
