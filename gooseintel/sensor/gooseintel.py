@@ -1135,31 +1135,149 @@ def enrich_ip_passive(ip: str, tor_exits: set[str]) -> dict:
     }
 
 
+# Bitmask constants mirroring gooseintel/rattle/core/src/lib.rt (GUARD_FLAG_*).
+GUARD_FLAG_REACHED_LAN = 1
+GUARD_FLAG_REAL_KILL_CHAIN = 2
+GUARD_FLAG_BL_FEODO = 4
+GUARD_FLAG_BL_SPAMHAUS = 8
+GUARD_FLAG_BL_FIREHOL = 16
+GUARD_FLAG_BL_OTHER = 32
+GUARD_FLAG_IS_TOR = 64
+GUARD_FLAG_REPEAT_30D = 128
+
+_SEV_NAME_TO_CODE = {"INFO": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+_SEV_CODE_TO_NAME = {0: "INFO", 1: "LOW", 2: "MEDIUM", 3: "HIGH", 4: "CRITICAL"}
+
+
+def build_guardrail_flags(row: dict) -> int:
+    """
+    Pack a GooseIntel dossier row's guardrail booleans into the 8-bit bitmask
+    consumed by the formally verified Rattle core (//core:gooseintel_audit_core).
+    """
+    flags = 0
+    if bool(row.get("reached_lan")) or int(row.get("allowed_count_24h", 0)) > 0:
+        flags |= GUARD_FLAG_REACHED_LAN
+    if bool(row.get("real_internal_kill_chain")):
+        flags |= GUARD_FLAG_REAL_KILL_CHAIN
+    bl_hits = row.get("blocklist_hits") or []
+    for b in bl_hits:
+        if b == "feodo_c2":
+            flags |= GUARD_FLAG_BL_FEODO
+        elif b == "spamhaus_drop":
+            flags |= GUARD_FLAG_BL_SPAMHAUS
+        elif b == "firehol_level1":
+            flags |= GUARD_FLAG_BL_FIREHOL
+        elif b:
+            flags |= GUARD_FLAG_BL_OTHER
+    if bool(row.get("is_tor")):
+        flags |= GUARD_FLAG_IS_TOR
+    if int(row.get("active_days_30d", 0)) >= 2:
+        flags |= GUARD_FLAG_REPEAT_30D
+    return flags
+
+
+def _compute_v11_rattle_max_sev_py(flags: int, reached_max_sev: int, raw_max_sev: int) -> int:
+    """
+    Pure-Python fallback for guardrail_rattle_max_sev in exact parity with
+    gooseintel/rattle/core/src/lib.rt.
+    """
+    reached = bool(flags & GUARD_FLAG_REACHED_LAN)
+    real_kc = bool(flags & GUARD_FLAG_REAL_KILL_CHAIN)
+    has_feodo = bool(flags & GUARD_FLAG_BL_FEODO)
+    has_high_bl = bool(flags & (GUARD_FLAG_BL_FEODO | GUARD_FLAG_BL_SPAMHAUS | GUARD_FLAG_BL_FIREHOL))
+    has_any_bl = bool(flags & (GUARD_FLAG_BL_FEODO | GUARD_FLAG_BL_SPAMHAUS | GUARD_FLAG_BL_FIREHOL | GUARD_FLAG_BL_OTHER))
+    is_tor = bool(flags & GUARD_FLAG_IS_TOR)
+    is_repeat = bool(flags & GUARD_FLAG_REPEAT_30D)
+
+    if reached or real_kc:
+        base = max(int(reached_max_sev), int(raw_max_sev), 3)
+        if has_feodo:
+            base = max(base, 4)
+        elif has_high_bl:
+            base = max(base, 3)
+        return min(4, base)
+
+    if has_any_bl or is_tor or is_repeat:
+        return 2
+    return 1
+
+
+def _run_local_guardrails_rattle(
+    raw_score: int,
+    raw_sev: str,
+    raw_actionable: bool,
+    flags: int,
+    reached_max_sev: int,
+    raw_max_sev: int,
+    ip: str = "198.51.100.1",
+) -> dict | None:
+    """
+    Invoke a local compiled gooseintel-audit binary in --guardrails mode when
+    GOOSEINTEL_LOCAL_RATTLE_BIN points to an executable file. Returns None if
+    not configured or if the binary does not support --guardrails, allowing the
+    caller to fall back cleanly to the exact-parity Python implementation.
+    """
+    local_bin = os.environ.get("GOOSEINTEL_LOCAL_RATTLE_BIN", "").strip()
+    if not local_bin or not os.path.isfile(local_bin) or not os.access(local_bin, os.X_OK):
+        return None
+    sev_code = _SEV_NAME_TO_CODE.get(str(raw_sev or "INFO").upper(), 0)
+    clamped_score = max(0, min(255, int(raw_score)))
+    payload = (
+        f"{ip}\t{clamped_score}\t{sev_code}\t{1 if raw_actionable else 0}\t"
+        f"{flags & 0xFF}\t{max(0, min(255, int(reached_max_sev)))}\t{max(0, min(255, int(raw_max_sev)))}\n"
+    )
+    try:
+        proc = subprocess.run(
+            [local_bin, "--guardrails"],
+            input=payload,
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        cols = line.split("\t")
+        if len(cols) == 5 and cols[0] == ip:
+            return {
+                "rattle_max_sev": int(cols[1]),
+                "risk_score": int(cols[2]),
+                "severity": cols[3],
+                "actionable": cols[4] == "1",
+            }
+    return None
+
+
 def compute_v11_rattle_max_sev(row: dict) -> int:
     """
     Sync max_event_sev fed into Server's formally verified Rattle classifier
-    with HonkSec v1.1.0 noise rules:
+    with HonkSec v1.1.0 noise rules (backed by //core:gooseintel_audit_core
+    guardrail_rattle_max_sev when GOOSEINTEL_LOCAL_RATTLE_BIN is set, with
+    exact-parity Python fallback):
       - 100% blocked WAN probes (not reached_lan and allowed_count_24h == 0):
         capped at LOW (1) for routine drive-by scans, or MEDIUM (2) if the IP
         is on a passive blocklist, Tor exit, or multi-day repeat offender.
       - Reached LAN / allowed traffic / internal kill-chain: pass real severity
         (elevated to >= 3 if also matched on Feodo C2, Spamhaus DROP, or FireHOL L1).
     """
-    reached = bool(row.get("reached_lan")) or int(row.get("allowed_count_24h", 0)) > 0
-    real_kc = bool(row.get("real_internal_kill_chain"))
-    bl_hits = row.get("blocklist_hits") or []
-    is_repeat = int(row.get("active_days_30d", 0)) >= 2
-
-    if reached or real_kc:
-        base = max(int(row.get("reached_max_event_sev", 0)), int(row.get("raw_max_event_sev", 0)), 3)
-        if any(b in ("feodo_c2", "spamhaus_drop", "firehol_level1") for b in bl_hits):
-            base = max(base, 4 if "feodo_c2" in bl_hits else 3)
-        return min(4, base)
-
-    # Purely blocked at the WAN perimeter
-    if bl_hits or row.get("is_tor") or is_repeat:
-        return 2
-    return 1
+    flags = build_guardrail_flags(row)
+    reached_max = int(row.get("reached_max_event_sev", 0))
+    raw_max = int(row.get("raw_max_event_sev", 0))
+    rattle_res = _run_local_guardrails_rattle(
+        raw_score=0,
+        raw_sev="INFO",
+        raw_actionable=False,
+        flags=flags,
+        reached_max_sev=reached_max,
+        raw_max_sev=raw_max,
+        ip=str(row.get("ip") or "198.51.100.1"),
+    )
+    if rattle_res is not None:
+        return rattle_res["rattle_max_sev"]
+    return _compute_v11_rattle_max_sev_py(flags, reached_max, raw_max)
 
 
 def classify_with_rattle(rows: list[dict]) -> dict[str, dict]:
@@ -1220,42 +1338,94 @@ def classify_with_rattle(rows: list[dict]) -> dict[str, dict]:
     return verdicts
 
 
+def _apply_v11_scoring_guardrails_py(
+    raw_score: int,
+    raw_sev: str,
+    raw_actionable: bool,
+    flags: int,
+) -> tuple[int, str, bool]:
+    """
+    Pure-Python fallback for apply_guardrails_{score,severity,actionable} in
+    exact parity with gooseintel/rattle/core/src/lib.rt.
+    """
+    reached = bool(flags & GUARD_FLAG_REACHED_LAN)
+    real_kc = bool(flags & GUARD_FLAG_REAL_KILL_CHAIN)
+    has_feodo = bool(flags & GUARD_FLAG_BL_FEODO)
+    has_spamhaus = bool(flags & GUARD_FLAG_BL_SPAMHAUS)
+    has_any_bl = bool(flags & (GUARD_FLAG_BL_FEODO | GUARD_FLAG_BL_SPAMHAUS | GUARD_FLAG_BL_FIREHOL | GUARD_FLAG_BL_OTHER))
+    is_tor = bool(flags & GUARD_FLAG_IS_TOR)
+    is_repeat = bool(flags & GUARD_FLAG_REPEAT_30D)
+
+    score = max(0, min(100, int(raw_score)))
+    sev_code = _SEV_NAME_TO_CODE.get(str(raw_sev or "INFO").upper(), 0)
+    actionable = bool(raw_actionable)
+
+    # Boost score when passive blocklists confirm malicious infrastructure
+    if has_any_bl:
+        bl_boost = 15 if has_feodo else (10 if has_spamhaus else 6)
+        score = min(100, score + bl_boost)
+
+    if not reached and not real_kc:
+        # 100% blocked at WAN perimeter -> cap at MEDIUM (max 49) & non-actionable
+        cap = 49 if (has_any_bl or is_tor or is_repeat) else 34
+        score = min(score, cap)
+        actionable = False
+        sev_code = 2 if score >= 35 else (1 if score >= 15 else 0)
+    else:
+        # Reached LAN or triggered internal kill chain -> ensure high visibility
+        if has_feodo:
+            score = max(score, 90)
+            sev_code = 4
+            actionable = True
+        elif score >= 70 or reached:
+            score = max(score, 70)
+            if sev_code <= 2:
+                sev_code = 3
+            actionable = True
+
+    return max(0, min(100, score)), _SEV_CODE_TO_NAME[sev_code], actionable
+
+
 def apply_v11_scoring_guardrails(row: dict, verdict: dict) -> dict:
     """
     Apply HonkSec v1.1.0 post-classification guardrails so blocked-at-WAN
     background radiation never crowds out real threats that reached the LAN
     or matched high-confidence C2 / blocklist feeds.
+
+    Uses the formally verified Rattle core (gooseintel-audit --guardrails)
+    when GOOSEINTEL_LOCAL_RATTLE_BIN is configured, with exact-parity Python
+    fallback.
     """
     v = dict(verdict)
-    reached = bool(row.get("reached_lan")) or int(row.get("allowed_count_24h", 0)) > 0
-    real_kc = bool(row.get("real_internal_kill_chain"))
-    bl_hits = row.get("blocklist_hits") or []
-    score = int(v.get("risk_score", 0))
+    flags = build_guardrail_flags(row)
+    raw_score = max(0, min(100, int(v.get("risk_score", 0))))
+    raw_sev = str(v.get("severity", "INFO")).upper()
+    raw_actionable = bool(v.get("actionable", False))
 
-    # Boost score slightly when passive blocklists confirm malicious infrastructure
-    if bl_hits:
-        bl_boost = 15 if "feodo_c2" in bl_hits else (10 if "spamhaus_drop" in bl_hits else 6)
-        score = min(100, score + bl_boost)
+    rattle_res = _run_local_guardrails_rattle(
+        raw_score=raw_score,
+        raw_sev=raw_sev,
+        raw_actionable=raw_actionable,
+        flags=flags,
+        reached_max_sev=int(row.get("reached_max_event_sev", 0)),
+        raw_max_sev=int(row.get("raw_max_event_sev", 0)),
+        ip=str(row.get("ip") or "198.51.100.1"),
+    )
+    if rattle_res is not None:
+        v["risk_score"] = rattle_res["risk_score"]
+        v["severity"] = rattle_res["severity"]
+        v["actionable"] = rattle_res["actionable"]
+        return v
 
-    if not reached and not real_kc:
-        # 100% blocked at WAN perimeter -> cap at MEDIUM (max 49) & non-actionable
-        # so genuinely penetrating / internal threats always rank above WAN noise
-        score = min(score, 49 if (bl_hits or row.get("is_tor") or int(row.get("active_days_30d", 0)) >= 2) else 34)
-        v["actionable"] = False
-        v["severity"] = "MEDIUM" if score >= 35 else ("LOW" if score >= 15 else "INFO")
-    else:
-        # Reached LAN or triggered internal kill chain -> ensure high visibility
-        if "feodo_c2" in bl_hits:
-            score = max(score, 90)
-            v["severity"] = "CRITICAL"
-            v["actionable"] = True
-        elif score >= 70 or reached:
-            score = max(score, 70)
-            if v["severity"] in ("INFO", "LOW", "MEDIUM"):
-                v["severity"] = "HIGH"
-            v["actionable"] = True
-
-    v["risk_score"] = max(0, min(100, score))
+    score, sev, actionable = _apply_v11_scoring_guardrails_py(
+        raw_score=raw_score,
+        raw_sev=raw_sev,
+        raw_actionable=raw_actionable,
+        flags=flags,
+    )
+    v["risk_score"] = score
+    v["severity"] = sev
+    v["actionable"] = actionable
     return v
 
 
