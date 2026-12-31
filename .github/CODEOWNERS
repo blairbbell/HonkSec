@@ -1,3 +1,8 @@
-# CODEOWNERS - every change to HonkSec needs approval from the repository owner.
+# CODEOWNERS - every change needs approval from Blair or Justin.
+# Later rules override earlier ones for matching paths.
 # Works with main branch protection (code owner review required).
-* @blairbbell
+* @blairbbell @N9HO
+
+# Only Blair can approve changes to CI, ownership rules and privacy exceptions.
+/.github/ @blairbbell
+/.github/privacy-allowlist.txt @blairbbell
