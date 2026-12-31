@@ -195,10 +195,10 @@ def parse_snapshot(text: str) -> dict[str, Any]:
                             "netns": {}, "conntrack": "unknown", "docker": None}
     problems: list[str] = snap["problems"]
     lines = text.splitlines()
-    if not lines or lines[0].strip() not in ("#GOOSEDOWN-COLLECT v1", "#GOOSEDOWN-COLLECT v2"):
+    if not lines or lines[0].strip() not in ("#GOOSEDOWN-COLLECT v1", "#GOOSEDOWN-COLLECT v2", "#GOOSEDOWN-COLLECT v3"):
         problems.append("not a GooseDown collector snapshot (missing header)")
         return snap
-    version2 = lines[0].strip() == "#GOOSEDOWN-COLLECT v2"
+    version2 = lines[0].strip() in ("#GOOSEDOWN-COLLECT v2", "#GOOSEDOWN-COLLECT v3")
 
     declared_count: Optional[int] = None
     end_count: Optional[int] = None
@@ -221,7 +221,7 @@ def parse_snapshot(text: str) -> dict[str, Any]:
                 declared_count = int(line.split()[1])
             except (IndexError, ValueError):
                 problems.append("unreadable container count")
-        elif version2 and (line.split()[:1] in (["A"], ["F"], ["W"], ["R"], ["P"], ["#PROXY"])):
+        elif version2 and (line.split()[:1] in (["A"], ["F"], ["W"], ["R"], ["P"], ["D"], ["#PROXY"])):
             continue  # round 2 records, parsed by goosedown_round2.parse_round2_sections
         elif line.startswith("#CONNTRACK "):
             snap["conntrack"] = line.split()[1] if len(line.split()) > 1 else "unknown"
@@ -523,6 +523,34 @@ def _addrs(r2snap: dict[str, Any], name: str) -> Optional[dict[str, list[str]]]:
     return {"v4": a["v4"], "v6": a["v6"]}
 
 
+def _addrs_partial(r2snap: dict[str, Any], name: str) -> tuple[dict[str, list[str]], bool]:
+    """
+    Readable addresses of a container, per family, and whether any family was unreadable.
+
+    Unlike _addrs, one unreadable family does not hide the other family.
+    """
+    a = r2snap["addrs"].get(name)
+    if a is None:
+        return {"v4": [], "v6": []}, True
+    unread = a["v4"] is None or a["v6"] is None
+    return {"v4": list(a["v4"] or []), "v6": list(a["v6"] or [])}, unread
+
+
+def _has_ipv6(r2snap: dict[str, Any], name: str) -> Optional[bool]:
+    """False only when the IPv6 addresses were read and there are none (global scope)."""
+    a = r2snap["addrs"].get(name)
+    if a is None or a["v6"] is None:
+        return None
+    return bool(a["v6"])
+
+
+def _keep_found(found: dict[str, Any], fallback: dict[str, Any]) -> dict[str, Any]:
+    """An egress alert or warning already found wins over a later couldn't-check reason."""
+    if found["state"] in (ALERT, WARNING):
+        return found
+    return fallback
+
+
 def _merge(dst: dict[str, list[str]], src: dict[str, list[str]]) -> None:
     """Add addresses from src into dst without duplicates."""
     for fam in ("v4", "v6"):
@@ -545,12 +573,18 @@ def _resolve_host(host: str, containers: dict[str, dict[str, Any]], r2snap: dict
 
 
 def round2_group(g: dict[str, Any], snap: dict[str, Any], cfg: dict[str, Any],
-                 deps_out: list[dict[str, Any]]) -> dict[str, Any]:
-    """Round 2 checks (kill switch and direct egress) for one shared-network VPN group."""
+                 deps_out: list[dict[str, Any]], proxy_apps: Optional[list[str]] = None) -> dict[str, Any]:
+    """
+    Round 2 checks (kill switch and direct egress) for one shared-network VPN group.
+
+    proxy_apps: running proxy clients that use this group. They count as dependents,
+    so the VPN container's own direct egress is checked while only they run.
+    """
     r2 = cfg["round2"]
     r2snap = snap.get("round2")
     containers = snap["containers"]
     vpn = containers.get(g["vpn"])
+    proxy_apps = list(proxy_apps or [])
     if r2snap is None:
         cc = check(COULDNT_CHECK, "collector output has no round 2 data (needs collector v2)")
         return {"egress": cc, "killswitch": cc, "endpoints_inferred": 0}
@@ -558,8 +592,9 @@ def round2_group(g: dict[str, Any], snap: dict[str, Any], cfg: dict[str, Any],
     running_deps = [d["name"] for d in deps_out if d.get("status") == "running"]
     fw_endpoints: list[dict[str, Any]] = []
     if vpn is not None and is_running(vpn):
-        kill, fw_endpoints = r2mod.killswitch_check(g["vpn"], r2snap)
-    elif running_deps:
+        kill, fw_endpoints = r2mod.killswitch_check(g["vpn"], r2snap, set(g["tunnel_interfaces"]),
+                                                    _has_ipv6(r2snap, g["vpn"]))
+    elif running_deps or proxy_apps:
         kill = check(COULDNT_CHECK, f"VPN container {g['vpn']} is not running; its live firewall cannot be read")
     else:
         kill = check(NOT_APPLICABLE, "VPN container is not running and no dependent runs")
@@ -567,18 +602,19 @@ def round2_group(g: dict[str, Any], snap: dict[str, Any], cfg: dict[str, Any],
     if r2["vpn_endpoints"].get(g["name"]):
         fw_endpoints = []
 
-    if not running_deps:
+    if not running_deps and not proxy_apps:
         egress = check(NOT_APPLICABLE, "no dependent is running")
     else:
         sources: dict[str, list[str]] = {"v4": [], "v6": []}
-        problem = None
-        host_net = []
+        unreadable: list[str] = []
+        host_net: list[str] = []
+        checked_names: list[str] = []
         if vpn is not None and is_running(vpn):
-            a = _addrs(r2snap, g["vpn"])
-            if a is None:
-                problem = f"could not read the addresses of {g['vpn']}"
-            else:
-                _merge(sources, a)
+            a, unread = _addrs_partial(r2snap, g["vpn"])
+            _merge(sources, a)
+            checked_names.append(g["vpn"])
+            if unread:
+                unreadable.append(g["vpn"])
         for d in deps_out:
             if d.get("status") != "running":
                 continue
@@ -586,19 +622,33 @@ def round2_group(g: dict[str, Any], snap: dict[str, Any], cfg: dict[str, Any],
             if str(dep.get("mode")) == "host":
                 host_net.append(d["name"])
                 continue
-            a = _addrs(r2snap, d["name"])
-            if a is None:
-                problem = problem or f"could not read the addresses of {d['name']}"
-            else:
-                _merge(sources, a)
-        if host_net:
-            egress = check(COULDNT_CHECK, f"{', '.join(host_net)} use(s) host networking and share(s) the "
-                                          f"host's addresses, so direct egress cannot be attributed")
-        elif problem:
-            egress = check(COULDNT_CHECK, problem)
+            a, unread = _addrs_partial(r2snap, d["name"])
+            _merge(sources, a)
+            checked_names.append(d["name"])
+            if unread:
+                unreadable.append(d["name"])
+        owners = [g["vpn"]] + g["dependents"]
+        if sources["v4"] or sources["v6"]:
+            egress = r2mod.egress_check(sources, r2snap, r2, g["name"], owners, fw_endpoints,
+                                        f"group {g['name']}")
         else:
-            egress = r2mod.egress_check(sources, r2snap, r2, g["name"], [g["vpn"]] + g["dependents"],
-                                        fw_endpoints, f"group {g['name']}")
+            egress = check(COULDNT_CHECK, f"could not read the addresses of group {g['name']}")
+        # Reasons that make the check incomplete never hide a leak already found.
+        if host_net:
+            egress = _keep_found(egress, check(
+                COULDNT_CHECK, f"{', '.join(host_net)} use(s) host networking and share(s) the "
+                               f"host's addresses, so direct egress cannot be attributed"))
+        if unreadable:
+            egress = _keep_found(egress, check(
+                COULDNT_CHECK, "could not read all addresses of " + ", ".join(unreadable)))
+        hidden, drv_unknown = r2mod.hidden_driver_containers(r2snap, checked_names)
+        if hidden:
+            egress = _keep_found(egress, check(
+                COULDNT_CHECK, f"{', '.join(hidden)} use(s) a macvlan or ipvlan network, whose traffic "
+                               f"does not pass through the host connection table"))
+        elif drv_unknown:
+            egress = _keep_found(egress, check(
+                COULDNT_CHECK, "could not read the network driver of " + ", ".join(drv_unknown)))
     return {"egress": egress, "killswitch": kill, "endpoints_inferred": len(fw_endpoints)}
 
 
@@ -644,6 +694,11 @@ def round2_proxy_clients(cfg: dict[str, Any], snap: dict[str, Any],
                 vg = check(grp["vpn_health"]["state"], f"VPN group {pc['group']}: {grp['vpn_health']['reason']}")
             elif vpn.get("health") == "unhealthy":
                 vg = check(ALERT, f"VPN container {gcfg['vpn']} is unhealthy while {pc['app']} runs")
+            elif grp is None or grp["vpn_health"]["state"] == COULDNT_CHECK:
+                why = grp["vpn_health"]["reason"] if grp is not None else "VPN group was not evaluated"
+                vg = check(COULDNT_CHECK, f"VPN group {pc['group']} could not be checked: {why}")
+            elif grp["vpn_health"]["state"] == NOT_APPLICABLE:
+                vg = check(COULDNT_CHECK, f"VPN group {pc['group']} was not checked while {pc['app']} runs")
             else:
                 vg = check(OK, f"VPN group {pc['group']} is up")
             # 3. Direct public connections from the app that bypass the proxy.
@@ -652,21 +707,35 @@ def round2_proxy_clients(cfg: dict[str, Any], snap: dict[str, Any],
             elif str(app.get("mode")) == "host":
                 bp = check(COULDNT_CHECK, f"{pc['app']} uses host networking; its connections cannot be attributed")
             else:
-                a = _addrs(r2snap, pc["app"])
-                if a is None:
+                a, unread = _addrs_partial(r2snap, pc["app"])
+                if not a["v4"] and not a["v6"]:
                     bp = check(COULDNT_CHECK, f"could not read the addresses of {pc['app']}")
                 else:
                     proxy_ips = _resolve_host(pc["proxy_host"], containers, r2snap)
                     excl = (proxy_ips, pc["proxy_port"]) if proxy_ips else None
                     bp = r2mod.egress_check(a, r2snap, r2, pc["group"], [pc["app"]], [],
                                             f"proxy client {pc['app']}", exclude_proxy=excl)
+                    if unread:
+                        bp = _keep_found(bp, check(COULDNT_CHECK, f"could not read all addresses of {pc['app']}"))
+                    hidden, drv_unknown = r2mod.hidden_driver_containers(r2snap, [pc["app"]])
+                    if hidden:
+                        bp = _keep_found(bp, check(
+                            COULDNT_CHECK, f"{pc['app']} uses a macvlan or ipvlan network, whose traffic "
+                                           f"does not pass through the host connection table"))
+                    elif drv_unknown:
+                        bp = _keep_found(bp, check(COULDNT_CHECK, f"could not read the network driver of {pc['app']}"))
             res.update(proxy_setting=ps, vpn_group=vg, bypass=bp)
         res["state"] = worst([res["proxy_setting"]["state"], res["vpn_group"]["state"], res["bypass"]["state"]])
         states = [res["proxy_setting"]["state"], res["bypass"]["state"]]
         res["_flags"] = r2mod.score_inputs([], NOT_APPLICABLE, NOT_APPLICABLE, 0, NOT_APPLICABLE, states,
                                           app is not None and is_running(app))
+        # An unanswered bypass attempt scores like an unanswered attempt in a group (MEDIUM).
+        if res["bypass"]["state"] == WARNING:
+            res["_flags"]["egress_unanswered"] = 1
         if res["vpn_group"]["state"] == ALERT:
             res["_flags"]["health_alert"] = 1
+        elif res["vpn_group"]["state"] == WARNING:
+            res["_flags"]["health_warning"] = 1
         elif res["vpn_group"]["state"] == COULDNT_CHECK:
             res["_flags"]["couldnt_check"] = 1
         out.append(res)
@@ -777,7 +846,10 @@ def evaluate(cfg: dict[str, Any], snap: Optional[dict[str, Any]], state: dict[st
                 running_deps.append(d)
             deps_out.append({"name": d, "status": dep.get("status") if dep else "missing",
                              "attachment": att})
-        health = check_vpn_health(g, vpn, running_deps, snap)
+        # Running proxy clients of this group depend on it too, so they count for VPN health.
+        proxy_apps = [pc["app"] for pc in cfg["round2"]["proxy_clients"] if pc["group"] == g["name"]
+                      and is_running(containers.get(pc["app"]))]
+        health = check_vpn_health(g, vpn, running_deps + [a for a in proxy_apps if a not in running_deps], snap)
         health = apply_confirmations(g["name"], health, state, cfg["health_confirmations"])
 
         states = [health["state"]] + [x["attachment"]["state"] for x in deps_out]
@@ -788,7 +860,7 @@ def evaluate(cfg: dict[str, Any], snap: Optional[dict[str, Any]], state: dict[st
         group_state = worst(states)
         if group_state in (OK, NOT_APPLICABLE) and not running_deps:
             group_state = NOT_APPLICABLE if group_state == NOT_APPLICABLE else OK
-        r2g = round2_group(g, snap, cfg, deps_out)
+        r2g = round2_group(g, snap, cfg, deps_out, proxy_apps)
         states += [r2g["egress"]["state"], r2g["killswitch"]["state"]]
         group_state = worst(states)
         flags = r2mod.score_inputs([x["attachment"]["state"] for x in deps_out], health["state"],

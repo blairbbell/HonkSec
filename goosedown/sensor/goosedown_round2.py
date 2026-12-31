@@ -72,7 +72,16 @@ PRIVATE_OK = [ipaddress.ip_network(n) for n in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8",
     "169.254.0.0/16", "fc00::/7", "fe80::/10", "::1/128",
 )]
-TUNNEL_IFACE_RE = re.compile(r"^(tun[0-9]|wg[0-9]|tailscale[0-9]|zt[0-9])")
+# Common tunnel interface names, used in addition to the names the policy lists in
+# tunnel_interfaces. The suffix may contain letters (some tunnel drivers name
+# interfaces that way), and "tunl0" (an IPIP device, not a VPN tunnel) is not matched.
+TUNNEL_IFACE_RE = re.compile(r"^(tun[0-9]+|wg[0-9]+|tailscale[0-9]+|zt[0-9a-z]+)$")
+# Network drivers whose containers do not pass through the host connection table.
+HIDDEN_DRIVERS = {"macvlan", "ipvlan"}
+# Private ranges that private_subnets can restrict (loopback is always allowed).
+LAN_NETS = [ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7",
+)]
 
 
 class ConfigError(ValueError):
@@ -236,7 +245,11 @@ def validate_round2(cfg: dict[str, Any], groups: list[dict[str, Any]]) -> dict[s
             raise ConfigError(f"{where} may last at most 24 hours")
         windows.append({"start": start, "end": end})
 
-    return {"private_subnets": private, "vpn_endpoints": endpoints, "exceptions": exceptions,
+    # When private_subnets is given, it is the list of private ranges that are not leaks;
+    # other private LAN destinations then count. When it is absent, every private range is fine.
+    private_limited = "private_subnets" in raw_allow
+    return {"private_subnets": private, "private_limited": private_limited,
+            "vpn_endpoints": endpoints, "exceptions": exceptions,
             "proxy_clients": clients, "maintenance_windows": windows}
 
 
@@ -257,7 +270,8 @@ def parse_round2_sections(text: str) -> dict[str, Any]:
       proxies[name] = list of {"var", "host", "port"}; proxy_ok = bool
       version = collector format version
     """
-    out: dict[str, Any] = {"addrs": {}, "conntrack": [], "conntrack_ok": False, "conntrack_count": None,
+    out: dict[str, Any] = {"addrs": {}, "drivers": {}, "drivers_reported": False,
+                           "conntrack": [], "conntrack_ok": False, "conntrack_count": None,
                            "fw": {}, "proxies": {}, "proxy_ok": False, "version": 1, "problems": []}
     lines = text.splitlines()
     if lines and lines[0].startswith("#GOOSEDOWN-COLLECT v"):
@@ -279,6 +293,10 @@ def parse_round2_sections(text: str) -> dict[str, Any]:
                     return []
                 return v.split(",")
             out["addrs"][parts[1]] = {"v4": lst(parts[2]), "v6": lst(parts[3])}
+        elif tag == "D" and len(parts) == 3:
+            # D <name> <drivers csv|-> ; "?" means the drivers could not be read.
+            out["drivers_reported"] = True
+            out["drivers"][parts[1]] = None if parts[2] == "?" else [d for d in parts[2].split(",") if d != "-"]
         elif tag == "#CONNTRACK" or line.startswith("#CONNTRACK"):
             if len(parts) >= 2 and parts[1] == "readable":
                 out["conntrack_ok"] = True
@@ -348,6 +366,38 @@ def destination_allowed(dst: Any, proto: str, dport: int, r2: dict[str, Any], gr
     return False
 
 
+def unlisted_private(dst: Any, r2: dict[str, Any]) -> bool:
+    """
+    True when private_subnets was configured and dst is a private LAN address outside it.
+
+    Without private_subnets in the policy every private destination is fine, as before.
+    """
+    if not r2.get("private_limited"):
+        return False
+    if not any(dst.version == n.version and dst in n for n in LAN_NETS):
+        return False
+    return not any(dst.version == n.version and dst in n for n in r2["private_subnets"])
+
+
+def hidden_driver_containers(r2snap: dict[str, Any], names: list[str]) -> tuple[list[str], list[str]]:
+    """
+    Containers whose traffic the host connection table cannot see.
+
+    Returns (containers on a macvlan/ipvlan network, containers whose drivers are unknown).
+    Empty lists when the collector did not report drivers (older collector).
+    """
+    hidden, unknown = [], []
+    if not r2snap.get("drivers_reported"):
+        return hidden, unknown
+    for n in names:
+        d = r2snap["drivers"].get(n)
+        if d is None:
+            unknown.append(n)
+        elif HIDDEN_DRIVERS & set(d):
+            hidden.append(n)
+    return hidden, unknown
+
+
 def egress_check(sources: dict[str, list[str]], r2snap: dict[str, Any], r2: dict[str, Any], group: str,
                  owners: list[str], fw_endpoints: list[dict[str, Any]], label: str,
                  exclude_proxy: Optional[tuple[set, int]] = None) -> dict[str, Any]:
@@ -373,8 +423,9 @@ def egress_check(sources: dict[str, list[str]], r2snap: dict[str, Any], r2: dict
         if exclude_proxy and dst in exclude_proxy[0] and fl["dport"] == exclude_proxy[1]:
             continue                      # the app talking to its proxy
         if not is_public(dst):
-            continue
-        if destination_allowed(dst, fl["proto"], fl["dport"], r2, group, owners, fw_endpoints):
+            if not unlisted_private(dst, r2):
+                continue
+        elif destination_allowed(dst, fl["proto"], fl["dport"], r2, group, owners, fw_endpoints):
             continue
         if fl["unreplied"]:
             unanswered += 1
@@ -414,83 +465,265 @@ def _negated(tokens: list[str], name: str) -> bool:
     return False
 
 
-def analyze_backend(rules: list[str]) -> dict[str, Any]:
-    """
-    Judge one backend's filter table for one family.
+# Verdicts a chain walk can reach for a "dangerous" packet: a new connection to a
+# public destination that leaves through a non-tunnel, non-loopback interface.
+_TERMINAL_SAFE = ("DROP", "REJECT")
+_NEUTRAL_TARGETS = ("LOG", "NFLOG", "MARK", "CONNMARK", "TRACE", "NOTRACK", "CT", "TCPMSS",
+                    "DSCP", "TOS", "TTL", "HL", "CLASSIFY", "CHECKSUM", "AUDIT")
+_MAX_CHAIN_DEPTH = 16
 
-    Returns in_use, default_deny, permissive (count of public ACCEPT exceptions) and
-    endpoints (narrow single-host public ACCEPT rules with proto and port).
-    """
-    policy = None
-    output: list[list[str]] = []
+
+def parse_filter_table(rules: list[str]) -> dict[str, Any]:
+    """Split iptables -S output into chain policies, user chains and their rules."""
+    policies: dict[str, str] = {}
+    chains: dict[str, list[list[str]]] = {}
     for r in rules:
         t = _rule_tokens(r)
-        if len(t) >= 3 and t[0] == "-P" and t[1] == "OUTPUT":
-            policy = t[2]
-        elif len(t) >= 2 and t[0] == "-A" and t[1] == "OUTPUT":
-            output.append(t)
-    in_use = bool(output) or policy == "DROP" or any(
-        len(_rule_tokens(r)) >= 3 and _rule_tokens(r)[0] == "-P" and _rule_tokens(r)[2] == "DROP" for r in rules)
-    if policy == "DROP":
-        default_deny = True
-    else:
-        # Equivalent final deny: the last OUTPUT rule drops everything unconditionally.
-        default_deny = False
-        if output:
-            last = output[-1]
-            j = _opt(last, "-j")
-            unconditional = not any(x in last for x in ("-s", "-d", "-o", "-i", "-p", "-m"))
-            default_deny = j in ("DROP", "REJECT") and unconditional
-    permissive = 0
-    endpoints: list[dict[str, Any]] = []
-    for t in output:
-        if _opt(t, "-j") != "ACCEPT":
+        if len(t) >= 3 and t[0] == "-P":
+            policies[t[1]] = t[2]
+        elif len(t) >= 2 and t[0] == "-N":
+            chains.setdefault(t[1], [])
+        elif len(t) >= 3 and t[0] == "-A":
+            chains.setdefault(t[1], []).append(t)
+    return {"policies": policies, "chains": chains}
+
+
+def _is_tunnel(name: str, tunnels: set) -> bool:
+    """A tunnel interface: named in the policy, or a common tunnel name."""
+    name = name.rstrip("+")
+    return name in tunnels or bool(TUNNEL_IFACE_RE.match(name))
+
+
+def _dest_is_private_only(dst: str) -> bool:
+    """True when the WHOLE destination range is inside non-public ranges."""
+    try:
+        net = ipaddress.ip_network(dst, strict=False)
+    except ValueError:
+        return False
+    if any(net.version == d.version and net.overlaps(d) for d in DOC_NETS):
+        return False
+    return any(net.version == p.version and net.subnet_of(p) for p in NON_PUBLIC)
+
+
+def rule_match(t: list[str], tunnels: set) -> str:
+    """
+    How a rule relates to dangerous packets: "none" (cannot match any), "all"
+    (matches every one) or "some" (may match some of them).
+
+    Negated matches are handled conservatively: a negated condition is treated as
+    able to match dangerous packets unless it clearly cannot.
+    """
+    conds = []          # per-condition: none / all / some
+    i = 2               # skip "-A CHAIN"
+    neg = False
+    while i < len(t):
+        tok = t[i]
+        if tok == "!":
+            neg = True
+            i += 1
             continue
-        out_if = _opt(t, "-o")
-        if out_if and TUNNEL_IFACE_RE.match(out_if) and not _negated(t, "-o"):
-            continue                                  # traffic into the tunnel
-        if _negated(t, "-o") and out_if and not TUNNEL_IFACE_RE.match(out_if):
-            continue                                  # "! -o eth0" style: not an exit path
-        dst = _opt(t, "-d")
-        if dst and not _negated(t, "-d"):
-            try:
-                net = ipaddress.ip_network(dst, strict=False)
-            except ValueError:
-                permissive += 1
+        nxt = t[i + 1] if i + 1 < len(t) else None
+        if tok in ("-j", "-g"):
+            break
+        if tok == "-o" and nxt is not None:
+            if not neg:
+                conds.append("none" if (nxt == "lo" or _is_tunnel(nxt, tunnels)) else "some")
+            else:
+                # "! -o tun0" still lets traffic leave through every other interface.
+                conds.append("all" if _is_tunnel(nxt, tunnels) else "some")
+            i += 2
+            neg = False
+            continue
+        if tok == "-d" and nxt is not None:
+            if not neg:
+                conds.append("none" if _dest_is_private_only(nxt) else "some")
+            else:
+                conds.append("some")
+            i += 2
+            neg = False
+            continue
+        if tok in ("--ctstate", "--state") and nxt is not None:
+            states = set(x.upper() for x in nxt.split(","))
+            if not neg:
+                # Replies to established connections are not new egress.
+                conds.append("none" if states and states <= {"RELATED", "ESTABLISHED"} else "some")
+            else:
+                # "! --ctstate RELATED,ESTABLISHED" matches new connections.
+                conds.append("all" if states and states <= {"RELATED", "ESTABLISHED"} else "some")
+            i += 2
+            neg = False
+            continue
+        if tok in ("-s", "-p", "--sport", "--dport", "-m", "-i", "--dports", "--sports"):
+            # Other restrictions can only narrow the match.
+            conds.append("some")
+            i += 2 if nxt is not None and not nxt.startswith("-") else 1
+            neg = False
+            continue
+        # Module parameters (for example "-m addrtype --dst-type LOCAL"): narrowing.
+        if tok.startswith("-") and tok not in ("-A",):
+            conds.append("some")
+        i += 1
+        neg = False
+    if "none" in conds:
+        return "none"
+    if all(c == "all" for c in conds):
+        return "all"
+    return "some"
+
+
+def _rule_target(t: list[str]) -> tuple[Optional[str], Optional[str]]:
+    for i, tok in enumerate(t[:-1]):
+        if tok in ("-j", "-g"):
+            return tok, t[i + 1]
+    return None, None
+
+
+class _Walk:
+    """Result of following OUTPUT: can a dangerous packet be accepted, and was anything unclear."""
+
+    def __init__(self) -> None:
+        self.accepted = 0
+        self.unknown: list[str] = []
+        self.endpoints: list[dict[str, Any]] = []
+
+
+def _endpoint_rule(t: list[str]) -> Optional[dict[str, Any]]:
+    """A narrow single-host public ACCEPT with proto and port is a VPN endpoint rule."""
+    dst = _opt(t, "-d")
+    if not dst or _negated(t, "-d"):
+        return None
+    try:
+        net = ipaddress.ip_network(dst, strict=False)
+    except ValueError:
+        return None
+    if _dest_is_private_only(dst):
+        return None
+    proto = _opt(t, "-p")
+    port = _opt(t, "--dport")
+    if net.prefixlen == net.max_prefixlen and proto in ("tcp", "udp") and port and port.isdigit() \
+            and not _negated(t, "-p") and not _negated(t, "--dport"):
+        return {"address": net.network_address, "proto": proto, "port": int(port)}
+    return None
+
+
+def _walk(chain: str, table: dict[str, Any], tunnels: set, res: _Walk, depth: int) -> str:
+    """
+    Follow one chain for dangerous packets.
+
+    Returns "drop" when every dangerous packet that enters the chain is dropped,
+    "accept" when some can be accepted (counted in res), or "return" when some
+    dangerous packet leaves the chain without a verdict (falls through).
+    """
+    if depth > _MAX_CHAIN_DEPTH:
+        res.unknown.append("chain nesting too deep")
+        return "return"
+    rules = table["chains"].get(chain, [])
+    falls_through = True
+    outcome = "return"
+    for t in rules:
+        m = rule_match(t, tunnels)
+        if m == "none":
+            continue
+        kind, tgt = _rule_target(t)
+        if tgt is None:
+            continue
+        if tgt == "ACCEPT":
+            ep = _endpoint_rule(t)
+            if ep is not None:
+                res.endpoints.append(ep)       # narrow endpoint: allowed, not permissive
+            else:
+                res.accepted += 1
+            if m == "all":
+                falls_through = False
+                outcome = "accept"
+                break
+        elif tgt in _TERMINAL_SAFE:
+            if m == "all":
+                falls_through = False
+                outcome = "drop"
+                break
+        elif tgt == "RETURN":
+            if m == "all":
+                falls_through = False
+                outcome = "return"
+                break
+        elif tgt in _NEUTRAL_TARGETS:
+            continue
+        elif tgt in table["chains"] or tgt in table["policies"]:
+            if tgt in table["policies"] and tgt != chain:
+                # Jump to another built-in chain is unusual in OUTPUT; be cautious.
+                res.unknown.append(f"jump to built-in chain {tgt}")
                 continue
-            if not any(is_public(a) for a in (net.network_address,)) and not any(
-                    net.version == d.version and net.overlaps(d) for d in DOC_NETS):
-                continue                              # private destination: LAN access
-            proto = _opt(t, "-p")
-            port = _opt(t, "--dport")
-            if net.prefixlen == net.max_prefixlen and proto in ("tcp", "udp") and port and port.isdigit():
-                endpoints.append({"address": net.network_address, "proto": proto, "port": int(port)})
-                continue                              # narrow single-host endpoint rule
-            permissive += 1                           # public range, or public host without proto/port
-            continue
-        # No destination restriction (or negated): established replies are fine, anything else is not.
-        states = _opt(t, "--ctstate", "--state")
-        if states and set(states.split(",")) <= {"RELATED", "ESTABLISHED"}:
-            continue
-        if out_if == "lo":
-            continue
-        permissive += 1
-    return {"in_use": in_use, "default_deny": default_deny, "permissive": permissive, "endpoints": endpoints}
+            sub = _walk(tgt, table, tunnels, res, depth + 1)
+            if kind == "-g":
+                # goto: when the target chain ends, processing does not come back here.
+                if m == "all":
+                    falls_through = False
+                    outcome = sub
+                    break
+                if sub == "return":
+                    res.unknown.append(f"goto {tgt} can fall through")
+            else:
+                if sub != "return" and m == "all":
+                    falls_through = False
+                    outcome = sub
+                    break
+        else:
+            res.unknown.append(f"unsupported target {tgt}")
+    if falls_through:
+        if chain in table["policies"]:
+            return "drop" if table["policies"][chain] in _TERMINAL_SAFE else "accept"
+        return "return"
+    return outcome
 
 
-def killswitch_check(vpn_name: str, r2snap: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Check the kill switch of one running VPN container. Returns (result, inferred endpoints)."""
+def analyze_backend(rules: list[str], tunnels: Optional[set] = None) -> dict[str, Any]:
+    """
+    Judge one backend's filter table for one family by following OUTPUT, including
+    jumps and gotos into user-defined chains.
+
+    Returns in_use, default_deny, permissive (count of rules that can accept a new
+    public connection outside the tunnel), endpoints (narrow single-host public
+    ACCEPT rules with proto and port) and unknown (reasons the rules could not be
+    judged, which makes the check "couldn't check" rather than healthy).
+    """
+    tunnels = set(tunnels or ())
+    table = parse_filter_table(rules)
+    policy = table["policies"].get("OUTPUT")
+    all_rules = [t for ch in table["chains"].values() for t in ch]
+    in_use = bool(all_rules) or policy == "DROP" or any(v == "DROP" for v in table["policies"].values())
+    res = _Walk()
+    outcome = _walk("OUTPUT", table, tunnels, res, 0)
+    # Unmatched dangerous packets are dropped only when the walk ends in a drop.
+    # "accept" here means they fell through to an ACCEPT policy.
+    default_deny = outcome != "accept"
+    return {"in_use": in_use, "default_deny": default_deny, "permissive": res.accepted,
+            "endpoints": res.endpoints, "unknown": sorted(set(res.unknown))}
+
+
+def killswitch_check(vpn_name: str, r2snap: dict[str, Any], tunnels: Optional[set] = None,
+                     has_ipv6: Optional[bool] = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """
+    Check the kill switch of one running VPN container. Returns (result, inferred endpoints).
+
+    has_ipv6 False means the container's addresses were read and it has no global IPv6
+    address, so the IPv6 half is not applicable.
+    """
     inferred: list[dict[str, Any]] = []
     problems: list[str] = []
     unknown: list[str] = []
+    notes: list[str] = []
     for fam in ("v4", "v6"):
+        if fam == "v6" and has_ipv6 is False:
+            notes.append("no IPv6 address, IPv6 not applicable")
+            continue
         backends = []
         readable = 0
         for be in ("legacy", "nft"):
             entry = r2snap["fw"].get((vpn_name, fam, be))
             if entry and entry["ok"]:
                 readable += 1
-                a = analyze_backend(entry["rules"])
+                a = analyze_backend(entry["rules"], tunnels)
                 if a["in_use"]:
                     backends.append((be, a))
         if readable == 0:
@@ -504,12 +737,16 @@ def killswitch_check(vpn_name: str, r2snap: dict[str, Any]) -> tuple[dict[str, A
                 problems.append(f"{fam} ({be}) OUTPUT is not default-deny")
             if a["permissive"]:
                 problems.append(f"{fam} ({be}) has {a['permissive']} rule(s) allowing public traffic outside the tunnel")
+            if a["unknown"] and a["default_deny"] and not a["permissive"]:
+                unknown.append(f"{fam} ({be}) rules not fully understood: " + ", ".join(a["unknown"]))
             inferred.extend(a["endpoints"])
     if problems:
         return check(ALERT, f"kill switch on {vpn_name}: " + "; ".join(problems)), inferred
     if unknown:
         return check(COULDNT_CHECK, f"kill switch on {vpn_name}: " + "; ".join(unknown)), inferred
-    return check(OK, f"kill switch on {vpn_name} is default-deny for IPv4 and IPv6"), inferred
+    suffix = f" ({'; '.join(notes)})" if notes else ""
+    fams = "IPv4" if notes else "IPv4 and IPv6"
+    return check(OK, f"kill switch on {vpn_name} is default-deny for {fams}{suffix}"), inferred
 
 
 # ---------------------------------------------------------------------------

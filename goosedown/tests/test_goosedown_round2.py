@@ -250,7 +250,10 @@ class KillSwitchTests(unittest.TestCase):
         self.assertEqual(self.ks(fw("vpn-gateway", EMPTY_ACCEPT, rules))["state"], "alert")
 
     def test_ipv6_not_default_deny_alerts(self):
-        k = self.ks(fw("vpn-gateway", EMPTY_ACCEPT, KS_NFT_V4, EMPTY_ACCEPT, EMPTY_ACCEPT))
+        # The container has a global IPv6 address, so its IPv6 rules matter.
+        text = group_snapshot([], firewall=fw("vpn-gateway", EMPTY_ACCEPT, KS_NFT_V4, EMPTY_ACCEPT, EMPTY_ACCEPT),
+                              addrs_override={"vpn-gateway": ("172.28.0.2", "2001:db8::2")})
+        k = evaluate(policy(), text)["groups"][0]["killswitch"]
         self.assertEqual(k["state"], "alert")
         self.assertIn("v6", k["reason"])
 

@@ -118,10 +118,10 @@ PLUGIN_CONTRACT: dict[str, Any] = {
                       "Stop the affected container until the cause is fixed."],
         },
         "egress_attempt": {
-            "label": "Blocked public attempt",
-            "meaning": "A protected container tried to reach a public address directly, and the connection was not answered. The kill switch probably blocked it.",
+            "label": "Unanswered public attempt",
+            "meaning": "A protected container sent traffic straight to a public address outside the tunnel and got no reply. A packet dropped by the kill switch leaves no connection-table entry, so this traffic got past it; for UDP the sender's address may already have been exposed.",
             "check": ["Check why the container tried a direct connection.",
-                      "Confirm the kill switch is still default-deny."],
+                      "Check the container's network attachment and the VPN container's firewall."],
         },
         "killswitch_missing": {
             "label": "Kill switch missing",
@@ -237,8 +237,10 @@ def group_subjects(report: dict[str, Any]) -> list[dict[str, Any]]:
             s["reasons"].extend(preasons)
             s["containers"].append(pc["app"])
             s["risk"] = max(s["risk"], int(pc.get("risk_code", 0)))
-            if pc.get("state") == COULDNT_CHECK and s["state"] in (OK, NOT_APPLICABLE):
+            if pc.get("state") == COULDNT_CHECK and s["state"] in (OK, NOT_APPLICABLE, WARNING):
                 s["state"] = COULDNT_CHECK
+            elif pc.get("state") == WARNING and s["state"] in (OK, NOT_APPLICABLE):
+                s["state"] = WARNING
             elif pc.get("state") == ALERT:
                 s["state"] = ALERT
         else:
@@ -258,6 +260,9 @@ def group_subjects(report: dict[str, Any]) -> list[dict[str, Any]]:
         elif s["state"] == COULDNT_CHECK or COULDNT_CHECK in states:
             s["status"] = "couldnt_check"
             s["risk"] = max(s["risk"], 2)
+        elif s["state"] == WARNING or WARNING in states or s["risk"] >= 1:
+            # A warning is neither healthy nor an alert: it neither opens nor closes an incident.
+            s["status"] = "warning"
         else:
             s["status"] = "ok"
         s["flags"] = subject_flags(s)
@@ -275,7 +280,7 @@ def subject_flags(s: dict[str, Any]) -> list[str]:
         flags.append("vpn_unhealthy")
     if c.get("egress") == ALERT or any(k.startswith("proxy_bypass:") and v == ALERT for k, v in c.items()):
         flags.append("direct_egress" if c.get("egress") == ALERT else "proxy_bypass")
-    if c.get("egress") == WARNING:
+    if c.get("egress") == WARNING or any(k.startswith("proxy_bypass:") and v == WARNING for k, v in c.items()):
         flags.append("egress_attempt")
     if c.get("killswitch") == ALERT:
         flags.append("killswitch_missing")
@@ -289,7 +294,13 @@ def subject_flags(s: dict[str, Any]) -> list[str]:
 # ---------------------------------------------------------------------------
 # GooseWatch payload
 # ---------------------------------------------------------------------------
-def killswitch_phrase(state: str) -> str:
+def killswitch_phrase(state: str, egress_answered: bool = False) -> str:
+    if egress_answered and state == OK:
+        return "The firewall rules look correct, but traffic got out."
+    return _killswitch_phrase(state)
+
+
+def _killswitch_phrase(state: str) -> str:
     return {
         OK: "The kill switch still appears to be blocking.",
         ALERT: "The kill switch does NOT appear to be blocking.",
@@ -425,6 +436,21 @@ def plan_notifications(subjects: list[dict[str, Any]], state: dict[str, Any], no
                 inc["cc_streak"] = int(inc.get("cc_streak", 0)) + 1
                 if inc["cc_streak"] >= COULDNT_CHECK_RUNS and not inc["cc_pushed"]:
                     inc["pending"] = "couldnt_check"
+            else:
+                # While an incident is open, keep the 24-hour reminder going.
+                if inc["alert_pushed"] and inc["pending"] in (None, "couldnt_check") \
+                        and now - inc["last_push"] >= REMINDER_SEC:
+                    inc["pending"] = "reminder"
+                inc["cc_streak"] = int(inc.get("cc_streak", 0)) + 1
+                if inc["cc_streak"] >= COULDNT_CHECK_RUNS and not inc.get("cc_open_pushed") \
+                        and inc["pending"] is None:
+                    inc["pending"] = "couldnt_check_open"
+        elif s["status"] == "warning":
+            # A warning keeps an open incident open and does not open a new one.
+            if inc["open"] and inc["alert_pushed"] and inc["pending"] is None \
+                    and now - inc["last_push"] >= REMINDER_SEC:
+                inc["pending"] = "reminder"
+            inc["cc_streak"] = 0
         else:
             if inc["open"]:
                 recovered.append(s["key"])
@@ -434,15 +460,15 @@ def plan_notifications(subjects: list[dict[str, Any]], state: dict[str, Any], no
                     inc["pending"] = None   # never pushed, so no recovery notice
             elif inc["pending"] == "couldnt_check":
                 inc["pending"] = None
-            inc.update(open=False, risk=0, cc_streak=0, cc_pushed=False)
+            inc.update(open=False, risk=0, cc_streak=0, cc_pushed=False, cc_open_pushed=False)
             if inc["pending"] != "recovery":
                 inc["alert_pushed"] = False
 
         pend = inc.get("pending")
         if pend is None:
             continue
-        if pend == "recovery" and s["status"] == "couldnt_check":
-            continue   # can't confirm recovery while the group can't be checked
+        if pend == "recovery" and s["status"] in ("couldnt_check", "warning"):
+            continue   # can't confirm recovery while the group can't be checked or still warns
         critical = pend == "alert" and inc.get("risk", 0) >= CRITICAL
         if maintenance or (quiet and not critical):
             continue
@@ -464,6 +490,12 @@ def notification_text(item: dict[str, Any]) -> tuple[str, str]:
     if t == "recovery":
         return scrub(f"GooseDown recovered: VPN group {name}"), scrub(
             f"VPN group {name} ({containers}) is back to normal.")
+    if t == "couldnt_check_open":
+        reasons = "; ".join(r for r in s["reasons"] if r) or "data missing or unreadable"
+        return scrub(f"GooseDown couldn't check: VPN group {name} (incident still open)"), scrub(
+            f"VPN group {name} ({containers}) has an open incident and could not be checked for "
+            f"{COULDNT_CHECK_RUNS} runs in a row: {reasons}. The incident is not considered resolved. "
+            f"Next step: check that the collector output is complete and recent.")
     if t == "couldnt_check":
         reasons = "; ".join(r for r in s["reasons"] if r) or "data missing or unreadable"
         return scrub(f"GooseDown couldn't check: VPN group {name}"), scrub(
@@ -472,7 +504,9 @@ def notification_text(item: dict[str, Any]) -> tuple[str, str]:
     label = RISK_LABELS[max(item.get("risk", HIGH), HIGH)]
     prefix = "GooseDown reminder" if t == "reminder" else "GooseDown"
     reasons = "; ".join(r for r in s["reasons"] if r)
-    msg = f"VPN group {name} ({containers}): {reasons}. {killswitch_phrase(s['killswitch'])} {next_step(s)}"
+    answered = "direct_egress" in s["flags"] or "proxy_bypass" in s["flags"]
+    msg = (f"VPN group {name} ({containers}): {reasons}. "
+           f"{killswitch_phrase(s['killswitch'], answered)} {next_step(s)}")
     return scrub(f"{prefix} {label}: VPN group {name}"), scrub(msg)
 
 
@@ -488,6 +522,9 @@ def mark_delivered(state: dict[str, Any], item: dict[str, Any], now: float) -> N
         inc.pop("pushed_risk", None)
     elif t == "couldnt_check":
         inc["cc_pushed"] = True
+    elif t == "couldnt_check_open":
+        inc["cc_open_pushed"] = True
+        inc["last_push"] = int(now)
     inc["pending"] = None
 
 
@@ -622,7 +659,7 @@ def process(report: dict[str, Any], state: dict[str, Any], now: float, cfg: dict
     for item in due:
         title, message = notification_text(item)
         priority = "critical" if item["type"] == "alert" and item.get("risk", 0) >= CRITICAL else (
-            "default" if item["type"] in ("recovery", "couldnt_check") else "high")
+            "default" if item["type"] in ("recovery", "couldnt_check", "couldnt_check_open") else "high")
         if not _retry_ok(state, "notify", now):
             out["notifications"].append({"key": item["key"], "type": item["type"], "result": "waiting_retry"})
             continue
@@ -671,16 +708,37 @@ def save_if_changed(path: Optional[str], data: Any) -> bool:
     return True
 
 
+class NotifyConfigError(ValueError):
+    """The notification config that was asked for cannot be used."""
+
+
 def load_notify_config(path: Optional[str]) -> dict[str, Any]:
+    """
+    Load notification settings. Without a path, defaults are used (delivery off).
+
+    A path that was given but is missing, unreadable, not valid JSON or not an object
+    is an error, so a typo cannot silently turn delivery off.
+    """
     cfg = copy.deepcopy(NOTIFY_DEFAULTS)
     if path:
-        raw = load_json(path, {})
+        if not os.path.exists(path):
+            raise NotifyConfigError(f"notification config not found: {path}")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError) as exc:
+            raise NotifyConfigError(f"notification config cannot be read: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise NotifyConfigError("notification config must be a JSON object")
         for k, v in raw.items():
             if k == "ntfy" and isinstance(v, dict):
                 cfg["ntfy"].update(v)
             elif k in cfg:
                 cfg[k] = v
-    ZoneInfo(cfg["timezone"])
+    try:
+        ZoneInfo(str(cfg["timezone"]))
+    except Exception as exc:  # ZoneInfoNotFoundError is a KeyError; bad types raise ValueError
+        raise NotifyConfigError(f"unknown time zone in notification config: {cfg['timezone']!r}") from exc
     return cfg
 
 
@@ -697,13 +755,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         report = json.load(sys.stdin) if args.report == "-" else json.load(open(args.report, encoding="utf-8"))
         cfg = load_notify_config(args.notify_config)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, KeyError) as exc:
         print(json.dumps({"tool": TOOL_ID, "error": str(exc)}))
         return 3
     state = load_json(args.state, {})
     before = json.dumps(state, sort_keys=True)
     out = process(report, state, now, cfg, Delivery(args.delivery, args.mock_log))
-    if args.state and json.dumps(state, sort_keys=True) != before:
+    # Only live delivery records what was delivered. A dry run or mock run must not mark
+    # an alert as delivered, or the first live run would stay quiet about an open leak.
+    if args.state and args.delivery == "live" and json.dumps(state, sort_keys=True) != before:
         save_if_changed(args.state, state)
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0

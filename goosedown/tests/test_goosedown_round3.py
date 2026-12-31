@@ -305,9 +305,13 @@ class NotificationTests(unittest.TestCase):
     def test_couldnt_check_does_not_clear_open_incident_or_recover(self):
         st = {}
         self.run_(HIGH_DRIFT(), st, NOON)
+        notices = []
         for i in range(4):
             _, d = self.run_(CC(), st, NOON + 300 * (i + 1))
-            self.assertEqual(d.notes(), [])
+            notices += d.notes()
+        # One "couldn't check" notice for the open incident; never a recovery.
+        self.assertEqual(len(notices), 1)
+        self.assertIn("incident still open", notices[0][1])
         self.assertTrue(st["incidents"]["group:example-group"]["open"])
         _, d = self.run_(report(), st, NOON + 3000)
         self.assertEqual(len(d.notes()), 1)
@@ -371,11 +375,11 @@ class NotificationTests(unittest.TestCase):
                 self.assertEqual(cap.requests, [])
             self.assertEqual(json.loads(buf.getvalue())["delivery"], "dry-run")
             self.assertEqual(rc, 0)
-            self.assertTrue(os.path.exists(stf))
-            m1 = os.stat(stf).st_mtime_ns
+            # Dry runs never save notification state, so they cannot mark an alert delivered.
+            self.assertFalse(os.path.exists(stf))
             with contextlib.redirect_stdout(io.StringIO()):
                 rp.main(["--report", repf, "--state", stf, "--now", str(NOON + 60)])
-            self.assertEqual(os.stat(stf).st_mtime_ns, m1)
+            self.assertFalse(os.path.exists(stf))
 
     def test_ntfy_disabled_by_default(self):
         self.assertFalse(rp.NOTIFY_DEFAULTS["ntfy"]["enabled"])

@@ -51,10 +51,12 @@
 #   changes a container, never changes firewall rules, and never uses docker exec.
 # ==================================================================================================
 set -u
+# pipefail: a failing "docker inspect" in a pipeline must not be hidden by jq.
+set -o pipefail
 export LC_ALL=C
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-echo "#GOOSEDOWN-COLLECT v2"
+echo "#GOOSEDOWN-COLLECT v3"
 echo "#COLLECTED $(date +%s)"
 
 for tool in docker jq readlink; do
@@ -81,7 +83,14 @@ records=""
 if [ "$ids_raw" != "" ]; then
   # Filter on the host: only the listed fields are kept. Health is absent on containers
   # without a health check, hence the guarded lookup.
-  if ! records=$(docker inspect $ids_raw 2>/dev/null | jq -c '.[] | {
+  # Retry a few times: a container that disappears between "docker ps" and "docker inspect"
+  # makes inspect fail once, and the next attempt sees the current list.
+  records=""
+  inspect_ok=0
+  for attempt in 1 2 3; do
+    ids_raw=$(docker ps -aq --no-trunc 2>/dev/null) || ids_raw=""
+    if [ -z "$ids_raw" ]; then inspect_ok=1; break; fi
+    if records=$(docker inspect $ids_raw 2>/dev/null | jq -c '.[] | {
       name: (.Name | ltrimstr("/")),
       id: .Id,
       mode: (.HostConfig.NetworkMode // ""),
@@ -95,6 +104,12 @@ if [ "$ids_raw" != "" ]; then
       compose_project: ((.Config.Labels // {})["com.docker.compose.project"] // null),
       compose_service: ((.Config.Labels // {})["com.docker.compose.service"] // null)
     }'); then
+      inspect_ok=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$inspect_ok" != 1 ]; then
     echo "#DOCKER error docker-inspect-failed"
     echo "#COUNT 0"
     echo "#CONNTRACK unknown"
@@ -109,7 +124,9 @@ fi
 proxy_lines=""
 proxy_status="ok"
 if [ "$ids_raw" != "" ]; then
-  if ! proxy_lines=$(docker inspect $ids_raw 2>/dev/null | jq -r '.[] | (.Name | ltrimstr("/")) as $n
+  proxy_lines=""
+  for attempt in 1 2 3; do
+   if proxy_lines=$(docker inspect $ids_raw 2>/dev/null | jq -r '.[] | (.Name | ltrimstr("/")) as $n
     | (.Config.Env // [])[] | select(test("^(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY)="; "i"))
     | capture("^(?<k>[^=]*)=(?<v>.*)$") | (.k | ascii_upcase) as $key | .v as $v
     | ($v | sub("^[A-Za-z][A-Za-z0-9+.-]*://"; "") | sub("^[^@/]*@"; "") | sub("[/?#].*$"; "")) as $hp
@@ -120,9 +137,14 @@ if [ "$ids_raw" != "" ]; then
         ($hp | capture("^(?<h>[^:]+):(?<p>[0-9]+)$")) | "P \($n) \($key) \(.h) \(.p)"
       elif ($hp | test("^[A-Za-z0-9_.-]+$")) then "P \($n) \($key) \($hp) default"
       else "P \($n) \($key) - -" end' 2>/dev/null); then
-    proxy_lines=""
-    proxy_status="unreadable"
-  fi
+      proxy_status="ok"
+      break
+    else
+      proxy_lines=""
+      proxy_status="unreadable"
+    fi
+    sleep 1
+  done
 fi
 
 echo "#DOCKER ok"
@@ -149,7 +171,9 @@ if [ -n "$records" ]; then
       inode=$(readlink "/proc/$pid/ns/net" 2>/dev/null || true)
       netdir="/proc/$pid/root/sys/class/net"
       if [ -d "$netdir" ] && [ -r "$netdir" ]; then
-        ifaces=$(ls -1 "$netdir" 2>/dev/null | grep -E '^(tun[0-9]|wg[0-9]|tailscale[0-9]|zt[0-9])' | paste -sd, -)
+        # Every interface name is reported; the sensor compares them with the policy's
+        # tunnel_interfaces, so tunnel names of any form are recognised.
+        ifaces=$(ls -1 "$netdir" 2>/dev/null | grep -v '^tunl0$' | paste -sd, -)
         [ -z "$ifaces" ] && ifaces="-"
       else
         ifaces="?"   # could not look: permission denied or the process just exited
@@ -183,6 +207,42 @@ fi
 echo "#COUNT $count"
 [ -n "$netns_lines" ] && printf '%s' "$netns_lines"
 [ -n "$addr_lines" ] && printf '%s' "$addr_lines"
+
+# Network drivers per running container (D records). Containers on macvlan or ipvlan
+# networks do not pass through the host connection table, so the sensor reports their
+# direct egress as "couldn't check" instead of "none seen". Only driver names are kept.
+if [ -n "$running_list" ]; then
+  drivers_by_net=""
+  if net_ids=$(docker network ls -q --no-trunc 2>/dev/null) && [ -n "$net_ids" ]; then
+    drivers_by_net=$(docker network inspect $net_ids 2>/dev/null | jq -r '.[] | "\(.Name)\t\(.Driver)"' 2>/dev/null) || drivers_by_net=""
+  fi
+  while read -r name pid; do
+    [ -z "$name" ] && continue
+    mode=$(printf '%s
+' "$records" | jq -r --arg n "$name" 'select(.name == $n) | .mode' 2>/dev/null | head -n 1)
+    case "$mode" in
+      host|none) echo "D $name $mode"; continue ;;
+      container:*|service:*)
+        # Shares another container's network namespace, so that container's drivers apply.
+        # Reported as "shared"; the namespace owner is checked on its own.
+        echo "D $name shared"; continue ;;
+    esac
+    nets=$(docker inspect "$name" 2>/dev/null | jq -r '.[0].NetworkSettings.Networks // {} | keys[]' 2>/dev/null) || nets="?"
+    if [ "$nets" = "?" ] || [ -z "$drivers_by_net" ]; then
+      echo "D $name ?"
+      continue
+    fi
+    ds=""
+    bad=0
+    for net in $nets; do
+      d=$(printf '%s
+' "$drivers_by_net" | awk -F '	' -v n="$net" '$1 == n {print $2; exit}')
+      if [ -z "$d" ]; then bad=1; fi
+      ds="${ds:+$ds,}$d"
+    done
+    if [ "$bad" = 1 ] || [ -z "$ds" ]; then echo "D $name ?"; else echo "D $name $ds"; fi
+  done <<< "$running_list"
+fi
 
 # Connection tracking (metadata only).
 if [ -e /proc/net/nf_conntrack ]; then
