@@ -10,5 +10,19 @@
     {"id": "workstations-to-web", "action": "allow", "src_vlan": "workstations", "dst_vlan": "servers", "dst": "192.168.30.10/32", "protocol": "tcp", "ports": [443]},
     {"id": "guest-no-ssh", "action": "deny", "src_vlan": "guest", "dst_vlan": "servers", "dst": "192.168.30.10/32", "protocol": "tcp", "ports": [22]}
   ],
-  "learning": {"enabled": false}
+  "learning": {"enabled": false},
+  "active_checks": {
+    "enabled": false,
+    "max_connections": 20,
+    "seconds_between": 1,
+    "timeout_seconds": 2,
+    "max_runtime_seconds": 300,
+    "minutes_between_runs": 60,
+    "health_max_age_minutes": 10,
+    "never_probe": {"addresses": ["192.168.30.66"], "ports": [2222]},
+    "probes": [
+      {"id": "guest-ssh-blocked", "src_vlan": "guest", "src": "192.168.20.250", "dst_vlan": "servers", "dst": "192.168.30.10", "port": 22, "expect": "blocked"},
+      {"id": "workstation-web-open", "src_vlan": "workstations", "src": "192.168.10.250", "dst_vlan": "servers", "dst": "192.168.30.10", "port": 443, "expect": "reachable"}
+    ]
+  }
 }

@@ -27,6 +27,7 @@ import goosefence as gf  # noqa: E402
 
 EXAMPLE_FILE = HERE.parent / "policy.example.json"
 EXAMPLE = json.loads(EXAMPLE_FILE.read_text(encoding="utf-8"))
+del EXAMPLE["active_checks"]  # tested on its own; here it could refuse a policy for the wrong reason
 
 
 def changed(path, value):
