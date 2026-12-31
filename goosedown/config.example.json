@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "health_confirmations": 2,
+  "max_snapshot_age_sec": 900,
+  "groups": [
+    {
+      "name": "example-group",
+      "vpn": "vpn-gateway",
+      "dependents": [
+        "protected-app"
+      ],
+      "tunnel_interfaces": [
+        "tun0"
+      ],
+      "require_tunnel": true
+    },
+    {
+      "name": "proxy-group",
+      "vpn": "vpn-proxy",
+      "dependents": [
+        "proxy-sidecar"
+      ],
+      "tunnel_interfaces": [
+        "tun0"
+      ],
+      "require_tunnel": true
+    }
+  ],
+  "allowlists": {
+    "private_subnets": [
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16"
+    ],
+    "vpn_endpoints": {},
+    "exceptions": []
+  },
+  "proxy_clients": [
+    {
+      "app": "proxy-app",
+      "group": "proxy-group",
+      "proxy_host": "vpn-proxy",
+      "proxy_port": 8888
+    }
+  ],
+  "maintenance_windows": []
+}

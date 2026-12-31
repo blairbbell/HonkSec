@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "goosedown_audit",
+    o3 = True,
+    deps = [
+        "//core:goosedown_audit_core",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "goosedown-audit",
+    actual = ":goosedown_audit",
+)

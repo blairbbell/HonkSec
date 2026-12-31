@@ -25,6 +25,7 @@ Environment variables read by the tools in this repository.
 - `BIRDBRAIN_VERDICTS_PATH`: birdbrain/sensor/birdbrain_verdict.py
 - `BIRDBRAIN_VERDICT_MAX_AGE_SEC`: birdbrain/sensor/birdbrain_verdict.py
 - `CLASSIFIER_CMD`: goosewatch/collector/goosewatch-collector.py
+- `GOOSEDOWN_CLASSIFIER_CMD`: goosedown/sensor/goosedown.py (optional path to the built `goosedown-audit` scorer; `--classifier-cmd` overrides it; without it the identical Python rule is used)
 - `COBRACHICKEN_DB_PATH`: cobrachicken/cobrachicken.py
 - `COBRACHICKEN_DEDUP_WINDOW_SEC`: cobrachicken/cobrachicken.py
 - `COBRACHICKEN_INGEST_URL`: cobrachicken/cobrachicken.py

@@ -1,0 +1,44 @@
+-- =============================================================================
+-- File: core/specs/Lib.antt
+-- Project: goosedown-audit (HonkSec GooseDown VPN-only container watch)
+-- Purpose:
+--   Formal AnTT specification for //core:goosedown_audit_core.
+--   Risk codes: 0 INFO, 1 LOW, 2 MEDIUM, 3 HIGH, 4 CRITICAL.
+-- =============================================================================
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb
+from std.Bool use Bool, true, false, cond
+
+-- A "leak" flag: attachment drift, answered direct egress, or a proxy problem.
+abbrev pub leak : ℕ → ℕ → ℕ → ℕ
+leak attachment_alert egress_answered proxy_alert =
+  cond (leb 1 attachment_alert) 1 (cond (leb 1 egress_answered) 1 (cond (leb 1 proxy_alert) 1 0))
+
+abbrev pub evaluate_risk : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+evaluate_risk attachment_alert attachment_warning health_alert health_warning egress_answered egress_unanswered killswitch_alert proxy_alert couldnt_check any_running =
+  cond (leb 1 (leak attachment_alert egress_answered proxy_alert))
+    (cond (leb 1 killswitch_alert)
+      4
+      (cond (leb 1 attachment_alert)
+        (cond (leb 1 egress_answered) 4 3)
+        3))
+    (cond (leb 1 health_alert)
+      3
+      (cond (leb 1 killswitch_alert)
+        3
+        (cond (leb 1 egress_unanswered)
+          2
+          (cond (leb 1 couldnt_check)
+            2
+            (cond (leb 1 attachment_warning)
+              1
+              (cond (leb 1 health_warning) 1 0))))))
+
+abbrev pub is_actionable : ℕ → Bool
+is_actionable risk =
+  cond (leb 3 risk) (cond (leb risk 4) true false) false
+
+abbrev pub is_incomplete : ℕ → Bool
+is_incomplete couldnt_check =
+  cond (leb 1 couldnt_check) true false
