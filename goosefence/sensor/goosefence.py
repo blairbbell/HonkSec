@@ -1,0 +1,775 @@
+#!/usr/bin/env python3
+"""
+===============================================================================
+File: goosefence.py
+Project: HonkSec / GooseFence - passive VLAN rule checker
+Purpose:
+  Compares the flows a gateway exports (NetFlow v5/v9, IPFIX) with rules such
+  as "the guest VLAN cannot reach 192.0.2.10 on TCP port 22" and reports the
+  flows that break them. Alert-only: it never blocks anything.
+
+  Who does what:
+    netflow.py        receives and decodes export datagrams
+    this file         loads the policy, maps addresses to VLANs, matches rules
+                      mechanically (address, protocol, port), stores and
+                      presents results
+    goosefence-audit  the verified Rattle core: decides every verdict, severity,
+                      alert and baseline candidate
+
+  There is deliberately no Python fallback for the core. If the binary is
+  missing, slow or gives an unusable answer, the run says "couldn't check" and
+  exits with status 3; no flow is ever reported as allowed without it.
+
+  Nothing here sends network traffic. The optional GooseWatch file is only
+  written to disk, for another process to submit.
+
+Exit status: 0 = checked (read the report's status and findings), 2 = bad
+  policy, settings or input file, 3 = the verified core could not be used.
+===============================================================================
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import ipaddress
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any, Optional, Union
+
+import netflow
+
+TOOL_ID = "goosefence"
+VERSION = "1.0.0"
+
+MAX_POLICY_BYTES = 1024 * 1024
+MAX_EXPORTERS, MAX_VLANS, MAX_CIDRS, MAX_RULES = 32, 256, 32, 1000
+MAX_MINUTES = 24 * 60
+MAX_FINDINGS = 1000  # listed in a report; the counts always cover everything
+MAX_EVENTS = 500     # written to the GooseWatch file
+
+DEFAULT_SENSITIVE_PORTS = "22,23,135,139,445,2375,2376,3306,3389,5432,5900,5985,5986,6379,8080,8443"
+
+PROTOCOLS = {"tcp": 6, "udp": 17, "sctp": 132, "icmp": 1, "icmpv6": 58}
+PROTOCOL_NAMES = {number: name for name, number in PROTOCOLS.items()}
+
+# Column order of goosefence-audit; must match rattle/src/main.rt.
+FLAGS = ("addresses_known", "endpoints_mapped", "same_vlan", "service_known", "deny_match", "allow_match",
+         "default_deny", "mirror_allow_match", "mirror_deny_match", "restricted_source", "sensitive_port",
+         "unprivileged_port", "learning", "baseline_frozen", "in_baseline")
+
+VERDICTS = ("OUT_OF_SCOPE", "SAME_VLAN", "ALLOWED", "LIKELY_REPLY", "ALLOWED_NEW", "BLOCKED_BY_DEFAULT",
+            "DENY_VIOLATION", "COULD_NOT_CHECK")
+SEVERITIES = ("INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL")
+EXPLAIN = {  # verdict name -> what it means, for people
+    "ALLOWED_NEW": "The policy allows this, but it is not in the frozen baseline.",
+    "BLOCKED_BY_DEFAULT": "No rule allows this and the default between VLANs is deny.",
+    "DENY_VIOLATION": "An explicit deny rule says this must not happen.",
+    "COULD_NOT_CHECK": "The flow record lacks an address, protocol or port, so it could not be checked.",
+}
+
+Network = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
+FlowKey = tuple[Optional[str], Optional[str], Optional[int], Optional[int], Optional[int]]
+
+
+class GooseFenceError(ValueError):
+    """A problem with the policy, the settings or an input file. Exit status 2."""
+
+
+class ScorerError(RuntimeError):
+    """The verified core could not be used. Exit status 3."""
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+@dataclasses.dataclass(frozen=True)
+class Settings:
+    """Environment settings; see config.example.env."""
+
+    data_dir: Path
+    policy: Path
+    rattle_bin: str
+    rattle_timeout: int
+    bind: str
+    port: int
+    sensitive_ports: frozenset[int]
+    max_flows: int
+
+
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    """Read a whole number from the environment and refuse values out of range."""
+    text = os.environ.get(name, "").strip() or str(default)
+    if not re.fullmatch(r"[0-9]{1,9}", text) or not low <= int(text) <= high:
+        raise GooseFenceError(f"{name} must be a whole number from {low} to {high}")
+    return int(text)
+
+
+def load_settings() -> Settings:
+    """Read and check the GOOSEFENCE_ environment variables."""
+    data_dir = Path(os.environ.get("GOOSEFENCE_DATA_DIR") or Path.home() / ".local/share/honksec/goosefence")
+    bind = os.environ.get("GOOSEFENCE_BIND") or "0.0.0.0"
+    try:
+        ipaddress.ip_address(bind)
+    except ValueError:
+        raise GooseFenceError("GOOSEFENCE_BIND must be an IP address") from None
+    ports = os.environ.get("GOOSEFENCE_SENSITIVE_PORTS") or DEFAULT_SENSITIVE_PORTS
+    sensitive = [p.strip() for p in ports.split(",") if p.strip()]
+    if not all(re.fullmatch(r"[0-9]{1,5}", p) and 0 < int(p) <= 65535 for p in sensitive):
+        raise GooseFenceError("GOOSEFENCE_SENSITIVE_PORTS must be a comma-separated list of ports")
+    return Settings(
+        data_dir=data_dir,
+        policy=Path(os.environ.get("GOOSEFENCE_POLICY") or data_dir / "policy.json"),
+        rattle_bin=os.environ.get("GOOSEFENCE_RATTLE_BIN") or "/usr/local/bin/goosefence-audit",
+        rattle_timeout=_env_int("GOOSEFENCE_RATTLE_TIMEOUT_SEC", 30, 1, 600),
+        bind=bind,
+        port=_env_int("GOOSEFENCE_PORT", netflow.DEFAULT_PORT, 1, 65535),
+        sensitive_ports=frozenset(map(int, sensitive)),
+        max_flows=_env_int("GOOSEFENCE_MAX_FLOWS", 50_000, 1, 500_000),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Files
+# ---------------------------------------------------------------------------
+def read_json(path: Path, what: str, max_bytes: int) -> Any:
+    """Read a JSON file, refusing oversized files, repeated keys and NaN."""
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        """Refuse repeated keys: json would silently keep only the last one."""
+        out = dict(pairs)
+        if len(out) != len(pairs):
+            raise ValueError("a key appears twice in one object")
+        return out
+
+    def no_constant(name: str) -> None:
+        """Refuse NaN and Infinity, which are not JSON."""
+        raise ValueError(f"{name} is not allowed")
+
+    try:
+        with path.open("rb") as fh:
+            data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"larger than {max_bytes} bytes")
+        return json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=no_constant)
+    except OSError as exc:
+        raise GooseFenceError(f"cannot read the {what}: {exc.strerror}") from None
+    except (ValueError, RecursionError) as exc:
+        raise GooseFenceError(f"the {what} is not usable JSON: {exc}") from None
+
+
+def write_json(path: Path, value: Any) -> None:
+    """Write a JSON file in one step, readable by its owner only (it lists addresses)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)  # created with mode 0600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(value, fh, indent=1)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Policy
+# ---------------------------------------------------------------------------
+@dataclasses.dataclass(frozen=True)
+class Vlan:
+    """One declared VLAN."""
+
+    name: str
+    id: int
+    restricted: bool
+    networks: tuple[Network, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class Rule:
+    """One directional rule. None means "any" for the network, protocol and ports."""
+
+    id: str
+    action: str
+    src_vlan: str
+    dst_vlan: str
+    network: Optional[Network]
+    protocol: Optional[int]
+    ports: Optional[frozenset[int]]
+
+    def matches(self, dst_ip: str, protocol: Optional[int], port: Optional[int]) -> bool:
+        """Compare the fields, nothing more; the caller has compared the VLANs. A field that
+        the rule names and the record lacks is no match: whether that matters is for the
+        verified core to decide."""
+        return (
+            (self.protocol is None or self.protocol == protocol)
+            and (self.ports is None or port in self.ports)
+            and (self.network is None or ipaddress.ip_address(dst_ip) in self.network)
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class Policy:
+    """A checked policy file."""
+
+    exporters: frozenset[str]
+    vlans: dict[str, Vlan]
+    default_deny: bool
+    rules: tuple[Rule, ...]
+    learning: bool
+    digest: str
+
+    def vlan_of(self, address: str) -> Optional[Vlan]:
+        """Return the VLAN whose CIDR holds the address. CIDRs never overlap."""
+        ip = ipaddress.ip_address(address)
+        return next((v for v in self.vlans.values() if any(ip in n for n in v.networks)), None)
+
+
+def _fields(value: Any, where: str, required: str, optional: str = "") -> dict[str, Any]:
+    """Check that value is an object with all required fields and no unknown ones."""
+    if not isinstance(value, dict):
+        raise GooseFenceError(f"{where} must be an object")
+    missing = set(required.split()) - set(value)
+    unknown = set(value) - set(required.split()) - set(optional.split())
+    if missing:
+        raise GooseFenceError(f"{where} lacks: {', '.join(sorted(missing))}")
+    if unknown:
+        raise GooseFenceError(f"{where} has unknown fields: {', '.join(sorted(map(repr, unknown)))}")
+    return value
+
+
+def _list(value: Any, where: str, high: int, low: int = 1) -> list[Any]:
+    """Check that value is a list of an acceptable length."""
+    if not isinstance(value, list) or not low <= len(value) <= high:
+        raise GooseFenceError(f"{where} must be a list with {low} to {high} entries")
+    return value
+
+
+def _name(value: Any, where: str) -> str:
+    """Check a VLAN name or rule id. The plain character set keeps reports readable."""
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value):
+        raise GooseFenceError(f"{where} must be 1 to 64 letters, digits, '.', '_' or '-'")
+    return value
+
+
+def _choice(value: Any, where: str, choices: Iterable[str]) -> str:
+    """Check that value is one of a few words."""
+    if not isinstance(value, str) or value not in choices:
+        raise GooseFenceError(f"{where} must be one of: {', '.join(choices)}")
+    return value
+
+
+def _flag(value: Any, where: str) -> bool:
+    """Accept only a real JSON true or false."""
+    if not isinstance(value, bool):
+        raise GooseFenceError(f"{where} must be true or false")
+    return value
+
+
+def _number(value: Any, where: str, low: int, high: int) -> int:
+    """Check a whole number. Python counts true as 1, so booleans are refused here."""
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise GooseFenceError(f"{where} must be a whole number from {low} to {high}")
+    return value
+
+
+def _cidr(value: Any, where: str) -> Network:
+    """Check a CIDR. Host bits must be zero, so that a typo is not silently widened."""
+    try:
+        if not isinstance(value, str) or "/" not in value:
+            raise ValueError("write it as address/prefix")
+        network = ipaddress.ip_network(value)
+    except ValueError as exc:
+        raise GooseFenceError(f"{where} is not a valid CIDR: {exc}") from None
+    if network.version == 6 and network.network_address.ipv4_mapped and network.prefixlen >= 96:
+        raise GooseFenceError(f"{where}: write IPv4 ranges as IPv4, not as ::ffff:0:0/96")
+    return network
+
+
+def parse_vlans(value: Any) -> dict[str, Vlan]:
+    """Check the VLAN list. Names, ids and address ranges must all be distinct."""
+    vlans: dict[str, Vlan] = {}
+    seen: list[tuple[Network, str]] = []
+    for i, raw in enumerate(_list(value, "vlans", MAX_VLANS)):
+        where = f"vlans[{i}]"
+        _fields(raw, where, "name id restricted cidrs")
+        name = _name(raw["name"], f"{where}.name")
+        vlan_id = _number(raw["id"], f"{where}.id", 1, 4094)
+        if name in vlans or any(v.id == vlan_id for v in vlans.values()):
+            raise GooseFenceError(f"{where}: another VLAN has the same name or id")
+        networks = []
+        for j, text in enumerate(_list(raw["cidrs"], f"{where}.cidrs", MAX_CIDRS)):
+            network = _cidr(text, f"{where}.cidrs[{j}]")
+            for other, owner in seen:
+                if other.version == network.version and other.overlaps(network):  # type: ignore[arg-type]
+                    raise GooseFenceError(f"{where}.cidrs[{j}]: {network} overlaps {other} of VLAN {owner}")
+            seen.append((network, name))
+            networks.append(network)
+        vlans[name] = Vlan(name, vlan_id, _flag(raw["restricted"], f"{where}.restricted"), tuple(networks))
+    return vlans
+
+
+def parse_rule(raw: Any, where: str, vlans: dict[str, Vlan]) -> Rule:
+    """Check one rule. A rule that could never match is refused, because the operator
+    would believe in a check that does nothing."""
+    _fields(raw, where, "id action src_vlan dst_vlan protocol", "dst ports")
+    rule_id = _name(raw["id"], f"{where}.id")
+    action = _choice(raw["action"], f"{where}.action", ("allow", "deny"))
+    for side in ("src_vlan", "dst_vlan"):
+        if not isinstance(raw[side], str) or raw[side] not in vlans:
+            raise GooseFenceError(f"{where}.{side} is not a declared VLAN")
+    if raw["src_vlan"] == raw["dst_vlan"]:
+        raise GooseFenceError(f"{where}: rules are between two different VLANs")
+    network = None
+    if "dst" in raw:
+        network = _cidr(raw["dst"], f"{where}.dst")
+        if not any(n.version == network.version and network.subnet_of(n)  # type: ignore[arg-type]
+                   for n in vlans[raw["dst_vlan"]].networks):
+            raise GooseFenceError(f"{where}.dst is not inside VLAN {raw['dst_vlan']}")
+    protocol = PROTOCOLS.get(_choice(raw["protocol"], f"{where}.protocol", (*PROTOCOLS, "any")))
+    ports = None
+    if "ports" in raw:
+        if protocol not in netflow.PORT_PROTOCOLS:
+            raise GooseFenceError(f"{where}.ports needs protocol tcp, udp or sctp")
+        ports = frozenset(_number(p, f"{where}.ports", 1, 65535)
+                          for p in _list(raw["ports"], f"{where}.ports", 1024))
+    return Rule(rule_id, action, raw["src_vlan"], raw["dst_vlan"], network, protocol, ports)
+
+
+def parse_policy(raw: Any) -> Policy:
+    """Check a whole policy. Anything unclear is an error, never a permission."""
+    _fields(raw, "the policy", "exporters vlans rules", "default_inter_vlan learning")
+    exporters = set()
+    for i, text in enumerate(_list(raw["exporters"], "exporters", MAX_EXPORTERS)):
+        try:
+            if not isinstance(text, str):
+                raise ValueError
+            exporters.add(netflow.canonical_ip(text))
+        except ValueError:
+            raise GooseFenceError(f"exporters[{i}] must be an IP address") from None
+    vlans = parse_vlans(raw["vlans"])
+    rules = tuple(parse_rule(r, f"rules[{i}]", vlans)
+                  for i, r in enumerate(_list(raw["rules"], "rules", MAX_RULES, low=0)))
+    if len({r.id for r in rules}) != len(rules):
+        raise GooseFenceError("two rules have the same id")
+    default = _choice(raw.get("default_inter_vlan", "deny"), "default_inter_vlan", ("deny", "allow"))
+    if default == "allow" and not any(r.action == "deny" for r in rules):
+        raise GooseFenceError("default_inter_vlan is allow and there is no deny rule, so nothing would be checked")
+    learning = _fields(raw.get("learning", {"enabled": False}), "learning", "enabled")
+    digest = hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()
+    return Policy(frozenset(exporters), vlans, default == "deny", rules,
+                  _flag(learning["enabled"], "learning.enabled"), digest)
+
+
+def load_policy(path: Path) -> Policy:
+    """Read and check the policy file."""
+    return parse_policy(read_json(path, "policy", MAX_POLICY_BYTES))
+
+
+# ---------------------------------------------------------------------------
+# Collecting flows
+# ---------------------------------------------------------------------------
+class FlowTable:
+    """Adds up flow records in memory, up to a fixed number of distinct flows."""
+
+    def __init__(self, max_flows: int) -> None:
+        """Start empty."""
+        self.max_flows = max_flows
+        self.flows: dict[FlowKey, dict[str, Any]] = {}
+        self.dropped_records = 0
+        self.first_ms: Optional[int] = None
+        self.last_ms: Optional[int] = None
+
+    def add(self, ts_ms: int, record: netflow.FlowRecord) -> None:
+        """Count one record. Source ports are part of the key because the check for
+        replies needs the exact mirrored flow."""
+        key = (record["src"], record["dst"], record["proto"], record["sport"], record["dport"])
+        entry = self.flows.get(key)
+        if entry is None:
+            if len(self.flows) >= self.max_flows:
+                self.dropped_records += 1
+                return
+            entry = self.flows[key] = {"records": 0, "bytes": 0, "packets": 0, "first_ms": ts_ms, "last_ms": ts_ms}
+        entry["records"] += 1
+        entry["bytes"] += record["bytes"] or 0
+        entry["packets"] += record["pkts"] or 0
+        entry["first_ms"] = min(entry["first_ms"], ts_ms)
+        entry["last_ms"] = max(entry["last_ms"], ts_ms)
+        self.first_ms = ts_ms if self.first_ms is None else min(self.first_ms, ts_ms)
+        self.last_ms = ts_ms if self.last_ms is None else max(self.last_ms, ts_ms)
+
+
+# ---------------------------------------------------------------------------
+# From flows to flags, and to the verified core
+# ---------------------------------------------------------------------------
+class Matcher:
+    """Turns flows into the 0/1 flags of goosefence-audit. Mechanical comparisons only."""
+
+    def __init__(self, policy: Policy, flows: dict[FlowKey, dict[str, Any]], sensitive_ports: frozenset[int]) -> None:
+        """flows is the whole run, so that a flow's mirror image can be found."""
+        self.policy = policy
+        self.flows = flows
+        self.sensitive_ports = sensitive_ports
+        self._vlans: dict[str, Optional[Vlan]] = {}
+        self._rules: dict[tuple[str, str, str], list[Rule]] = {}
+        for rule in policy.rules:
+            self._rules.setdefault((rule.action, rule.src_vlan, rule.dst_vlan), []).append(rule)
+
+    def vlan(self, address: Optional[str]) -> Optional[Vlan]:
+        """VLAN of an address, remembered because addresses repeat a lot."""
+        if address is None:
+            return None
+        if address not in self._vlans:
+            self._vlans[address] = self.policy.vlan_of(address)
+        return self._vlans[address]
+
+    def rules(self, key: FlowKey, action: str) -> list[str]:
+        """Ids of the matching rules; none unless the flow is between two declared VLANs."""
+        src, dst, proto, _sport, dport = key
+        a, b = self.vlan(src), self.vlan(dst)
+        if a is None or b is None or a is b:
+            return []
+        return [r.id for r in self._rules.get((action, a.name, b.name), ())
+                if r.matches(dst, proto, dport)]  # type: ignore[arg-type]
+
+    def flags(self, key: FlowKey) -> dict[str, bool]:
+        """All flags of one flow, by name."""
+        src, dst, proto, sport, dport = key
+        a, b = self.vlan(src), self.vlan(dst)
+        mirror = (dst, src, proto, dport, sport)
+        mirrored = None not in key and mirror in self.flows  # ICMP and the like have no ports: no mirror
+        return {
+            "addresses_known": src is not None and dst is not None,
+            "endpoints_mapped": a is not None and b is not None,
+            "same_vlan": a is not None and a is b,
+            "service_known": proto is not None and (proto not in netflow.PORT_PROTOCOLS or dport is not None),
+            "deny_match": bool(self.rules(key, "deny")),
+            "allow_match": bool(self.rules(key, "allow")),
+            "default_deny": self.policy.default_deny,
+            "mirror_allow_match": mirrored and bool(self.rules(mirror, "allow")),
+            "mirror_deny_match": mirrored and bool(self.rules(mirror, "deny")),
+            "restricted_source": a is not None and a.restricted,
+            "sensitive_port": dport in self.sensitive_ports,
+            "unprivileged_port": dport is not None and dport >= 1024,
+            "learning": self.policy.learning,
+            "baseline_frozen": False,
+            "in_baseline": False,
+        }
+
+
+def _check_answer(raw: Any) -> dict[str, Any]:
+    """Refuse an answer that does not look exactly like one from goosefence-audit."""
+    kinds = {"key": str, "verdict": int, "verdict_name": str, "severity": int, "alert": bool, "deviates": bool,
+             "learn": bool}
+    if not isinstance(raw, dict) or set(raw) != set(kinds) or any(type(raw[k]) is not t for k, t in kinds.items()):
+        raise ScorerError("goosefence-audit returned a malformed result")
+    if not 0 <= raw["verdict"] < len(VERDICTS) or VERDICTS[raw["verdict"]] != raw["verdict_name"] \
+            or not 0 <= raw["severity"] < len(SEVERITIES):
+        raise ScorerError("goosefence-audit returned an unknown verdict or severity")
+    return raw
+
+
+def score(rows: list[dict[str, bool]], binary: str, timeout: int) -> list[dict[str, Any]]:
+    """Ask the verified core about every row. Exactly one valid answer per row, or ScorerError."""
+    text = "".join("\t".join([f"f{i}", *(str(int(row[f])) for f in FLAGS)]) + "\n" for i, row in enumerate(rows))
+    try:
+        proc = subprocess.run([binary], input=text, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        raise ScorerError(f"goosefence-audit took longer than {timeout} s") from None
+    except (OSError, UnicodeError) as exc:
+        reason = exc.strerror if isinstance(exc, OSError) else "unreadable output"
+        raise ScorerError(f"goosefence-audit could not be used: {reason}") from None
+    if proc.returncode != 0:
+        raise ScorerError(f"goosefence-audit failed (exit status {proc.returncode})")
+    answers: dict[str, dict[str, Any]] = {}
+    for line in proc.stdout.splitlines():
+        try:
+            answer = _check_answer(json.loads(line))
+        except (ValueError, RecursionError):
+            raise ScorerError("goosefence-audit returned a malformed result") from None
+        if answer["key"] in answers:
+            raise ScorerError("goosefence-audit returned two results for one flow")
+        answers[answer["key"]] = answer
+    if set(answers) != {f"f{i}" for i in range(len(rows))}:
+        raise ScorerError("goosefence-audit did not return exactly one result per flow")
+    return [answers[f"f{i}"] for i in range(len(rows))]
+
+
+# ---------------------------------------------------------------------------
+# Results
+# ---------------------------------------------------------------------------
+def protocol_name(number: Optional[int]) -> Optional[str]:
+    """Name of a protocol number, or the number itself as text."""
+    return None if number is None else PROTOCOL_NAMES.get(number, str(number))
+
+
+def build_findings(matcher: Matcher, keys: list[FlowKey], answers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge alerting flows that differ only in the source port, most severe first. The
+    verdict and severity are the core's and are part of the grouping key, so merging
+    cannot change them."""
+    groups: dict[tuple, dict[str, Any]] = {}
+    for key, answer in zip(keys, answers):
+        if not answer["alert"]:
+            continue
+        src, dst, proto, _sport, dport = key
+        flow = matcher.flows[key]
+        group = (src, dst, proto, dport, answer["verdict"], answer["severity"], answer["deviates"])
+        found = groups.get(group)
+        if found is None:
+            a, b = matcher.vlan(src), matcher.vlan(dst)
+            found = groups[group] = {
+                "verdict": answer["verdict_name"],
+                "severity": answer["severity"],
+                "severity_label": SEVERITIES[answer["severity"]],
+                "deviates_from_baseline": answer["deviates"],
+                "src": src, "src_vlan": a.name if a else None, "src_vlan_id": a.id if a else None,
+                "dst": dst, "dst_vlan": b.name if b else None, "dst_vlan_id": b.id if b else None,
+                "protocol": protocol_name(proto), "port": dport,
+                "rules": matcher.rules(key, "deny") if answer["verdict_name"] == "DENY_VIOLATION" else [],
+                "meaning": EXPLAIN[answer["verdict_name"]],
+                "flows": 0, "records": 0, "bytes": 0, "packets": 0,
+                "first_ms": flow["first_ms"], "last_ms": flow["last_ms"],
+            }
+        found["flows"] += 1
+        for name in ("records", "bytes", "packets"):
+            found[name] += flow[name]
+        found["first_ms"] = min(found["first_ms"], flow["first_ms"])
+        found["last_ms"] = max(found["last_ms"], flow["last_ms"])
+    return sorted(groups.values(), key=lambda f: (-f["severity"], -f["last_ms"], str(f["src"]), str(f["dst"]),
+                                                  str(f["protocol"]), f["port"] or 0))
+
+
+def _event(finding: dict[str, Any]) -> dict[str, Any]:
+    """One finding as a GooseWatch event."""
+    service = finding["protocol"].upper() if finding["protocol"] else "unknown protocol"
+    if finding["port"]:
+        service += f"/{finding['port']}"
+    source = f"{finding['src'] or 'unknown'} ({finding['src_vlan'] or 'no declared VLAN'})"
+    target = f"{finding['dst'] or 'unknown'} ({finding['dst_vlan'] or 'no declared VLAN'})"
+    identity = json.dumps([finding[k] for k in ("src", "dst", "protocol", "port", "verdict", "first_ms")])
+    rules = f" Rule: {', '.join(finding['rules'])}." if finding["rules"] else ""
+    return {
+        # The same flows give the same id, so submitting a file twice adds no events.
+        "id": f"{TOOL_ID}:{hashlib.sha256(identity.encode()).hexdigest()[:24]}",
+        "ts_ms": finding["last_ms"],
+        "kind": "vlan_policy",
+        "event_key": f"GOOSEFENCE_{finding['verdict']}",
+        "title": f"VLAN rule check: {finding['src_vlan'] or 'unknown'} to {finding['dst_vlan'] or 'unknown'}, {service}",
+        "message": f"{source} to {target}, {service}, {finding['records']} flow record(s)."
+                   f" {finding['meaning']}{rules} Alert only, nothing was blocked.",
+        "src_ip": finding["src"] or "", "src_vlan": finding["src_vlan_id"] or 0,
+        "src_network": finding["src_vlan"] or "",
+        "dst_ip": finding["dst"] or "", "dst_vlan": finding["dst_vlan_id"] or 0,
+        "dst_network": finding["dst_vlan"] or "", "dst_port": finding["port"] or 0,
+        "proto": (finding["protocol"] or "").upper(),
+        "risk_code": finding["severity"], "risk_label": finding["severity_label"],
+        "flags_mask": 0,  # GooseWatch gives the bits meanings that do not apply here
+        "flags_csv": ",".join([finding["verdict"].lower()] + ["new_to_baseline"] * finding["deviates_from_baseline"]),
+        "actionable": 1, "known_noise": 0,
+    }
+
+
+def ingest_payload(report: dict[str, Any]) -> dict[str, Any]:
+    """The report as a POST /api/ingest body ("GooseWatch Commander Plugin Contract")."""
+    metadata = {k: report[k] for k in ("mode", "window", "exports", "flows", "verdicts", "findings_total")}
+    metadata["events_omitted"] = max(0, report["findings_total"] - MAX_EVENTS)
+    metadata["run_summary"] = {
+        "status": report["status"], "engine": "rattle", "rows_processed": report["flows"]["distinct"],
+        "duration_ms": report["duration_ms"], "error": "; ".join(report["problems"])[:300],
+    }
+    return {
+        "tool_id": TOOL_ID, "display_name": "GooseFence", "version": VERSION,
+        "description": "Passive check of declared rules between VLANs",
+        "metadata": metadata, "events": [_event(f) for f in report["findings"][:MAX_EVENTS]],
+    }
+
+
+# ---------------------------------------------------------------------------
+# One run
+# ---------------------------------------------------------------------------
+class Run:
+    """Collects exports from one source and turns them into one report."""
+
+    def __init__(self, policy: Policy, settings: Settings, mode: str) -> None:
+        """mode is "listen" or "replay" and only labels the report."""
+        self.policy, self.settings, self.mode = policy, settings, mode
+        self.started = time.monotonic()
+        self.decoder = netflow.Decoder()
+        self.exporters = netflow.ExporterFilter(set(policy.exporters))
+        self.table = FlowTable(settings.max_flows)
+        self.source_stats: dict[str, int] = {}
+        self.capture: Optional[netflow.CaptureWriter] = None
+        self.interrupted = False
+
+    def collect(self, datagrams: Iterable[tuple[int, str, bytes]]) -> None:
+        """Decode and add up everything the source yields. Ctrl-C ends a run early, but
+        what was collected is still checked."""
+        try:
+            for ts_ms, exporter, data in datagrams:
+                if not self.exporters.accept(exporter):
+                    continue
+                records = self.decoder.decode(data, exporter)
+                if self.capture:
+                    self.capture.add(ts_ms, exporter, data, self.decoder.capture_safe)
+                for record in records:
+                    self.table.add(ts_ms, record)
+        except KeyboardInterrupt:
+            self.interrupted = True
+
+    def problems(self) -> list[str]:
+        """Everything that made this run see less than it should have."""
+        stats, out = self.decoder.stats, []
+        if not self.exporters.accepted:
+            out.append("no export arrived from a listed exporter, so nothing was checked")
+        if self.interrupted:
+            out.append("the run was stopped early")
+        for count, text in (
+            (self.exporters.refused_total, "datagram(s) came from senders that are not listed exporters"),
+            (stats["sets_without_template"], "data set(s) arrived before their template and are unknown"),
+            (stats["templates_dropped"], "template(s) were dropped because the template table is full"),
+            (stats["templates_malformed"] + stats["malformed_sets"] + stats["malformed_datagrams"],
+             "damaged part(s) of exports could not be read"),
+            (self.table.dropped_records, "flow record(s) were dropped because the flow table is full"),
+            (self.source_stats.get("capture_truncated", 0), "capture file ended in the middle of an entry"),
+        ):
+            if count:
+                out.append(f"{count} {text}")
+        return out
+
+    def report(self) -> tuple[dict[str, Any], int]:
+        """Have the verified core judge the flows and build the report and exit status."""
+        keys = list(self.table.flows)
+        matcher = Matcher(self.policy, self.table.flows, self.settings.sensitive_ports)
+        problems, status = self.problems(), 0
+        findings: list[dict[str, Any]] = []
+        verdicts = dict.fromkeys(VERDICTS, 0)
+        try:
+            answers = score([matcher.flags(k) for k in keys], self.settings.rattle_bin, self.settings.rattle_timeout)
+            findings = build_findings(matcher, keys, answers)
+            verdicts.update(Counter(a["verdict_name"] for a in answers))
+            if verdicts["COULD_NOT_CHECK"]:
+                problems.append(f"{verdicts['COULD_NOT_CHECK']} flow(s) lack a field and could not be checked")
+        except ScorerError as exc:
+            # Say so for every flow. Guessing here could report a violation as allowed.
+            problems.insert(0, f"couldn't check any flow: {exc}")
+            verdicts["COULD_NOT_CHECK"] = len(keys)
+            status = 3
+        if len(findings) > MAX_FINDINGS:
+            problems.append(f"{len(findings) - MAX_FINDINGS} finding(s) are counted but not listed")
+        report = {
+            "tool": TOOL_ID, "version": VERSION, "mode": self.mode,
+            "status": "error" if status else "degraded" if problems else "ok",
+            "problems": problems,
+            "policy_sha256": self.policy.digest,
+            "window": {"first_ms": self.table.first_ms, "last_ms": self.table.last_ms},
+            "duration_ms": int((time.monotonic() - self.started) * 1000),
+            "exports": {"accepted": self.exporters.accepted, "refused_total": self.exporters.refused_total,
+                        "refused": self.exporters.refused, **self.decoder.stats},
+            "flows": {"distinct": len(keys), "records": sum(f["records"] for f in self.table.flows.values()),
+                      "dropped_records": self.table.dropped_records},
+            "verdicts": verdicts,
+            "findings_total": len(findings),
+            "findings": findings[:MAX_FINDINGS],
+            "note": "Only traffic that the gateway exports is seen. No violation does not prove that a path is blocked.",
+        }
+        if self.capture:
+            report["capture"] = self.capture.stats
+        return report, status
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+def _minutes(text: str) -> float:
+    """Listening time: bounded, so that a run always ends."""
+    value = float(text)
+    if not math.isfinite(value) or not 0 < value <= MAX_MINUTES:
+        raise argparse.ArgumentTypeError(f"must be more than 0 and at most {MAX_MINUTES}")
+    return value
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Define the commands."""
+    parser = argparse.ArgumentParser(prog="goosefence.py", description="Passive, alert-only check of rules between VLANs")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("check-policy", help="check the policy and settings, then stop")
+    listen = commands.add_parser("listen", help="receive flow exports for a limited time and check them")
+    listen.add_argument("--minutes", type=_minutes, default=10, help="how long to listen (default 10)")
+    listen.add_argument("--capture", metavar="FILE", help="also save the exports to a new file for a later replay")
+    replay = commands.add_parser("replay", help="check the exports in a capture file")
+    replay.add_argument("file")
+    for command in (listen, replay):
+        command.add_argument("--report", metavar="FILE", help="write the report here instead of to standard output")
+        command.add_argument("--ingest-file", metavar="FILE",
+                             help="also write a GooseWatch /api/ingest body here (nothing is sent)")
+    return parser
+
+
+def run_check(args: argparse.Namespace, policy: Policy, settings: Settings) -> int:
+    """The listen and replay commands."""
+    run = Run(policy, settings, args.command)
+    try:
+        if args.command == "replay":
+            run.collect(netflow.read_capture(args.file, run.source_stats))
+        else:
+            if args.capture:
+                run.capture = netflow.CaptureWriter(args.capture)
+            try:
+                score([], settings.rattle_bin, settings.rattle_timeout)
+            except ScorerError:
+                pass  # do not listen for hours in vain; report() below meets the same error and explains it
+            else:
+                run.collect(netflow.receive(settings.bind, settings.port, args.minutes * 60))
+    finally:
+        if run.capture:
+            run.capture.close()
+    report, status = run.report()
+    if args.ingest_file:
+        write_json(Path(args.ingest_file), ingest_payload(report))
+    if args.report:
+        write_json(Path(args.report), report)
+        print(f"goosefence: {report['status']}, {report['findings_total']} finding(s)")
+    else:
+        print(json.dumps(report, indent=1))
+    for problem in report["problems"]:
+        print(f"goosefence: {problem}", file=sys.stderr)
+    return status
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    """Run one command and return the exit status."""
+    args = build_parser().parse_args(argv)
+    try:
+        settings = load_settings()
+        policy = load_policy(settings.policy)
+        if policy.learning:
+            raise GooseFenceError("learning mode is not available yet")
+        if args.command == "check-policy":
+            print(f"goosefence: the policy is valid: {len(policy.vlans)} VLAN(s), {len(policy.rules)} rule(s)")
+            return 0
+        return run_check(args, policy, settings)
+    except (GooseFenceError, netflow.CaptureError) as exc:
+        print(f"goosefence: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"goosefence: {exc.strerror or type(exc).__name__}", file=sys.stderr)
+        return 2
+
+
+def _stop(_signal: int, _frame: Any) -> None:
+    """Treat a polite stop request like Ctrl-C, so that the report is still written."""
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _stop)
+    sys.exit(main())
