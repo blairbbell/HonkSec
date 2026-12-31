@@ -56,7 +56,7 @@ class PluginSettings(unittest.TestCase):
                 self.assertNotIn("value", self.one({**WINDOW, "name": name, "value": 123456}))
 
     def test_free_text_and_odd_values_are_refused(self) -> None:
-        for value in ("https://user:pass@192.0.2.1/", "text", None, [1], {"a": 1}, float("nan"), float("inf"), 2**60):
+        for value in ("https://user:pass@192.0.2.1/", "text", None, [1], {"a": 1}, float("nan"), float("inf"), 2**60, 10**400, -10**400):
             with self.subTest(value=value):
                 self.assertEqual(ps.clean_settings([{**WINDOW, "value": value}]), [])
         long_word = "a1" * 16  # looks like a key
@@ -64,6 +64,13 @@ class PluginSettings(unittest.TestCase):
                                              "choices": [long_word]}]), [])
         for junk in (None, "x", 5, [None, 5, {}, {"name": "lower"}, {"name": "DEMO\nX"}]):
             self.assertEqual(ps.clean_settings(junk), [])
+
+    def test_huge_numbers_are_refused_without_an_error(self) -> None:
+        """A whole number too large for a float loses its own setting or limit, and nothing else."""
+        reported = ps.clean_settings([{**WINDOW, "name": "DEMO_A", "default": 10**400}, {**WINDOW, "maximum": 10**400}])
+        self.assertEqual([s["name"] for s in reported], ["DEMO_WINDOW_MIN"])
+        self.assertNotIn("maximum", reported[0])
+        self.assertEqual(reported[0]["minimum"], 1)
 
     def test_unknown_fields_and_duplicates_are_dropped(self) -> None:
         cleaned = ps.clean_settings([{**WINDOW, "note": "hunter2", "label": "password=hunter2"}, {**WINDOW, "value": 9}])
