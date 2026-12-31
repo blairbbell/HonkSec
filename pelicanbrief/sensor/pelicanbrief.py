@@ -51,6 +51,17 @@ import json
 from typing import Any
 import os
 from pathlib import Path
+
+import sys as _sys
+_PB_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_PB_REPO_ROOT) not in _sys.path:
+    _sys.path.insert(0, str(_PB_REPO_ROOT))
+try:
+    from honksec_common.flightschool_runs import (
+        match_registered_flightschool_run as _match_registered_flightschool_run,
+    )
+except Exception:
+    _match_registered_flightschool_run = None
 import sqlite3
 import subprocess
 import sys
@@ -260,6 +271,35 @@ def classify_perimeter_noise(ev: dict) -> str:
     msg = str(ev.get("message") or "").lower()
     src = str(ev.get("src_ip") or "")
     label = str(ev.get("risk_label") or "").upper()
+    # Recognize events produced by an active, controller-registered FlightSchool
+    # sandbox test run (e.g. mock /tmp docker binaries or registry.example.com).
+    # Never a blanket /tmp or domain exclusion: requires a valid, non-expired
+    # registration record under HONKSEC_FLIGHTSCHOOL_RECORDS_DIR.
+    if _match_registered_flightschool_run is not None:
+        raw_bin = ""
+        raw_args = ""
+        raw_cname = str(ev.get("src_name") or "")
+        raw_cid = ""
+        try:
+            _rj = json.loads(ev.get("raw_json") or "{}")
+            if isinstance(_rj, dict):
+                raw_bin = str(_rj.get("binary") or "")
+                raw_args = str(_rj.get("arguments") or "")
+                raw_cname = str(_rj.get("container_name") or raw_cname)
+                raw_cid = str(_rj.get("container_id") or "")
+        except Exception:
+            pass
+        _ev_ts = int(ev.get("ts_ms") or 0)
+        if _ev_ts > 0 and _match_registered_flightschool_run(
+            ts_ms=_ev_ts,
+            container_name=raw_cname,
+            container_id=raw_cid,
+            binary=raw_bin,
+            arguments=raw_args,
+            target_host=str(ev.get("dst_ip") or ""),
+            message=f"{ev.get('title') or ''} {ev.get('message') or ''}",
+        ) is not None:
+            return "registered-flightschool-test-run"
     # One stored user-unit enablement event is reclassified because that hash
     # depended on whether a systemd user bus was available (it is not under
     # cron). Later persistence changes remain actionable.
