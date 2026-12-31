@@ -6632,7 +6632,10 @@ function renderPelicanBrief(d) {
   pbSet("pb-status", "STATUS: " + status + (r.escalation_flag ? " \u00b7 ESCALATE" : ""));
   pbSet("pb-score", "Threat Score: " + score + " / 100");
   pbSet("pb-headline", "PelicanBrief for " + date + " \u2014 Grade " + grade + " (" + status + ")");
-  pbSet("pb-generated", "Generated: " + pick("generated_local", "--"));
+  const genMs = Number(pick("generated_at_ms", pick("generated_at", 0))) || 0;
+  const ageHrs = genMs > 0 ? Math.max(0, (Date.now() - genMs) / 3600000) : 0;
+  const isStaleBrief = genMs > 0 && ageHrs > 30;
+  pbSet("pb-generated", "Brief Date: " + (date || "--") + " · Generated: " + pick("generated_local", "--") + (isStaleBrief ? (" · STALE (" + ageHrs.toFixed(1) + "h old)") : ""));
   pbSet("pb-verdict", r.executive_verdict || d.summary_text || "No summary text recorded for this brief.");
 
   // Summary pills.
@@ -6646,7 +6649,8 @@ function renderPelicanBrief(d) {
   const kc = pbNum(m.kill_chain_crit) + pbNum(m.kill_chain_high);
   pill("Kill-chains " + kc, kc > 0 ? "alert" : "ok");
   pill("Canary hits " + pbNum(m.canary_hits), pbNum(m.canary_hits) > 0 ? "alert" : "ok");
-  if (noise.total != null) pill("Blocked perimeter noise " + pbNum(noise.total) + " (excluded)");
+  if (isStaleBrief) pill("STALE BRIEF (" + date + ", " + ageHrs.toFixed(1) + "h old)", "alert");
+  if (noise.total != null) pill("Blocked or routine events " + pbNum(noise.total) + " (excluded)");
   if (m.high_risk_external_ips != null) pill("High-risk external IPs " + pbNum(m.high_risk_external_ips));
   const dod = r.day_over_day_delta;
   if (dod && typeof dod === "object" && dod.threat_score_delta != null) {

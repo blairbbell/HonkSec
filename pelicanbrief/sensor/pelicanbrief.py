@@ -729,6 +729,74 @@ def call_rattle_grader(metrics: dict) -> dict:
     }
 
 
+DEFAULT_STALE_AFTER_HOURS = int(os.environ.get("PELICANBRIEF_STALE_AFTER_HOURS", "30"))
+
+
+def format_brief_staleness(
+    brief_date: str,
+    generated_at_ms: int,
+    now_ms: int | None = None,
+    stale_after_hours: int = DEFAULT_STALE_AFTER_HOURS,
+) -> dict[str, Any]:
+    """
+    Evaluate whether a PelicanBrief is stale relative to now_ms and return
+    display metadata including the brief's date and a human-readable warning
+    when its age exceeds stale_after_hours.
+    """
+    ref_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    age_ms = max(0, ref_ms - int(generated_at_ms or 0)) if generated_at_ms else 0
+    age_hours = round(age_ms / 3_600_000.0, 1) if generated_at_ms else 0.0
+    is_stale = bool(generated_at_ms > 0 and age_ms > stale_after_hours * 3_600_000)
+    warning = (
+        f"STALE BRIEF ({brief_date}): last generated {age_hours:.1f}h ago "
+        f"(threshold {stale_after_hours}h); check the PelicanBrief timer."
+        if is_stale
+        else ""
+    )
+    return {
+        "brief_date": str(brief_date or ""),
+        "age_hours": age_hours,
+        "stale_after_hours": int(stale_after_hours),
+        "is_stale": is_stale,
+        "warning": warning,
+    }
+
+
+def _select_bouncer_target_ips(metrics: dict, intel_summary: dict, limit: int = 5) -> list[str]:
+    """
+    Select specific high-risk external IP labels (risk_score >= 70 and reached
+    LAN / actionable) for the CrowdSec + UniFi bouncer recommendation.
+    """
+    actionable_ips = {
+        str(f.get("src_ip") or "").strip()
+        for f in (metrics.get("high_signal_findings") or [])
+        if str(f.get("src_ip") or "").strip()
+    }
+    labels: list[str] = []
+    seen: set[str] = set()
+    for d in (intel_summary.get("top_dossiers") or []):
+        if not isinstance(d, dict):
+            continue
+        ip = str(d.get("ip") or "").strip()
+        if not ip or ip in seen:
+            continue
+        try:
+            score = int(d.get("risk_score") or 0)
+        except (TypeError, ValueError):
+            score = 0
+        if score < 70:
+            continue
+        if not (bool(d.get("reached_lan")) or bool(d.get("actionable")) or ip in actionable_ips):
+            continue
+        seen.add(ip)
+        ports = d.get("target_ports") or []
+        port_hint = f" (ports: {', '.join(str(p) for p in ports[:3])})" if ports else ""
+        labels.append(f"{ip} [score {score}{port_hint}]")
+        if len(labels) >= limit:
+            break
+    return labels
+
+
 def build_concerns_and_actions(metrics: dict, verdict: dict, intel_summary: dict, fw_perf: dict) -> tuple[list[str], list[str]]:
     """Build concise, operator-actionable concerns and recommended actions."""
     concerns: list[str] = []
@@ -737,7 +805,7 @@ def build_concerns_and_actions(metrics: dict, verdict: dict, intel_summary: dict
     if metrics.get("blocked_perimeter_noise"):
         bn = metrics["blocked_perimeter_noise"]
         concerns.append(
-            f"Blocked perimeter noise: {bn['total']} MEDIUM+ event(s) were blocked or routine "
+            f"Blocked or routine events: {bn['total']} MEDIUM+ event(s) were blocked or routine "
             f"and are excluded from the posture score."
         )
     if metrics["canary_hits"] > 0:
@@ -757,7 +825,17 @@ def build_concerns_and_actions(metrics: dict, verdict: dict, intel_summary: dict
             f"GooseIntel flagged {metrics['high_risk_external_ips']} high-risk external IP dossier(s) "
             f"(risk score >= 70) from passive RDAP/Shodan/Tor/CrowdSec enrichment."
         )
-        actions.append("Confirm CrowdSec + UniFi firewall bouncer coverage for any external IPs targeting exposed ports.")
+        target_ip_labels = _select_bouncer_target_ips(metrics, intel_summary)
+        if target_ip_labels:
+            actions.append(
+                f"Confirm CrowdSec + UniFi firewall bouncer coverage for high-risk external IP(s): "
+                f"{', '.join(target_ip_labels)}."
+            )
+        else:
+            actions.append(
+                f"Confirm CrowdSec + UniFi firewall bouncer coverage for the "
+                f"{metrics['high_risk_external_ips']} flagged high-risk external IP(s)."
+            )
     if metrics["flockwatch_hung"] > 0 or metrics["flockwatch_retry_loops"] > 0 or metrics["flockwatch_score"] < 80:
         concerns.append(
             f"FlockWatch reported degraded HonkSec health: score {metrics['flockwatch_score']}/100 "
