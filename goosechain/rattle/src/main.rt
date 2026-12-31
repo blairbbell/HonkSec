@@ -35,10 +35,11 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::process;
 
-const VERSION: &str = "4.1.0";
+const VERSION: &str = "4.2.0";
 
 struct Config {
     correlate: bool,
+    policy: bool,
     input_path: Option<String>,
     summary: bool,
 }
@@ -96,6 +97,7 @@ fn parse_args() -> Result<Config, String> {
     let args: Vec<String> = env::args().collect();
     let mut cfg = Config {
         correlate: false,
+        policy: false,
         input_path: None,
         summary: false,
     };
@@ -114,6 +116,9 @@ fn parse_args() -> Result<Config, String> {
             "--correlate" | "--classify" => {
                 cfg.correlate = true;
             }
+            "--policy" => {
+                cfg.policy = true;
+            }
             "--summary" => {
                 cfg.summary = true;
             }
@@ -131,7 +136,7 @@ fn parse_args() -> Result<Config, String> {
         i += 1;
     }
 
-    if !cfg.correlate {
+    if !cfg.correlate && !cfg.policy {
         return Err("missing required flag --correlate (or --classify; use --help)".to_string());
     }
     Ok(cfg)
@@ -440,6 +445,88 @@ fn process_stream<R: BufRead, W: Write>(
     Ok(())
 }
 
+fn linkage_label(code: u8) -> &'static str {
+    match code {
+        1 => "linked",
+        2 => "unknown_kept_critical",
+        3 => "non_shape_critical_kept",
+        4 => "unlinked_downgraded_to_high",
+        _ => "not_critical",
+    }
+}
+
+fn emission_label(code: u8) -> &'static str {
+    match code {
+        1 => "unchanged",
+        2 => "quiet_downgrade",
+        3 => "emit",
+        _ => "suppressed",
+    }
+}
+
+/// Processes --policy TSV requests for verified cluster, linkage, and emission
+/// decisions:
+///   cluster  id  mask  item_count  has_strong
+///     -> cluster  id  0|1
+///   linkage  id  severity  linked_critical  linkage_known  full_mask  distinct_tools
+///     -> linkage  id  code  label
+///   emit     id  cur_sev  cur_mask  cur_class  has_prev  prev_sev  prev_mask  prev_class  prev_has_mask  ids_known_and_subset
+///     -> emit     id  code  label
+fn process_policy_stream<R: BufRead, W: Write>(
+    reader: R,
+    writer: &mut W,
+) -> io::Result<()> {
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.is_empty() {
+            continue;
+        }
+        match cols[0] {
+            "cluster" if cols.len() == 5 => {
+                let id = cols[1];
+                let mask = match parse_u8_sat(cols[2]) { Ok(v) => v, Err(_) => continue };
+                let cnt = match parse_u16_sat(cols[3]) { Ok(v) => v, Err(_) => continue };
+                let strong = match parse_bool(cols[4]) { Ok(v) => v, Err(_) => continue };
+                let ok = goosechain_audit_core::cluster_is_critical(mask, cnt, strong);
+                writeln!(writer, "cluster\t{}\t{}", id, if ok { "1" } else { "0" })?;
+            }
+            "linkage" if cols.len() == 7 => {
+                let id = cols[1];
+                let sev = match parse_u8_sat(cols[2]) { Ok(v) => v, Err(_) => continue };
+                let linked = match parse_bool(cols[3]) { Ok(v) => v, Err(_) => continue };
+                let known = match parse_bool(cols[4]) { Ok(v) => v, Err(_) => continue };
+                let fmask = match parse_u8_sat(cols[5]) { Ok(v) => v, Err(_) => continue };
+                let tools = match parse_u8_sat(cols[6]) { Ok(v) => v, Err(_) => continue };
+                let code = goosechain_audit_core::evaluate_linkage_policy(sev, linked, known, fmask, tools);
+                writeln!(writer, "linkage\t{}\t{}\t{}", id, code, linkage_label(code))?;
+            }
+            "emit" if cols.len() == 11 => {
+                let id = cols[1];
+                let csev = match parse_u8_sat(cols[2]) { Ok(v) => v, Err(_) => continue };
+                let cmask = match parse_u8_sat(cols[3]) { Ok(v) => v, Err(_) => continue };
+                let ccls = match parse_u8_sat(cols[4]) { Ok(v) => v, Err(_) => continue };
+                let hprev = match parse_bool(cols[5]) { Ok(v) => v, Err(_) => continue };
+                let psev = match parse_u8_sat(cols[6]) { Ok(v) => v, Err(_) => continue };
+                let pmask = match parse_u8_sat(cols[7]) { Ok(v) => v, Err(_) => continue };
+                let pcls = match parse_u8_sat(cols[8]) { Ok(v) => v, Err(_) => continue };
+                let phm = match parse_bool(cols[9]) { Ok(v) => v, Err(_) => continue };
+                let ids_ok = match parse_bool(cols[10]) { Ok(v) => v, Err(_) => continue };
+                let code = goosechain_audit_core::evaluate_emission_decision(
+                    csev, cmask, ccls, hprev, psev, pmask, pcls, phm, ids_ok,
+                );
+                writeln!(writer, "emit\t{}\t{}\t{}", id, code, emission_label(code))?;
+            }
+            _ => continue,
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let cfg = match parse_args() {
         Ok(c) => c,
@@ -455,7 +542,13 @@ fn main() {
 
     let res = match cfg.input_path {
         Some(ref path) => match File::open(path) {
-            Ok(f) => process_stream(BufReader::new(f), &mut writer, &mut counts),
+            Ok(f) => {
+                if cfg.policy {
+                    process_policy_stream(BufReader::new(f), &mut writer)
+                } else {
+                    process_stream(BufReader::new(f), &mut writer, &mut counts)
+                }
+            }
             Err(err) => {
                 eprintln!("goosechain-audit error: cannot open '{}': {}", path, err);
                 process::exit(1);
@@ -463,7 +556,11 @@ fn main() {
         },
         None => {
             let stdin = io::stdin();
-            process_stream(stdin.lock(), &mut writer, &mut counts)
+            if cfg.policy {
+                process_policy_stream(stdin.lock(), &mut writer)
+            } else {
+                process_stream(stdin.lock(), &mut writer, &mut counts)
+            }
         }
     };
 
