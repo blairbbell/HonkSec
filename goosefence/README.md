@@ -2,11 +2,10 @@
 
 You write each rule between your VLANs once, for example "the guest VLAN cannot
 reach 192.0.2.10 on TCP port 22". GooseFence watches the flow records that your
-gateway exports and reports traffic that breaks a rule. It is **passive** and
-**alert-only**: it sends no network traffic and never blocks anything.
-
-This is phase 1 of the proposal in issue #30. Scheduled test connections are a
-possible later phase and are not part of this tool today.
+gateway exports and reports traffic that breaks a rule. It is **alert-only** and
+never blocks anything. It is also **passive**: it sends no network traffic,
+unless you opt in to [test connections](#test-connections-optional-off-by-default),
+which are off by default.
 
 ## What it can and cannot see
 
@@ -101,6 +100,7 @@ never report anything.
 | `default_inter_vlan` | `deny` (the default) or `allow`, for flows between VLANs that match no rule. |
 | `rules` | `id`, `action` (`allow` or `deny`), `src_vlan`, `dst_vlan`, `protocol` (`tcp`, `udp`, `sctp`, `icmp`, `icmpv6` or `any`), and optionally `dst` (a CIDR inside the destination VLAN) and `ports`. Without `dst` or `ports` the rule covers all of them. |
 | `learning` | `{"enabled": true}` records a baseline, see below. Off by default. |
+| `active_checks` | Optional test connections, see below. Off by default. |
 
 Deny rules win over allow rules, whatever their order. A rule for an IPv4 address
 says nothing about the same server's IPv6 address, so write both.
@@ -151,7 +151,8 @@ process can. Files that list your addresses are readable by their owner only.
 | --- | --- |
 | 0 | The flows were checked. Findings do not change the status: read the report. |
 | 2 | The policy, a setting or an input file is not usable. |
-| 3 | The verified core could not be used, so nothing was checked. |
+| 3 | The verified core could not be used, so nothing was checked. A `probe` run stopped at that point. |
+| 4 | A `probe` run was refused: not enabled, too soon after the last one, or another one is running. |
 
 The report's `status` is `ok`, `degraded` or `error`. `degraded` means that part
 of the traffic was not seen or not understood, and `problems` says why, with
@@ -165,6 +166,176 @@ flows, 5,000 baseline entries, 1,000 listed findings and 500 GooseWatch events. 
 limit is counted.
 
 All settings are environment variables, see `config.example.env`.
+
+## Test connections (optional, off by default)
+
+Passive listening only sees paths that somebody uses. The `probe` command can
+find an open path before that: it tries single TCP connections that you list one
+by one, and the `evaluate` command compares the outcomes with the policy.
+
+### ⚠️ SAFETY: read this before you enable it
+
+- **Only on networks that you own or are explicitly authorized to test.**
+- **List only specific targets and ports.** There are no ranges, no names and no
+  discovery, and GooseFence never makes probes out of your rules.
+- **Never scan or probe honeypots.** Enter every honeypot address and port in
+  `never_probe`. A policy with a probe that matches the list is refused.
+- **Keep the probes separate, one small machine per VLAN, and never enable
+  forwarding on them.** Do not put one machine on every VLAN. It can become a
+  bridge between the VLANs, and it may reach a target directly without passing
+  the gateway that you want to test. The result would then say nothing about
+  the gateway.
+- **Do not open a firewall hole for the results.** Let the collecting side fetch
+  the result file. A probe needs no access to GooseWatch and has no network
+  server.
+- **Do a dry run first** and read the list.
+- **These checks only report.** They never change a firewall rule.
+
+**To stop active checks immediately**, do one of these on each probe machine:
+
+```sh
+touch "$GOOSEFENCE_DATA_DIR/probes.disabled"    # stops all probes until you delete it
+```
+
+or set `"enabled": false` in the policy, or remove the `active_checks` section.
+A running probe looks for these before every connection. So at most the
+connection that is already open is finished, which takes 5 seconds at most.
+Ctrl-C or a normal `kill` also stops a run cleanly. Then remove your schedule.
+
+### Set it up
+
+The section `active_checks` of the policy is off when it is absent, and
+`policy.example.json` contains a disabled one. It is checked in full even while
+it is disabled.
+
+| Field | Meaning |
+| --- | --- |
+| `enabled` | Must be the JSON value `true` to allow test connections. `"true"` and `1` are errors. |
+| `probes` | `id`, `src_vlan`, `src`, `dst_vlan`, `dst`, `port`, and optionally `expect` (`reachable` or `blocked`). `src` is the probe machine's own address, `dst` the target. Both are literal addresses inside their VLANs. |
+| `never_probe` | `addresses` (single ones or CIDRs) and `ports` that must never be probed. |
+| `max_connections` | Connections per run, 1 to 50. Default 20. |
+| `seconds_between` | Pause between connections, 1 to 60. Default 1. |
+| `timeout_seconds` | Time limit for one connection, 1 to 5. Default 2. |
+| `max_runtime_seconds` | Time limit for a run, 1 to 900. Default 300. |
+| `minutes_between_runs` | Minimum time between the starts of two runs, 15 to 10080. Default 60. |
+| `health_max_age_minutes` | How far health information may be from the time of the test, 1 to 60. Default 10. |
+
+The verified core derives from your rules whether a target should be reachable.
+If you also write `expect` and it contradicts the rules, the probe is not sent.
+
+Every probe machine needs GooseFence, the core and a copy of the policy. The
+policy describes your VLANs, so protect it there as well.
+
+```sh
+python3 goosefence/sensor/goosefence.py probe --vlan guest --dry-run    # opens nothing
+python3 goosefence/sensor/goosefence.py probe --vlan guest --active     # opens the listed connections
+```
+
+A real run needs **both** `"enabled": true` in the policy and `--active`.
+`listen` and `replay` never open a test connection. The dry run works while the
+section is disabled. It opens no socket, so it cannot tell whether `src` really
+belongs to this machine. A real run checks that before each connection, and
+otherwise the result is "couldn't test".
+
+Each connection is closed as soon as it succeeds or fails. No data is sent,
+nothing is read, no login is tried, and GooseFence does not retry. (The operating
+system may repeat the opening packet within the time limit, as it does for every
+connection.) Duplicates are tested once.
+
+### Schedule it
+
+GooseFence installs no schedule. Each `probe` is one bounded run, and a lock
+prevents two at the same time. An example for cron on a probe machine, where
+`/etc/goosefence.env` stands for your adapted `config.example.env`:
+
+```
+7 * * * * set -a; . /etc/goosefence.env; python3 /opt/honksec/goosefence/sensor/goosefence.py probe --vlan guest --active
+```
+
+Or as a systemd service that a timer with `OnCalendar=hourly` starts:
+
+```
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/goosefence.env
+ExecStart=/usr/bin/python3 /opt/honksec/goosefence/sensor/goosefence.py probe --vlan guest --active
+```
+
+Set `minutes_between_runs` a little lower than your schedule, for example 55 for
+an hourly run. Otherwise a run that starts a second early is refused. Run it as
+an ordinary user: no special rights are needed.
+
+### Collect and evaluate
+
+A run writes `probe-results.json` in the data folder, or the `--results` file,
+readable by its owner only. It holds the VLAN, source address, target address,
+port, time and outcome of each probe. Fetch the files from the collecting side
+and evaluate them there with the same policy:
+
+```sh
+python3 goosefence/sensor/goosefence.py evaluate guest.json workstations.json \
+    --health health.json --report report.json
+```
+
+`--ingest-file` works as it does for `listen`. A listed probe without a result
+counts as "couldn't test". Missing files, stopped runs, old results and another
+version of the policy are named in `problems`.
+
+**Health.** A blocked connection looks the same as a target that is switched off.
+GooseFence therefore needs to know that both ends were up. It does not test this
+itself. Write a snapshot from the monitoring you already have:
+
+```json
+{
+  "version": 1,
+  "probes": [{"src": "192.168.20.250", "up": true, "checked_ms": 1700000000000}],
+  "targets": [{"dst": "192.168.30.10", "port": 22, "up": true, "checked_ms": 1700000000000}]
+}
+```
+
+`checked_ms` is the time of the check in milliseconds since 1970. It must be
+close to the time of the test connection, before or after, so the clocks need to
+agree. A target is up only if **the service on that port** answered, seen from a
+place that is allowed to reach it. If you enter `true` for a machine that merely
+answers a ping, a closed service can pass as a working block.
+
+### Truth table
+
+"Both up" means that fresh health information says so for the probe and for the
+target. Missing, stale or "down" information for either one is "not both up".
+
+| Policy says | Outcome | Both up | Not both up |
+| --- | --- | --- | --- |
+| reachable | connected | `HOLDS` | `HOLDS` |
+| reachable | timed out, refused or unreachable | `PATH_UNAVAILABLE` | `COULD_NOT_TEST` |
+| blocked | connected | `VIOLATION` | `VIOLATION` |
+| blocked | timed out | `HOLDS` | `COULD_NOT_TEST` |
+| blocked | refused or unreachable | `COULD_NOT_TEST` | `COULD_NOT_TEST` |
+| either | local error, or not attempted | `COULD_NOT_TEST` | `COULD_NOT_TEST` |
+| nothing usable, or contradicts `expect` | anything | `COULD_NOT_TEST` | `COULD_NOT_TEST` |
+
+| Verdict | Severity | GooseWatch event |
+| --- | --- | --- |
+| `VIOLATION` | HIGH; CRITICAL from a restricted VLAN to an admin port | yes |
+| `PATH_UNAVAILABLE` | MEDIUM | yes |
+| `COULD_NOT_TEST` | LOW | yes |
+| `HOLDS` | INFO | no |
+
+On a blocked path a refusal is no proof, because the firewall or the target may
+have sent it. If your firewall rejects instead of dropping, such a path stays at
+`COULD_NOT_TEST`.
+
+### Limits of the method
+
+- A result covers one source, one target, one port and one moment.
+- A gateway or proxy that answers on behalf of the target looks like a
+  connection.
+- Binding to a source address does not choose the route. On a machine with
+  several networks, the packets may bypass the gateway.
+- **Other tools will notice the probes.** GooseFence itself, when it listens, and
+  other HonkSec tools can report them as traffic or probing between VLANs. No
+  suppression is added for this. Compare such an alert with the source address,
+  target, port and time in the result file.
 
 ## Captures
 
@@ -203,8 +374,10 @@ cd goosefence/rattle && bazel build //:goosefence-audit
 
 The tests use synthetic data only and run in FlightSchool. That sandbox has no
 Rattle toolchain, so a test-only Python copy of the decision table stands in for
-the core. To compare all 32,768 flag combinations with the compiled binary, and
-to run the sensor tests with it:
+the core. No test contacts a host: the test connections use mocked sockets and a
+fake clock. To compare the compiled binary with the copy on all 32,768 flow rows
+and on all 12,288 rows each for sending a probe and for judging its result, and
+to run the other tests with it:
 
 ```sh
 export GOOSEFENCE_RATTLE_BIN=/path/to/goosefence-audit
