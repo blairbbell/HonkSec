@@ -1,0 +1,135 @@
+# =============================================================================
+# privacy-allowlist.txt - Explicit exceptions for .github/privacy_scan.py
+# =============================================================================
+# Owner: @blairbbell (see .github/CODEOWNERS).
+# Each entry applies only to one exact value, category and file path.
+# Values are stored as salted SHA-256 hashes. Every entry requires a reason.
+# Blocked terms can never be exempted.
+#
+# Format:
+#   <file path> | <category> | <salted SHA-256> # <justification>
+#
+# Create an entry locally with:
+#   python3 .github/privacy_scan.py --allow-entry
+# =============================================================================
+
+birdbrain/README.md | private IPv4 address | 184a44bf7664b0e6be12e304cc552277640827f75e9b2fb2d7d5ed2b090f1867 # Synthetic private address required by this existing test or its documentation.
+birdbrain/README.md | private IPv4 address | 2f7eb28ed5e8d4c711d0ed7d26792dfffa507957fb00f5037bf6032e27da5654 # Synthetic private address required by this existing test or its documentation.
+birdbrain/config.example.env | email address | afc1ce1b59ed8a4f08860fd67ce19c0ed6b658b0eb55548e0f646d26973a06b8 # Generic example SSH login destination, not a personal email address.
+birdbrain/sensor/birdbrain.py | private IPv4 address | 0a5ceaba8de44a831c4e5bf05b0aa817c77fd7b101262c921d6eafdd9461945c # Standard base address used to define or document a whole private address range.
+birdbrain/sensor/birdbrain.py | private IPv4 address | ddba26287ed29a45a55b2bd91817acd12171f6c0bf24b127baeaf662b694d426 # Standard base address used to define or document a whole private address range.
+birdbrain/sensor/birdbrain.py | private IPv4 address | ff2ca86fa16ef25eca96c805f709d05ef627ac074f4b06af092f81ed3ed125b4 # Standard base address used to define or document a whole private address range.
+birdbrain/tests/test_birdbrain_admin_probe.py | private IPv4 address | 184a44bf7664b0e6be12e304cc552277640827f75e9b2fb2d7d5ed2b090f1867 # Synthetic private address required by this existing test or its documentation.
+birdbrain/tests/test_birdbrain_admin_probe.py | private IPv4 address | 2f7eb28ed5e8d4c711d0ed7d26792dfffa507957fb00f5037bf6032e27da5654 # Synthetic private address required by this existing test or its documentation.
+birdbrain/tests/test_birdbrain_admin_probe.py | private IPv4 address | c283677e7db2a11d17c18d48ac69f6aa8920fabb7b2a39fff264031f7a3adcf0 # Synthetic private address required by this existing test or its documentation.
+birdbrain/tests/test_birdbrain_false_alarms.py | private IPv4 address | 184a44bf7664b0e6be12e304cc552277640827f75e9b2fb2d7d5ed2b090f1867 # Synthetic private address required by this existing test or its documentation.
+birdbrain/tests/test_birdbrain_false_alarms.py | private IPv4 address | 2f7eb28ed5e8d4c711d0ed7d26792dfffa507957fb00f5037bf6032e27da5654 # Synthetic private address required by this existing test or its documentation.
+birdbrain/tests/test_birdbrain_false_alarms.py | private IPv4 address | 335d9fe51369a862a12fb6a768ca434e76240c26e480088a2c0b1ae1b64777dd # Synthetic private address required by this existing test or its documentation.
+birdbrain/tests/test_birdbrain_false_alarms.py | private IPv4 address | 5b100c9e54094caf41d4e55af0892bcf8b7b5063ece2c726a34680f0ac0835aa # Synthetic private address required by this existing test or its documentation.
+birdbrain/tests/test_birdbrain_false_alarms.py | private IPv4 address | c283677e7db2a11d17c18d48ac69f6aa8920fabb7b2a39fff264031f7a3adcf0 # Synthetic private address required by this existing test or its documentation.
+crowdsec-alerts/README.md | private IPv4 address | bf9933e8396dfb32b83143b09ed5a790c7ff7af8403301eb0654894dd9820b98 # Standard base address used to define or document a whole private address range.
+crowdsec-alerts/honksec_crowdsec_alerts.py | private IPv4 address | bf9933e8396dfb32b83143b09ed5a790c7ff7af8403301eb0654894dd9820b98 # Standard base address used to define or document a whole private address range.
+flightschool/run_honksec_tests.py | private IPv4 address | 0a5ceaba8de44a831c4e5bf05b0aa817c77fd7b101262c921d6eafdd9461945c # Standard base address used to define or document a whole private address range.
+flightschool/run_honksec_tests.py | private IPv4 address | a5dd0f628ef09c43a4c2b9f625a2194656839b7b114070a17aa26d0e24034bbe # Synthetic private address required by this existing test or its documentation.
+flightschool/run_honksec_tests.py | private IPv4 address | b0afe27e6601aa6ee2e5a4ebb97a7081d72c2ba942f017e6abc715b552091b86 # Synthetic private address required by this existing test or its documentation.
+flightschool/run_honksec_tests.py | private IPv4 address | f235944fab8458c810e60091723eec2760e6e7128aeae2630e00fc08fba4a05d # Synthetic private address required by this existing test or its documentation.
+goosecage-gate/sensor/goosecage_trial.py | private IPv4 address | bf9933e8396dfb32b83143b09ed5a790c7ff7af8403301eb0654894dd9820b98 # Standard base address used to define or document a whole private address range.
+goosecage/goosecage.py | private IPv4 address | bf9933e8396dfb32b83143b09ed5a790c7ff7af8403301eb0654894dd9820b98 # Standard base address used to define or document a whole private address range.
+goosedown/config.example.json | private IPv4 address | 0a5ceaba8de44a831c4e5bf05b0aa817c77fd7b101262c921d6eafdd9461945c # Standard base address used to define or document a whole private address range.
+goosedown/config.example.json | private IPv4 address | ddba26287ed29a45a55b2bd91817acd12171f6c0bf24b127baeaf662b694d426 # Standard base address used to define or document a whole private address range.
+goosedown/config.example.json | private IPv4 address | ff2ca86fa16ef25eca96c805f709d05ef627ac074f4b06af092f81ed3ed125b4 # Standard base address used to define or document a whole private address range.
+goosedown/sensor/goosedown_round2.py | private IPv4 address | 0a5ceaba8de44a831c4e5bf05b0aa817c77fd7b101262c921d6eafdd9461945c # Standard base address used to define or document a whole private address range.
+goosedown/sensor/goosedown_round2.py | private IPv4 address | 72e7aa3bc5492b68ebab779d16bd731a72ccbca3210d25aa09387d59e1b7b4ad # Standard base address used to define or document a whole private address range.
+goosedown/sensor/goosedown_round2.py | private IPv4 address | bf9933e8396dfb32b83143b09ed5a790c7ff7af8403301eb0654894dd9820b98 # Standard base address used to define or document a whole private address range.
+goosedown/sensor/goosedown_round2.py | private IPv4 address | ddba26287ed29a45a55b2bd91817acd12171f6c0bf24b127baeaf662b694d426 # Standard base address used to define or document a whole private address range.
+goosedown/sensor/goosedown_round2.py | private IPv4 address | ff2ca86fa16ef25eca96c805f709d05ef627ac074f4b06af092f81ed3ed125b4 # Standard base address used to define or document a whole private address range.
+goosedown/tests/test_goosedown_review.py | private IPv4 address | 21b9fd1dbf6736ee592704de93c8ce32a88335385806a53eaf5f0a41cde5949f # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_review.py | private IPv4 address | 26fcbb47c37191f7b9f32ec4db5d35756d9b316d64cb75def35afad03150a348 # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_review.py | private IPv4 address | 608cfd5658ca77e45737bf9ba81655e40d44a8dd88557d82fb395423eb4b6619 # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_review.py | private IPv4 address | 9649cafb182dbfe75777d2e3b773ca3071f14c68fb400605f65ca2684a074db0 # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_review.py | private IPv4 address | bd84b6e2dd98b20294024d04c6f639e3f5774acfc32b64f5226adf5a49ba66e8 # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_review.py | private IPv4 address | ddba26287ed29a45a55b2bd91817acd12171f6c0bf24b127baeaf662b694d426 # Standard base address used to define or document a whole private address range.
+goosedown/tests/test_goosedown_review2.py | private IPv4 address | 4d9f4e011856897da9ae05413cfa6a806f1c7d3e7eca234067cbb78cb96cebe3 # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_review2.py | private IPv4 address | 608cfd5658ca77e45737bf9ba81655e40d44a8dd88557d82fb395423eb4b6619 # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_round2.py | private IPv4 address | 0159619a24a564ff7f8e42f670da03e9eb28ffe1b6a9fd016c07b19a5e76ab42 # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_round2.py | private IPv4 address | 0f0695c3729c94794b500a8dede32c7d678647d7f95866c9a3640dc2e13d6bef # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_round2.py | private IPv4 address | 21b9fd1dbf6736ee592704de93c8ce32a88335385806a53eaf5f0a41cde5949f # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_round2.py | private IPv4 address | 49fefd384464e556432567c9499d455dd8cbb9a4ecaeb5879fd136ce8079be9d # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_round2.py | private IPv4 address | 608cfd5658ca77e45737bf9ba81655e40d44a8dd88557d82fb395423eb4b6619 # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_round2.py | private IPv4 address | 9cfb825355032d0e2a3ec2cdeb13f812ac5ebc79ced53b67b7340961a1ad64b3 # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_round2.py | private IPv4 address | a189242a580f325e11dfb1cd4ae7a24c9fd4e32fa073960362f36cc48d571cb5 # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_round2.py | private IPv4 address | bd84b6e2dd98b20294024d04c6f639e3f5774acfc32b64f5226adf5a49ba66e8 # Synthetic private address required by this existing test or its documentation.
+goosedown/tests/test_goosedown_round2.py | private IPv4 address | ddba26287ed29a45a55b2bd91817acd12171f6c0bf24b127baeaf662b694d426 # Standard base address used to define or document a whole private address range.
+goosedown/tests/test_goosedown_round2.py | private IPv4 address | fd3ae1f1d12f7c4ec2d70b7c30ea97097f6d68da40a6fb4191d6dbbc1f87e1a4 # Synthetic private address required by this existing test or its documentation.
+gooseeye/sensor/gooseeye.py | private IPv4 address | bf9933e8396dfb32b83143b09ed5a790c7ff7af8403301eb0654894dd9820b98 # Standard base address used to define or document a whole private address range.
+goosefence/policy.example.json | private IPv4 address | 2eda236b76c0e0436586caeef3212919686fbb31b60b1318b7c6d56c0dc549f4 # Synthetic private addresses in the example firewall policy.
+goosefence/policy.example.json | private IPv4 address | 82bb5da948f0551ef69ecb3982784730a839829af0c177123bc049b444010d70 # Synthetic private addresses in the example firewall policy.
+goosefence/policy.example.json | private IPv4 address | 9a86fa86460453b7a313a8d27c085b3dcf20aed6ffd237765ebf212f23fb5747 # Synthetic private addresses in the example firewall policy.
+goosefence/policy.example.json | private IPv4 address | d331a2502ffec4137b74fb5c698cc756f70095c3148ba1f59d09192294f74f53 # Synthetic private addresses in the example firewall policy.
+goosefence/policy.example.json | private IPv4 address | daab73369e873913d1ee814cc8f0538cb6810715499dcb7dd963660f44199388 # Synthetic private addresses in the example firewall policy.
+goosefence/tests/harness.py | private IPv4 address | 1b029d4a0576a7a34e37a03e4dab9426ce95270bdb1454dca34aa9eeefd4a3f5 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/harness.py | private IPv4 address | 9a86fa86460453b7a313a8d27c085b3dcf20aed6ffd237765ebf212f23fb5747 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/harness.py | private IPv4 address | f9749c3299f4ad106e79b5312eb08e457eebdfb1502f563542ba1e3ee056d33f # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/packets.py | private IPv4 address | 2eda236b76c0e0436586caeef3212919686fbb31b60b1318b7c6d56c0dc549f4 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_netflow.py | private IPv4 address | 1b029d4a0576a7a34e37a03e4dab9426ce95270bdb1454dca34aa9eeefd4a3f5 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_netflow.py | private IPv4 address | 574bfdfa836050948a32a2e8c84f79a2a2fdf5361829052c4d44e6a1d82e0a7b # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_netflow.py | private IPv4 address | 9a86fa86460453b7a313a8d27c085b3dcf20aed6ffd237765ebf212f23fb5747 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_policy.py | private IPv4 address | 0a5ceaba8de44a831c4e5bf05b0aa817c77fd7b101262c921d6eafdd9461945c # Standard base address used to define or document a whole private address range.
+goosefence/tests/test_goosefence_policy.py | private IPv4 address | 19ee558aa4e8a28e6be2d34f1bc287e5d452252c503b6a39a4ec8eedc3feb536 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_policy.py | private IPv4 address | 1b029d4a0576a7a34e37a03e4dab9426ce95270bdb1454dca34aa9eeefd4a3f5 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_policy.py | private IPv4 address | 2575f4d68d3c271b513d5ac7d2c497780ed24dae7e1273b42dc24ecc3c883039 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_policy.py | private IPv4 address | 2c47ba65a9ef820f383036e45aa7b168d2350ce4dc64b3d04d597c0b36e40a9f # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_policy.py | private IPv4 address | 2eda236b76c0e0436586caeef3212919686fbb31b60b1318b7c6d56c0dc549f4 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_policy.py | private IPv4 address | 3302efc6c1252a2ee0fbcccde26ada707efbff4ad833447d50aa28e309901286 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_policy.py | private IPv4 address | 5f8058719b70dbf80daa154092fbf0a4e5fc44969e764811adf3031faad0b26b # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_policy.py | private IPv4 address | 6ec70b280456c76a92507d496f0f5708f04177c9acb49d7f3c94128387e20ed0 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_policy.py | private IPv4 address | 91b1b94bc6072bf8ea3348c3c404e8d0d57bb59cfd7bf642bf78de75d44ae709 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_policy.py | private IPv4 address | c74b034b71e19f4c30245503237b22dedad1a5d55ae98e11a08f42aae90ea792 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_policy.py | private IPv4 address | daab73369e873913d1ee814cc8f0538cb6810715499dcb7dd963660f44199388 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_policy.py | private IPv4 address | ddba26287ed29a45a55b2bd91817acd12171f6c0bf24b127baeaf662b694d426 # Standard base address used to define or document a whole private address range.
+goosefence/tests/test_goosefence_policy.py | private IPv4 address | ea2845dc3dad1e367c63901752beb77ff43b57f9b6cdee46b86823d9fe8ba1ac # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_sensor.py | private IPv4 address | 7e84513ee10557af14fb3340a5a239b42c05016414a521d662cd3a414a19cc62 # Synthetic private address required by this existing test or its documentation.
+goosefence/tests/test_goosefence_sensor.py | private IPv4 address | b05e7eac913e76fbc464c3072897ef7a0f6b4fba7cf5c09c0385cdcadf9de4d9 # Synthetic private address required by this existing test or its documentation.
+gooseintel/README.md | private IPv4 address | bf9933e8396dfb32b83143b09ed5a790c7ff7af8403301eb0654894dd9820b98 # Standard base address used to define or document a whole private address range.
+gooseintel/sensor/gooseintel.py | private IPv4 address | bf9933e8396dfb32b83143b09ed5a790c7ff7af8403301eb0654894dd9820b98 # Standard base address used to define or document a whole private address range.
+gooseintel/tests/test_gooseintel_osint.py | private IPv4 address | a1d29a6f41554099f6c173afaa455be893626cc096e6b2f85ed30c96b3c1de60 # Synthetic private address required by this existing test or its documentation.
+gooseintel/tests/test_gooseintel_osint.py | private IPv4 address | efe30be82fa92cee5ea359f764d8d0ae79a96a71a574c5efb88953bbe241a178 # Synthetic private address required by this existing test or its documentation.
+gooseintel/tests/test_owner_admin_audit_replay.py | private IPv4 address | 94f6f9cc6436177ce6b74976027480f6e90ab8c4d574ef5e5241407a16f6fc16 # Synthetic private address required by this existing test or its documentation.
+gooseintel/tests/test_owner_admin_audit_replay.py | private IPv4 address | a1d29a6f41554099f6c173afaa455be893626cc096e6b2f85ed30c96b3c1de60 # Synthetic private address required by this existing test or its documentation.
+gooselane/config.example.env | email address | 5ccea3067f4d4283c343173cb943bb13cd9d369333c6e383c55a0d1d0f945fed # Generic example SSH login destination, not a personal email address.
+gooselane/config.example.env | private IPv4 address | ddba26287ed29a45a55b2bd91817acd12171f6c0bf24b127baeaf662b694d426 # Standard base address used to define or document a whole private address range.
+gooselane/sensor/gooselane.py | email address | 5ccea3067f4d4283c343173cb943bb13cd9d369333c6e383c55a0d1d0f945fed # Generic example SSH login destination, not a personal email address.
+gooselane/sensor/gooselane.py | private IPv4 address | ddba26287ed29a45a55b2bd91817acd12171f6c0bf24b127baeaf662b694d426 # Standard base address used to define or document a whole private address range.
+gooselane/tests/test_gooselane.py | private IPv4 address | 98b33185be889bf7b27589e219a136768c2fdd2a50a980d39b36db63ce126fdb # Synthetic private address required by this existing test or its documentation.
+gooselane/tests/test_gooselane.py | private IPv4 address | e3295bee8fa21abb3a728a4ea9a15e8af8ab93ae2afb9113a32f08e7f6669e41 # Synthetic private address required by this existing test or its documentation.
+gooselane/tests/test_gooselane_reply_fold.py | private IPv4 address | 0a4788fa18957af3cd4ee70e4bdc4243f8226b73bf484001b7229c598e71bc45 # Synthetic private address required by this existing test or its documentation.
+gooselane/tests/test_gooselane_reply_fold.py | private IPv4 address | 1b3a4052478bf79d04b05e697592fada216904070be4a7f83500bf5828736f57 # Synthetic private address required by this existing test or its documentation.
+gooselane/tests/test_gooselane_reply_fold.py | private IPv4 address | 2afb4f62659c2f8749db488ca6218621e1cda5b2ea652449c9b19c24a6a15595 # Synthetic private address required by this existing test or its documentation.
+gooselane/tests/test_gooselane_reply_fold.py | private IPv4 address | 3ad8cdb2a056326c36f60c3c8a14290e16e75945578df6d77af62d257f05190e # Synthetic private address required by this existing test or its documentation.
+gooselane/tests/test_gooselane_reply_fold.py | private IPv4 address | 4e1409a5336d95bebeb2868ab31c046990eef4ff613092f7cc7aa3ae57207675 # Synthetic private address required by this existing test or its documentation.
+gooselane/tests/test_gooselane_reply_fold.py | private IPv4 address | 4f109cb8a8f40e87782d3fa85bc2792ace941b305e204deb51dc1646f2496ae8 # Synthetic private address required by this existing test or its documentation.
+gooselane/tests/test_gooselane_reply_fold.py | private IPv4 address | 50a7f75c16ef638769e4d3974b2cc226647c73683d2ace982a048fa25ff97064 # Synthetic private address required by this existing test or its documentation.
+gooselane/tests/test_gooselane_reply_fold.py | private IPv4 address | 618e0a071c4179b8cbd4cc4e2640515162a22225b2f324132f40d3e0e38f3d45 # Synthetic private address required by this existing test or its documentation.
+gooselane/tests/test_gooselane_reply_fold.py | private IPv4 address | 699c52b6eeb2c9ad7e5175f084ecc54b1af9af6f2db9f7b90a7f7418f0b2c5ef # Synthetic private address required by this existing test or its documentation.
+gooselane/tests/test_gooselane_reply_fold.py | private IPv4 address | 8a8ca0e49004df56021e4bc1b804f5c495adc6145e9f5bfba3726545827562cb # Synthetic private address required by this existing test or its documentation.
+gooselane/tests/test_gooselane_reply_fold.py | private IPv4 address | b4c2116c411ea7ef2eda45b4393c4c30cb0b047739e08f6c192ec0e2ac096adb # Synthetic private address required by this existing test or its documentation.
+gooselane/tests/test_gooselane_reply_fold.py | private IPv4 address | db9bad90d618639c9d814a29c781659af0f72f180736bcac7f9500fb87c8ac13 # Synthetic private address required by this existing test or its documentation.
+gooselane/tests/test_gooselane_reply_fold.py | private IPv4 address | ebd5df648db1383d81b3545a2ba20d084deb71c3536d7d117c95bd35d73c1bdf # Synthetic private address required by this existing test or its documentation.
+greenbone-snapshot/greenbone_targeted.py | private IPv4 address | 0a5ceaba8de44a831c4e5bf05b0aa817c77fd7b101262c921d6eafdd9461945c # Standard base address used to define or document a whole private address range.
+greenbone-snapshot/greenbone_targeted.py | private IPv4 address | ddba26287ed29a45a55b2bd91817acd12171f6c0bf24b127baeaf662b694d426 # Standard base address used to define or document a whole private address range.
+greenbone-snapshot/greenbone_targeted.py | private IPv4 address | ff2ca86fa16ef25eca96c805f709d05ef627ac074f4b06af092f81ed3ed125b4 # Standard base address used to define or document a whole private address range.
+honksec_common/tests/test_run_report.py | email address | 16d42a1c2b1d5b03ab1e5097c8523d83c3cfdc908dc9ea6fb922006f717c91fb # Generic example SSH login destination, not a personal email address.
+pelicanbrief/tests/test_noise_classifier_parity.py | private IPv4 address | 17fa42622cebd0229bc65500c20da0752aabc3c5ac62375f3eb220371ed7afae # Synthetic private address required by this existing test or its documentation.
+spamhaus-drop/README.md | private IPv4 address | bf9933e8396dfb32b83143b09ed5a790c7ff7af8403301eb0654894dd9820b98 # Standard base address used to define or document a whole private address range.
+spamhaus-drop/spamhaus-drop-sync.sh | private IPv4 address | 0a5ceaba8de44a831c4e5bf05b0aa817c77fd7b101262c921d6eafdd9461945c # Standard base address used to define or document a whole private address range.
+spamhaus-drop/spamhaus-drop-sync.sh | private IPv4 address | 72e7aa3bc5492b68ebab779d16bd731a72ccbca3210d25aa09387d59e1b7b4ad # Standard base address used to define or document a whole private address range.
+spamhaus-drop/spamhaus-drop-sync.sh | private IPv4 address | bf9933e8396dfb32b83143b09ed5a790c7ff7af8403301eb0654894dd9820b98 # Standard base address used to define or document a whole private address range.
+spamhaus-drop/spamhaus-drop-sync.sh | private IPv4 address | ddba26287ed29a45a55b2bd91817acd12171f6c0bf24b127baeaf662b694d426 # Standard base address used to define or document a whole private address range.
+spamhaus-drop/spamhaus-drop-sync.sh | private IPv4 address | ff2ca86fa16ef25eca96c805f709d05ef627ac074f4b06af092f81ed3ed125b4 # Standard base address used to define or document a whole private address range.
+spamhaus-drop/tests/test_spamhaus_drop.sh | private IPv4 address | 6629daec66402716c409c37e22a4ad92cd303438ef4bb97e653a1a7629c28b31 # Synthetic private address required by this existing test or its documentation.
+spamhaus-drop/tests/test_spamhaus_drop.sh | private IPv4 address | cc60b38bbad3c03269ba7b16a212bdf038675b279e8e76076dcbc1996a30efc9 # Synthetic private address required by this existing test or its documentation.
+.github/privacy_scan.py | private IPv4 address | 0a5ceaba8de44a831c4e5bf05b0aa817c77fd7b101262c921d6eafdd9461945c # Standard private address range that the privacy scanner must detect.
+.github/privacy_scan.py | private IPv4 address | ff2ca86fa16ef25eca96c805f709d05ef627ac074f4b06af092f81ed3ed125b4 # Standard private address range that the privacy scanner must detect.
+.github/privacy_scan.py | private IPv4 address | ddba26287ed29a45a55b2bd91817acd12171f6c0bf24b127baeaf662b694d426 # Standard private address range that the privacy scanner must detect.
+.github/privacy_scan.py | private IPv4 address | bf9933e8396dfb32b83143b09ed5a790c7ff7af8403301eb0654894dd9820b98 # Standard private address range that the privacy scanner must detect.
+.github/privacy_scan.py | private IPv4 address | 72e7aa3bc5492b68ebab779d16bd731a72ccbca3210d25aa09387d59e1b7b4ad # Standard private address range that the privacy scanner must detect.

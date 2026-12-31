@@ -3,6 +3,7 @@
 # -----------------------------------------------------------------------------
 # Runs on every push and pull request:
 #   1. gitleaks      - scans the full git history for committed secrets.
+#      privacy scan  - checks the current tree and PR additions for private data.
 #   2. ruff check    - Python lint of every HonkSec script.
 #   3. FlightSchool  - builds the digest-pinned, non-root flightschool:latest
 #                      image and runs the public HonkSec suite inside an
@@ -41,6 +42,21 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Privacy scan
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          # Built-in tests use only synthetic data.
+          python .github/privacy_scan.py --self-test
+          if [ -n "$PR_BASE_SHA" ]; then
+            # Scan the complete current tree and the lines added by this PR.
+            python .github/privacy_scan.py --base "$PR_BASE_SHA"
+          else
+            # Push builds still scan every tracked file in the current tree.
+            python .github/privacy_scan.py
+          fi
 
       - name: Lint Python with ruff
         run: |
