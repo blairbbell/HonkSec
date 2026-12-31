@@ -16,6 +16,7 @@ Purpose:
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import unittest
@@ -66,6 +67,50 @@ class ReturnInKillSwitchChainTests(unittest.TestCase):
         k = killswitch(["-P OUTPUT DROP", "-N KS", "-A OUTPUT -j KS",
                         "-A KS -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN", "-A KS -j DROP"])
         self.assertEqual(k["state"], "ok", k["reason"])
+
+
+class GotoAndReturnInOutputTests(unittest.TestCase):
+    def test_goto_chain_without_final_drop_and_accept_policy_alerts(self):
+        # Reviewer reproduction: KS ends without a verdict; a goto does not come back,
+        # so the ACCEPT policy of OUTPUT decides.
+        k = killswitch(["-P OUTPUT ACCEPT", "-A OUTPUT -g KS", "-N KS", "-A KS -o tun0 -j ACCEPT"])
+        self.assertEqual(k["state"], "alert", k["reason"])
+
+    def test_bare_return_in_output_with_accept_policy_alerts(self):
+        # Reviewer reproduction: RETURN in a built-in chain applies its policy.
+        k = killswitch(["-P OUTPUT ACCEPT", "-A OUTPUT -j RETURN", "-A OUTPUT -j DROP"])
+        self.assertEqual(k["state"], "alert", k["reason"])
+
+    def test_partial_goto_to_chain_that_falls_through_with_accept_policy_alerts(self):
+        # UDP packets goto KS, which falls through; they get the OUTPUT policy, not the later DROP.
+        k = killswitch(["-P OUTPUT ACCEPT", "-N KS", "-A OUTPUT -p udp -g KS",
+                        "-A KS -o tun0 -j ACCEPT", "-A OUTPUT -j DROP"])
+        self.assertEqual(k["state"], "alert", k["reason"])
+
+    def test_goto_inside_jumped_chain_falls_back_to_accept_policy_alerts(self):
+        # OUTPUT jumps to A; A gotos B; B returns, which leaves A (goto), and A was
+        # entered by a jump, so the packet is back in OUTPUT and meets its ACCEPT policy.
+        k = killswitch(["-P OUTPUT ACCEPT", "-N A", "-N B", "-A OUTPUT -j A", "-A A -g B",
+                        "-A B -j RETURN", "-A A -j DROP"])
+        self.assertEqual(k["state"], "alert", k["reason"])
+
+    def test_goto_chain_without_final_drop_and_drop_policy_is_ok(self):
+        k = killswitch(["-P OUTPUT DROP", "-A OUTPUT -g KS", "-N KS", "-A KS -o tun0 -j ACCEPT"])
+        self.assertEqual(k["state"], "ok", k["reason"])
+
+    def test_bare_return_in_output_with_drop_policy_is_ok(self):
+        k = killswitch(["-P OUTPUT DROP", "-A OUTPUT -j RETURN", "-A OUTPUT -o eth0 -j ACCEPT"])
+        self.assertEqual(k["state"], "ok", k["reason"])
+
+    def test_jump_chain_without_final_drop_caught_by_later_drop_is_ok(self):
+        # Unlike goto, a jump comes back to the next rule of the caller.
+        k = killswitch(["-P OUTPUT ACCEPT", "-N KS", "-A OUTPUT -j KS", "-A KS -o tun0 -j ACCEPT",
+                        "-A OUTPUT -j DROP"])
+        self.assertEqual(k["state"], "ok", k["reason"])
+
+    def test_chain_loop_is_not_ok(self):
+        k = killswitch(["-P OUTPUT DROP", "-N A", "-N B", "-A OUTPUT -j A", "-A A -j B", "-A B -j A"])
+        self.assertNotEqual(k["state"], "ok", k["reason"])
 
 
 if __name__ == "__main__":

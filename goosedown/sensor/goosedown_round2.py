@@ -606,8 +606,13 @@ def _endpoint_rule(t: list[str]) -> Optional[dict[str, Any]]:
     return None
 
 
-def _terminal_policy(chain: str, table: dict[str, Any], res: _Walk) -> str:
-    """Fate given by a built-in chain's policy to a packet that leaves it without a verdict."""
+def _policy_fate(chain: str, table: dict[str, Any], res: _Walk) -> str:
+    """
+    What the policy of a built-in chain does with a packet that reaches it.
+
+    Only DROP and REJECT are safe. ACCEPT lets the packet out. Any other or
+    missing policy cannot be judged, so it is "unknown".
+    """
     policy = table["policies"].get(chain)
     if policy in _TERMINAL_SAFE:
         return "drop"
@@ -617,97 +622,91 @@ def _terminal_policy(chain: str, table: dict[str, Any], res: _Walk) -> str:
     return "unknown"
 
 
-def _walk(chain: str, table: dict[str, Any], tunnels: set, res: _Walk, depth: int) -> str:
+def _walk(chain: str, table: dict[str, Any], tunnels: set, res: _Walk, depth: int,
+          stack: tuple[str, ...] = ()) -> set[str]:
     """
-    Follow one chain for dangerous packets.
+    Follow one chain for dangerous packets, modelling iptables/nftables control flow.
 
-    Returns "drop" when every dangerous packet that enters the chain is dropped,
-    "accept" when some can be accepted (counted in res), or "return" when some
-    dangerous packet leaves the chain without a verdict (falls through).
+    Returns the set of fates that dangerous packets entering the chain can meet:
+      "drop"    the packet is dropped or rejected;
+      "accept"  the packet is accepted (it can leave outside the tunnel);
+      "return"  the packet leaves a user-defined chain without a verdict, so the
+                caller decides (only possible for user-defined chains);
+      "unknown" the rules could not be followed with certainty.
+
+    Control flow:
+      * -j CHAIN (jump) enters CHAIN; packets that leave CHAIN without a verdict
+        come back to the rule after the jump.
+      * -g CHAIN (goto) enters CHAIN; packets that leave CHAIN without a verdict
+        do not come back here. They continue where this chain itself would
+        return to: the caller of this chain, or this chain's policy if it is
+        built-in.
+      * RETURN, or running off the end, leaves a user-defined chain without a
+        verdict; in a built-in chain it applies that chain's policy.
+      * A rule that may match only some dangerous packets ("some") splits the
+        flow: the matching part takes the rule's action and the rest continues
+        with the next rule.
     """
-    if depth > _MAX_CHAIN_DEPTH:
-        res.unknown.append("chain nesting too deep")
-        return "return"
-    rules = table["chains"].get(chain, [])
-    falls_through = True
-    returned_early = False       # some dangerous packets returned before the end of the chain
-    outcome = "return"
+    builtin = chain in table["policies"]
+    if depth > _MAX_CHAIN_DEPTH or chain in stack:
+        res.unknown.append("chain nesting too deep or a chain loop")
+        return {"unknown"}
+    stack = stack + (chain,)
 
-    def finish(result: str) -> str:
-        """Apply an early conditional RETURN to the result of the rest of the chain."""
-        if not returned_early:
-            return result
-        if chain in table["policies"]:
-            # RETURN in a built-in chain applies that chain's policy.
-            policy_fate = _terminal_policy(chain, table, res)
-            if "accept" in (result, policy_fate):
-                return "accept"
-            return result if policy_fate == "drop" else "unknown"
-        # RETURN in a user-defined chain goes back to the caller, so the caller
-        # must process those packets even if this chain drops everything else.
-        return "return"
+    def leave() -> str:
+        """Fate of a packet that leaves this chain without a verdict."""
+        return _policy_fate(chain, table, res) if builtin else "return"
 
-    for t in rules:
+    outcomes: set[str] = set()
+    for t in table["chains"].get(chain, []):
         m = rule_match(t, tunnels)
         if m == "none":
             continue
         kind, tgt = _rule_target(t)
         if tgt is None:
             continue
+        # Fates of the dangerous packets that match this rule.
+        taken: set[str] = set()
+        continues = False          # matching packets carry on with the next rule
+        ends_chain = False         # matching packets leave this chain (goto semantics)
         if tgt == "ACCEPT":
             ep = _endpoint_rule(t)
             if ep is not None:
                 res.endpoints.append(ep)       # narrow endpoint: allowed, not permissive
+                taken.add("drop")              # allowed on purpose: safe for the packets it matches
             else:
                 res.accepted += 1
-            if m == "all":
-                falls_through = False
-                outcome = "accept"
-                break
+                taken.add("accept")
         elif tgt in _TERMINAL_SAFE:
-            if m == "all":
-                falls_through = False
-                outcome = "drop"
-                break
+            taken.add("drop")
         elif tgt == "RETURN":
-            if m == "all":
-                falls_through = False
-                outcome = "return"
-                break
-            # A RETURN that matches only some dangerous packets sends those packets
-            # back to the caller. Track them separately: a later DROP in this chain
-            # only drops the packets that did not match this rule.
-            returned_early = True
+            taken.add(leave())
         elif tgt in _NEUTRAL_TARGETS:
-            continue
-        elif tgt in table["chains"] or tgt in table["policies"]:
-            if tgt in table["policies"] and tgt != chain:
-                # Jump to another built-in chain is unusual in OUTPUT; be cautious.
-                res.unknown.append(f"jump to built-in chain {tgt}")
-                continue
-            sub = _walk(tgt, table, tunnels, res, depth + 1)
-            if sub == "unknown":
-                continue
-            if kind == "-g":
-                # goto: when the target chain ends, processing does not come back here.
-                if m == "all":
-                    falls_through = False
-                    outcome = sub
-                    break
-                if sub == "return":
-                    res.unknown.append(f"goto {tgt} can fall through")
-            else:
-                if sub != "return" and m == "all":
-                    falls_through = False
-                    outcome = sub
-                    break
+            continues = True
+        elif tgt in table["policies"] and tgt != chain:
+            # Jump or goto to another built-in chain is unusual in OUTPUT; be cautious.
+            res.unknown.append(f"jump to built-in chain {tgt}")
+            taken.add("unknown")
+        elif tgt in table["chains"]:
+            sub = _walk(tgt, table, tunnels, res, depth + 1, stack)
+            taken |= sub - {"return"}
+            if "return" in sub:
+                if kind == "-g":
+                    ends_chain = True
+                else:
+                    continues = True
         else:
             res.unknown.append(f"unsupported target {tgt}")
-    if falls_through:
-        if chain in table["policies"]:
-            return finish("drop" if table["policies"][chain] in _TERMINAL_SAFE else "accept")
-        return "return"
-    return finish(outcome)
+            taken.add("unknown")
+        if ends_chain:
+            taken.add(leave())
+        outcomes |= taken
+        if m == "all" and not continues:
+            return outcomes
+        # Otherwise some dangerous packets (those that did not match, or that came
+        # back from a jump) reach the next rule.
+    outcomes.add(leave())
+    return outcomes
 
 
 def analyze_backend(rules: list[str], tunnels: Optional[set] = None) -> dict[str, Any]:
@@ -726,10 +725,18 @@ def analyze_backend(rules: list[str], tunnels: Optional[set] = None) -> dict[str
     all_rules = [t for ch in table["chains"].values() for t in ch]
     in_use = bool(all_rules) or policy == "DROP" or any(v == "DROP" for v in table["policies"].values())
     res = _Walk()
-    outcome = _walk("OUTPUT", table, tunnels, res, 0)
-    # Unmatched dangerous packets are dropped only when the walk ends in a drop.
-    # "accept" here means they fell through to an ACCEPT policy.
-    default_deny = outcome != "accept"
+    outcomes = _walk("OUTPUT", table, tunnels, res, 0)
+    # Default-deny only when every dangerous packet provably ends in DROP or REJECT.
+    # Anything that could be accepted, or could not be followed, is not default-deny;
+    # an "unknown" fate is also recorded so the check becomes "couldn't check".
+    if "return" in outcomes:
+        # OUTPUT is built-in, so a "return" should already be resolved to its policy.
+        res.unknown.append("OUTPUT ended without a verdict")
+    if "unknown" in outcomes:
+        res.unknown.append("some paths through OUTPUT could not be followed")
+    # No dangerous packet may be accepted. Paths that could not be followed are
+    # recorded above, and killswitch_check reports those as "couldn't check".
+    default_deny = "accept" not in outcomes
     return {"in_use": in_use, "default_deny": default_deny, "permissive": res.accepted,
             "endpoints": res.endpoints, "unknown": sorted(set(res.unknown))}
 
