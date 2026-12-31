@@ -22,6 +22,23 @@ flightschool/flightschool.sh clean     # remove leftover flightschool-test-* con
 
 To test a different checkout, set `HONKSEC_DIR=/path/to/HonkSec`.
 
+## Unraid icon
+
+Every test container gets the `net.unraid.docker.icon` label pointing to the FlightSchool logo
+in this repository, so Unraid's Docker tab shows it. This also works with an image built before
+the icon was added to the Dockerfile. The Unraid host downloads the image; the test container
+still has no network.
+
+```bash
+# Use a different icon:
+FLIGHTSCHOOL_ICON=https://example.com/flightschool.png flightschool/flightschool.sh test
+# Inherit the image's own icon label:
+FLIGHTSCHOOL_ICON= flightschool/flightschool.sh test
+```
+
+On Unraid, the runner removes cached icons left behind by finished FlightSchool test containers.
+It keeps the icons of existing containers and of a display container named `flightschool`.
+
 ## Isolation guarantees
 
 - **Ephemeral:** every test container is started with `--rm`, so it is deleted when the test ends.

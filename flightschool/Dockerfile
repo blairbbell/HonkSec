@@ -38,7 +38,9 @@ RUN apt-get update \
 WORKDIR /honksec
 
 # Image metadata only (no host-specific paths).
-LABEL org.opencontainers.image.title="FlightSchool" \
+# The icon URL is public and downloadable by Unraid, including for ad-hoc test containers.
+LABEL net.unraid.docker.icon="https://raw.githubusercontent.com/blairbbell/HonkSec/main/flightschool/icon/flightschool.png" \
+      org.opencontainers.image.title="FlightSchool" \
       org.opencontainers.image.description="Ephemeral HonkSec test sandbox (runs only for tests)" \
       org.opencontainers.image.licenses="MIT"
 
