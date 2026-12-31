@@ -1120,7 +1120,18 @@ def load_suppression_rules(conn: sqlite3.Connection) -> list[dict]:
 
 
 def matches_suppression(ev: dict, rules: list[dict]) -> str:
-    """Return matching suppression note if ev matches any user rule, else ''."""
+    """
+    Return matching suppression note if ev matches any user rule, else ''.
+
+    policy_name is matched as a case-insensitive substring, unlike the exact,
+    case-sensitive match that POST /api/ingest uses for plugin events. This is
+    kept for the collector's own events: a traffic-flows event stores all of its
+    firewall policy names joined with ", ", so a rule naming one policy still
+    matches a flow that several policies blocked. The git history and docs do
+    not say why substring matching was chosen, but the dashboard keeps the same
+    substring rule for collector events, so it is left unchanged here rather
+    than changing what gets suppressed without a decision.
+    """
     for rule in rules:
         if rule.get("src_mac") and rule["src_mac"].lower() != (ev.get("src_mac") or "").lower():
             continue

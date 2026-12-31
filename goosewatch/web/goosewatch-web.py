@@ -1427,7 +1427,24 @@ def suppression_reason(rule: dict[str, Any]) -> str:
 
 
 def rule_matches_event(rule: dict[str, Any], ev: Any) -> bool:
-    """Check a stored event against a rule, with the same match fields as handle_create_suppression."""
+    """
+    Check a stored event against a rule, matching policy_name the way the
+    writer of that event matched it.
+
+    The MAC, IP, kind, and port fields match the same way everywhere. For the
+    policy field:
+      - Plugin events (any source_tool other than "unifi") arrive through
+        POST /api/ingest, which compares policy_name with the event key exactly
+        and case-sensitively. Ingest is the source of truth for them.
+      - GooseWatch's own collector events (source_tool "unifi") are matched by
+        the collector with a case-insensitive substring on policy_name, so the
+        dashboard uses that rule for them.
+
+    This used to use the substring rule for every event, so the event detail
+    view could say a rule "covers this event" when ingest had not suppressed
+    that plugin event, and deleting one rule could keep a plugin event hidden
+    under another rule that ingest would never have matched.
+    """
     if rule.get("src_mac") and rule["src_mac"].lower() != (ev["src_mac"] or "").lower():
         return False
     if rule.get("src_ip") and rule["src_ip"] != (ev["src_ip"] or ""):
@@ -1436,8 +1453,14 @@ def rule_matches_event(rule: dict[str, Any], ev: Any) -> bool:
         return False
     if rule.get("dst_port") is not None and int(rule["dst_port"]) != int(ev["dst_port"] or 0):
         return False
-    if rule.get("policy_name") and rule["policy_name"].lower() not in (ev["policy_name"] or "").lower():
-        return False
+    if rule.get("policy_name"):
+        if (ev["source_tool"] or "unifi") == "unifi":
+            # Collector events: same case-insensitive substring as matches_suppression().
+            if rule["policy_name"].lower() not in (ev["policy_name"] or "").lower():
+                return False
+        # Plugin events: same comparison as handle_ingest, exact and case-sensitive.
+        elif rule["policy_name"] != (ev["policy_name"] or ""):
+            return False
     return True
 
 

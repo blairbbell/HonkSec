@@ -157,7 +157,9 @@ class SuppressionRules(unittest.TestCase):
     def test_event_stays_hidden_while_another_rule_matches(self) -> None:
         self.ingest("e", dst_port=8443)
         first = self.create(src_ip=HOST)["id"]
-        second = self.create(kind="trap", dst_port=8443, policy_name="PROBE", note="also")["id"]
+        # The second rule names the event key exactly, as ingest requires. A partial
+        # policy_name ("PROBE") no longer counts; see test_suppression_matching.py.
+        second = self.create(kind="trap", dst_port=8443, policy_name="probe_seen", note="also")["id"]
         self.delete(first)
         self.assertEqual(self.noise("e"), (1, f"rule:{second} (also)"))
         self.delete(second)
