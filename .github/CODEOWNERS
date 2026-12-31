@@ -1,0 +1,3 @@
+# CODEOWNERS - every change to HonkSec needs approval from the repository owner.
+# Works with main branch protection (code owner review required).
+* @blairbbell
