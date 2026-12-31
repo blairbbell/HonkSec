@@ -340,7 +340,7 @@ The event stream has a strip above it with actionable and total events for 24 ho
 - **One-click filters:** Actionable, Honeypot, Cross-VLAN, Lateral Ports, Unknown Device, WAN Inbound, Port Sweep, and Suppressed. An event must match every filter that is on.
 - **Active filters:** every filter that is on is listed under the one-click filters. Click one to remove it, or **Clear all filters**. Sort and columns stay as they are.
 - **Compact:** one line per event, and smaller rows in the BirdBrain, FlockWatch, and PelicanBrief tables. The browser remembers the choice.
-- **Keyboard:** `/` search, `j` and `k` move, `Enter` opens or closes the event, `Esc` closes it, then clears the selection. While the drawer is open, `j` and `k` move through the events in it.
+- **Keyboard:** `/` search, `j` and `k` move, `[` and `]` change the page, `Enter` opens or closes the event, `Esc` closes it, then clears the selection. While the drawer is open, `j` and `k` move through the events in it. See [Keyboard and accessibility](#keyboard-and-accessibility) for the other views.
 - **Bookmarks:** the search, filters, view, sort, columns, and row density are kept in the address, so a reload or a saved link opens the same view.
 
 ### Sorting, columns, and saved views
@@ -351,6 +351,36 @@ The event stream has a strip above it with actionable and total events for 24 ho
 - **Where views are kept:** in the browser's local storage, not on the server. At most 50, with names up to 60 characters. If storage is blocked or full, views work until the page is closed, and a notice says so.
 - **Import and export of views:** a JSON file of up to 100 KB. It holds filters and display settings, never events, but a filter can contain an address or a search text, so check a file before sharing it. Unknown fields are ignored and listed. A view with an invalid value is skipped. Imported views never replace existing ones or the default.
 - **Export events:** downloads the first 1,000 matching events as CSV or JSON, in the event list's order, and says how many matched. In CSV, text that a spreadsheet would run as a formula gets a leading apostrophe.
+
+### Loading, errors, and auto-refresh
+
+Every panel says which state it is in: loading, no data yet, nothing matches the filters, error, or out of date. A failed request never looks like an empty list or an all-clear:
+
+- If a panel has never loaded, it says "Not loaded", with the reason and a **Retry** button above it. Retry repeats only that panel's request.
+- If a refresh fails, the panel keeps its last data, marked "Out of date" with the time it was loaded. If the filters changed in between, it says that too.
+- A request is given up after 30 seconds.
+- In the event drawer, related events load after the event itself and have their own Retry. A part that could not be read says so. Plugin details say when the module feeds behind them are out of date.
+- `GET /api/goosecage/status` and `GET /api/pelicancase/list` only answer admin IPs. From other addresses those two panels say that reading them is not allowed.
+
+**Auto-refresh** is at the top of the page: off (the default), every 30 seconds, every minute, or every 5 minutes, with a Pause button. The browser remembers the interval. It stops while the tab is hidden and refreshes only the view on screen. Filters, page, selection, keyboard focus, and an open drawer stay as they are. While you are using the event stream (a row is selected or open, a later page is shown, or its top is scrolled out of view), new rows are not inserted. A "New data available" notice appears instead.
+
+### Keyboard and accessibility
+
+| Key | Action |
+| --- | --- |
+| `1` `2` `3` `4` | Security Ops, PelicanBrief, BirdBrain, FlockWatch |
+| `/` | Search in Security Ops or BirdBrain |
+| `j` `k` | Next or previous event or incident |
+| `[` `]` | Previous or next page of the event stream |
+| `Enter` | Open or close the selected row |
+| `Esc` | Close the open drawer, the plugin details, or the views or columns panel, then clear the selection |
+| `?` | Show the list of shortcuts |
+
+Shortcuts are ignored while you type in a field. The help dialog has a setting that turns the single-key ones off in this browser; `Enter`, `Esc`, and `Tab` keep working.
+
+Drawers keep `Tab` inside while open, and closing one returns focus to where it was opened. Tooltips also appear on keyboard focus and on tap. A tap still does its normal job, so tapping a badge in a list opens the row; tap the badge in the drawer to read its explanation. Refresh results and errors are announced to screen readers, and an auto-refresh is only announced when something fails, recovers, or changes in the event stream. Animations are off when the system asks for reduced motion.
+
+For developers: load a panel with `loadPanel(key, fetchData, render)` and an entry in `GW_PANELS`, and show its states with `showState()` or `showEmpty()`.
 
 ### API
 
