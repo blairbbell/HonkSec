@@ -51,6 +51,7 @@ The first line that applies decides:
 | A deny rule matches | `DENY_VIOLATION` | HIGH; CRITICAL from a restricted VLAN to an admin port |
 | Protocol or port missing | `COULD_NOT_CHECK` | LOW |
 | An allow rule matches, or the default is allow | `ALLOWED` (counted only) | INFO |
+| The same, but the flow is missing from the frozen baseline | `ALLOWED_NEW` | LOW |
 | The likely reply to an allowed flow (see below) | `LIKELY_REPLY` (counted only) | INFO |
 | Anything else | `BLOCKED_BY_DEFAULT` | MEDIUM; HIGH from a restricted VLAN or to an admin port |
 
@@ -99,10 +100,36 @@ never report anything.
 | `vlans` | `name`, `id` (1 to 4094), `restricted` (guest, IoT and similar) and `cidrs` of each VLAN. |
 | `default_inter_vlan` | `deny` (the default) or `allow`, for flows between VLANs that match no rule. |
 | `rules` | `id`, `action` (`allow` or `deny`), `src_vlan`, `dst_vlan`, `protocol` (`tcp`, `udp`, `sctp`, `icmp`, `icmpv6` or `any`), and optionally `dst` (a CIDR inside the destination VLAN) and `ports`. Without `dst` or `ports` the rule covers all of them. |
-| `learning` | `{"enabled": false}`. |
+| `learning` | `{"enabled": true}` records a baseline, see below. Off by default. |
 
 Deny rules win over allow rules, whatever their order. A rule for an IPv4 address
 says nothing about the same server's IPv6 address, so write both.
+
+## Learning a baseline (optional)
+
+A baseline tells you when an **allowed** path is used for the first time.
+
+1. Set `learning.enabled` to `true` and run GooseFence for a while. Each run adds
+   the flows it saw between VLANs to `learned.json` in the data folder (5,000 at
+   most; the rest is counted) and writes `baseline.proposed.json`.
+2. Review the proposal and delete entries that you do not want. Every entry
+   shows its verdict. The next learning run rewrites this file, so turn learning
+   off first, or edit a copy and name it with `--proposal`.
+3. Freeze it: `goosefence.py freeze`. An existing baseline is only replaced with
+   `--replace`.
+4. Set `learning.enabled` back to `false`. An allowed flow that is not in the
+   baseline is now reported as `ALLOWED_NEW`. Findings that break the policy keep
+   their verdict and also say `deviates_from_baseline`.
+
+Learning never changes the policy, and **a learned flow is not an allowed flow**.
+A baseline cannot hide or soften a violation: a flow that a deny rule or the
+default forbids is reported the same way with and without it. Violations of
+explicit deny rules, likely replies and incomplete records are never learned.
+
+An entry consists of the source VLAN, the destination address, the protocol and
+the port. The source device is not part of it, because client addresses change.
+A second guest device that uses a known path is therefore not new. To stop using
+a baseline, delete `baseline.json` in the data folder.
 
 ## Use
 
@@ -134,7 +161,7 @@ degraded because NetFlow v9 and IPFIX gateways repeat their templates only every
 few minutes.
 
 Memory is bounded: 256 templates per exporter, `GOOSEFENCE_MAX_FLOWS` distinct
-flows, 1,000 listed findings and 500 GooseWatch events. Whatever goes beyond a
+flows, 5,000 baseline entries, 1,000 listed findings and 500 GooseWatch events. Whatever goes beyond a
 limit is counted.
 
 All settings are environment variables, see `config.example.env`.

@@ -20,6 +20,9 @@ Purpose:
   missing, slow or gives an unusable answer, the run says "couldn't check" and
   exits with status 3; no flow is ever reported as allowed without it.
 
+  Learning mode records observed flows and proposes a baseline. It never edits
+  the policy, and only the separate freeze command puts a baseline into effect.
+
   Nothing here sends network traffic. The optional GooseWatch file is only
   written to disk, for another process to submit.
 
@@ -30,7 +33,9 @@ Exit status: 0 = checked (read the report's status and findings), 2 = bad
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -43,7 +48,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -55,6 +60,8 @@ VERSION = "1.0.0"
 MAX_POLICY_BYTES = 1024 * 1024
 MAX_EXPORTERS, MAX_VLANS, MAX_CIDRS, MAX_RULES = 32, 256, 32, 1000
 MAX_MINUTES = 24 * 60
+MAX_BASELINE_FLOWS = 5000
+MAX_BASELINE_BYTES = 4 * 1024 * 1024
 MAX_FINDINGS = 1000  # listed in a report; the counts always cover everything
 MAX_EVENTS = 500     # written to the GooseWatch file
 
@@ -79,6 +86,7 @@ EXPLAIN = {  # verdict name -> what it means, for people
 }
 
 Network = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
+BaselineKey = tuple[str, str, str, int, Optional[int]]  # VLAN names, destination, protocol, port
 FlowKey = tuple[Optional[str], Optional[str], Optional[int], Optional[int], Optional[int]]
 
 
@@ -409,14 +417,135 @@ class FlowTable:
 
 
 # ---------------------------------------------------------------------------
+# Learning and the frozen baseline
+# ---------------------------------------------------------------------------
+class Baseline:
+    """A bounded set of known inter-VLAN flows, stored as a JSON file.
+
+    Three files use this format in the data folder:
+      learned.json            what learning mode has seen so far
+      baseline.proposed.json  a copy for the operator to review and edit
+      baseline.json           the frozen baseline, written only by the freeze command
+
+    The source is remembered as a VLAN and not as an address. Changing client
+    addresses, such as IPv6 privacy addresses, would otherwise look new every day."""
+
+    LEARNED, PROPOSED, FROZEN = "learned.json", "baseline.proposed.json", "baseline.json"
+
+    def __init__(self, max_flows: int = MAX_BASELINE_FLOWS) -> None:
+        """Start empty."""
+        self.max_flows = max_flows
+        self.flows: dict[BaselineKey, dict[str, Any]] = {}
+        self.dropped = 0
+
+    def add(self, key: BaselineKey, verdict: str, flow: dict[str, Any]) -> None:
+        """Record one observed flow. A full table drops new flows, which can only cause
+        more alerts after freezing, never fewer."""
+        entry = self.flows.get(key)
+        if entry is None:
+            if len(self.flows) >= self.max_flows:
+                self.dropped += 1
+                return
+            entry = self.flows[key] = {"records": 0, "first_ms": flow["first_ms"], "last_ms": flow["last_ms"]}
+        entry["verdict"] = verdict
+        entry["records"] += flow["records"]
+        entry["first_ms"] = min(entry["first_ms"], flow["first_ms"])
+        entry["last_ms"] = max(entry["last_ms"], flow["last_ms"])
+
+    def to_json(self, kind: str) -> dict[str, Any]:
+        """The file content; kind says which of the three files it is."""
+        flows = [
+            {"src_vlan": src, "dst_vlan": dst, "dst": ip, "protocol": protocol_name(proto), "port": port, **entry}
+            for (src, dst, ip, proto, port), entry in self.flows.items()
+        ]
+        flows.sort(key=lambda f: (f["src_vlan"], f["dst_vlan"], f["dst"], f["protocol"], f["port"] or 0))
+        return {"version": 1, "kind": kind, "dropped": self.dropped, "flows": flows}
+
+    @classmethod
+    def load(cls, path: Path, kinds: Collection[str], max_flows: int = MAX_BASELINE_FLOWS) -> Baseline:
+        """Read a file strictly: a damaged baseline is an error and not an empty one. The
+        kind is checked so that a proposal copied over baseline.json is not taken for a
+        frozen baseline."""
+        what = path.name
+        raw = _fields(read_json(path, what, MAX_BASELINE_BYTES), what, "version kind dropped flows")
+        _number(raw["version"], f"{what}: version", 1, 1)
+        _choice(raw["kind"], f"{what}: kind", kinds)
+        baseline = cls(max_flows)
+        baseline.dropped = _number(raw["dropped"], f"{what}: dropped", 0, 2**53)
+        for i, item in enumerate(_list(raw["flows"], f"{what}: flows", max_flows, low=0)):
+            where = f"{what}: flows[{i}]"
+            _fields(item, where, "src_vlan dst_vlan dst protocol port", "verdict records first_ms last_ms")
+            try:
+                if not isinstance(item["dst"], str):
+                    raise ValueError
+                dst = netflow.canonical_ip(item["dst"])
+            except ValueError:
+                raise GooseFenceError(f"{where}.dst must be an IP address") from None
+            text = item["protocol"]
+            if not isinstance(text, str) or not (text in PROTOCOLS or re.fullmatch(r"[0-9]{1,3}", text)):
+                raise GooseFenceError(f"{where}.protocol is not known")
+            proto = _number(PROTOCOLS.get(text) or int(text), f"{where}.protocol", 0, 255)
+            port = item["port"]
+            if port is not None or proto in netflow.PORT_PROTOCOLS:
+                _number(port, f"{where}.port", 1, 65535)
+            key = (_name(item["src_vlan"], f"{where}.src_vlan"), _name(item["dst_vlan"], f"{where}.dst_vlan"),
+                   dst, proto, port)
+            if key in baseline.flows:
+                raise GooseFenceError(f"{where} appears twice")
+            baseline.flows[key] = {
+                "verdict": _choice(item.get("verdict", "ALLOWED"), f"{where}.verdict", VERDICTS),
+                **{name: _number(item.get(name, 0), f"{where}.{name}", 0, 2**63)
+                   for name in ("records", "first_ms", "last_ms")},
+            }
+        return baseline
+
+
+@contextlib.contextmanager
+def data_lock(data_dir: Path) -> Iterator[None]:
+    """Keep two runs from updating the files in the data folder at the same time."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with (data_dir / "goosefence.lock").open("w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def load_learned(data_dir: Path) -> Baseline:
+    """What learning mode has recorded so far; empty before the first run."""
+    path = data_dir / Baseline.LEARNED
+    return Baseline.load(path, ("learned",)) if path.exists() else Baseline()
+
+
+def load_frozen(data_dir: Path) -> Optional[Baseline]:
+    """The frozen baseline, or None if the operator has not frozen one."""
+    path = data_dir / Baseline.FROZEN
+    return Baseline.load(path, ("frozen",)) if path.exists() else None
+
+
+def freeze(proposal: Path, data_dir: Path, policy: Policy, replace: bool) -> int:
+    """Put a reviewed proposal into effect and return its number of flows."""
+    with data_lock(data_dir):
+        target = data_dir / Baseline.FROZEN
+        if target.exists() and not replace:
+            raise GooseFenceError("a frozen baseline exists; use --replace to replace it")
+        baseline = Baseline.load(proposal, ("proposed",))
+        unknown = {name for key in baseline.flows for name in key[:2]} - set(policy.vlans)
+        if unknown:
+            raise GooseFenceError(f"the proposal names VLANs that the policy lacks: {', '.join(sorted(unknown))}")
+        write_json(target, baseline.to_json("frozen"))
+    return len(baseline.flows)
+
+
+# ---------------------------------------------------------------------------
 # From flows to flags, and to the verified core
 # ---------------------------------------------------------------------------
 class Matcher:
     """Turns flows into the 0/1 flags of goosefence-audit. Mechanical comparisons only."""
 
-    def __init__(self, policy: Policy, flows: dict[FlowKey, dict[str, Any]], sensitive_ports: frozenset[int]) -> None:
+    def __init__(self, policy: Policy, flows: dict[FlowKey, dict[str, Any]], sensitive_ports: frozenset[int],
+                 frozen: Optional[Baseline] = None) -> None:
         """flows is the whole run, so that a flow's mirror image can be found."""
         self.policy = policy
+        self.frozen = frozen
         self.flows = flows
         self.sensitive_ports = sensitive_ports
         self._vlans: dict[str, Optional[Vlan]] = {}
@@ -441,6 +570,14 @@ class Matcher:
         return [r.id for r in self._rules.get((action, a.name, b.name), ())
                 if r.matches(dst, proto, dport)]  # type: ignore[arg-type]
 
+    def baseline_key(self, key: FlowKey) -> Optional[BaselineKey]:
+        """How a baseline names this flow; None if it is incomplete or not between VLANs."""
+        src, dst, proto, _sport, dport = key
+        a, b = self.vlan(src), self.vlan(dst)
+        if a is None or b is None or a is b or proto is None or (proto in netflow.PORT_PROTOCOLS and dport is None):
+            return None
+        return a.name, b.name, dst, proto, dport  # type: ignore[return-value]
+
     def flags(self, key: FlowKey) -> dict[str, bool]:
         """All flags of one flow, by name."""
         src, dst, proto, sport, dport = key
@@ -461,8 +598,8 @@ class Matcher:
             "sensitive_port": dport in self.sensitive_ports,
             "unprivileged_port": dport is not None and dport >= 1024,
             "learning": self.policy.learning,
-            "baseline_frozen": False,
-            "in_baseline": False,
+            "baseline_frozen": self.frozen is not None,
+            "in_baseline": self.frozen is not None and self.baseline_key(key) in self.frozen.flows,
         }
 
 
@@ -563,7 +700,8 @@ def _event(finding: dict[str, Any]) -> dict[str, Any]:
         "ts_ms": finding["last_ms"],
         "kind": "vlan_policy",
         "event_key": f"GOOSEFENCE_{finding['verdict']}",
-        "title": f"VLAN rule check: {finding['src_vlan'] or 'unknown'} to {finding['dst_vlan'] or 'unknown'}, {service}",
+        "title": f"VLAN rule check: {finding['src_vlan'] or 'unknown'} to {finding['dst_vlan'] or 'unknown'},"
+                 f" {service}",
         "message": f"{source} to {target}, {service}, {finding['records']} flow record(s)."
                    f" {finding['meaning']}{rules} Alert only, nothing was blocked.",
         "src_ip": finding["src"] or "", "src_vlan": finding["src_vlan_id"] or 0,
@@ -581,6 +719,8 @@ def _event(finding: dict[str, Any]) -> dict[str, Any]:
 def ingest_payload(report: dict[str, Any]) -> dict[str, Any]:
     """The report as a POST /api/ingest body ("GooseWatch Commander Plugin Contract")."""
     metadata = {k: report[k] for k in ("mode", "window", "exports", "flows", "verdicts", "findings_total")}
+    metadata["learning"] = report["learning"]["enabled"]
+    metadata["baseline_frozen"] = report["learning"]["baseline_frozen"]
     metadata["events_omitted"] = max(0, report["findings_total"] - MAX_EVENTS)
     metadata["run_summary"] = {
         "status": report["status"], "engine": "rattle", "rows_processed": report["flows"]["distinct"],
@@ -608,6 +748,9 @@ class Run:
         self.table = FlowTable(settings.max_flows)
         self.source_stats: dict[str, int] = {}
         self.capture: Optional[netflow.CaptureWriter] = None
+        self.frozen = load_frozen(settings.data_dir)
+        if policy.learning:
+            load_learned(settings.data_dir)  # find a damaged file now, not after hours of listening
         self.interrupted = False
 
     def collect(self, datagrams: Iterable[tuple[int, str, bytes]]) -> None:
@@ -645,10 +788,27 @@ class Run:
                 out.append(f"{count} {text}")
         return out
 
+    def learn(self, matcher: Matcher, keys: list[FlowKey], answers: list[dict[str, Any]]) -> dict[str, Any]:
+        """Add the flows that the core released for learning, and write a new proposal.
+        The policy and the frozen baseline are not touched."""
+        data_dir = self.settings.data_dir
+        with data_lock(data_dir):
+            learned = load_learned(data_dir)
+            before = len(learned.flows), learned.dropped
+            for key, answer in zip(keys, answers):
+                name = matcher.baseline_key(key)
+                if answer["learn"] and name is not None:
+                    learned.add(name, answer["verdict_name"], matcher.flows[key])
+            write_json(data_dir / Baseline.LEARNED, learned.to_json("learned"))
+            write_json(data_dir / Baseline.PROPOSED, learned.to_json("proposed"))
+        return {"known_flows": len(learned.flows), "new_flows": len(learned.flows) - before[0],
+                "dropped": learned.dropped - before[1]}
+
     def report(self) -> tuple[dict[str, Any], int]:
         """Have the verified core judge the flows and build the report and exit status."""
         keys = list(self.table.flows)
-        matcher = Matcher(self.policy, self.table.flows, self.settings.sensitive_ports)
+        matcher = Matcher(self.policy, self.table.flows, self.settings.sensitive_ports, self.frozen)
+        learning = {"enabled": self.policy.learning, "baseline_frozen": self.frozen is not None}
         problems, status = self.problems(), 0
         findings: list[dict[str, Any]] = []
         verdicts = dict.fromkeys(VERDICTS, 0)
@@ -658,6 +818,10 @@ class Run:
             verdicts.update(Counter(a["verdict_name"] for a in answers))
             if verdicts["COULD_NOT_CHECK"]:
                 problems.append(f"{verdicts['COULD_NOT_CHECK']} flow(s) lack a field and could not be checked")
+            if self.policy.learning:
+                learning.update(self.learn(matcher, keys, answers))
+                if learning["dropped"]:
+                    problems.append(f"{learning['dropped']} new flow(s) were not learned because the state is full")
         except ScorerError as exc:
             # Say so for every flow. Guessing here could report a violation as allowed.
             problems.insert(0, f"couldn't check any flow: {exc}")
@@ -677,9 +841,11 @@ class Run:
             "flows": {"distinct": len(keys), "records": sum(f["records"] for f in self.table.flows.values()),
                       "dropped_records": self.table.dropped_records},
             "verdicts": verdicts,
+            "learning": learning,
             "findings_total": len(findings),
             "findings": findings[:MAX_FINDINGS],
-            "note": "Only traffic that the gateway exports is seen. No violation does not prove that a path is blocked.",
+            "note": "Only traffic that the gateway exports is seen."
+                    " No violation does not prove that a path is blocked.",
         }
         if self.capture:
             report["capture"] = self.capture.stats
@@ -699,7 +865,8 @@ def _minutes(text: str) -> float:
 
 def build_parser() -> argparse.ArgumentParser:
     """Define the commands."""
-    parser = argparse.ArgumentParser(prog="goosefence.py", description="Passive, alert-only check of rules between VLANs")
+    parser = argparse.ArgumentParser(prog="goosefence.py",
+                                     description="Passive, alert-only check of rules between VLANs")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check-policy", help="check the policy and settings, then stop")
     listen = commands.add_parser("listen", help="receive flow exports for a limited time and check them")
@@ -707,6 +874,10 @@ def build_parser() -> argparse.ArgumentParser:
     listen.add_argument("--capture", metavar="FILE", help="also save the exports to a new file for a later replay")
     replay = commands.add_parser("replay", help="check the exports in a capture file")
     replay.add_argument("file")
+    freeze_command = commands.add_parser("freeze", help="put a reviewed baseline proposal into effect")
+    freeze_command.add_argument("--proposal", metavar="FILE",
+                                help=f"the reviewed file (default: {Baseline.PROPOSED} in the data folder)")
+    freeze_command.add_argument("--replace", action="store_true", help="replace an existing frozen baseline")
     for command in (listen, replay):
         command.add_argument("--report", metavar="FILE", help="write the report here instead of to standard output")
         command.add_argument("--ingest-file", metavar="FILE",
@@ -751,10 +922,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         settings = load_settings()
         policy = load_policy(settings.policy)
-        if policy.learning:
-            raise GooseFenceError("learning mode is not available yet")
         if args.command == "check-policy":
             print(f"goosefence: the policy is valid: {len(policy.vlans)} VLAN(s), {len(policy.rules)} rule(s)")
+            return 0
+        if args.command == "freeze":
+            proposal = Path(args.proposal) if args.proposal else settings.data_dir / Baseline.PROPOSED
+            count = freeze(proposal, settings.data_dir, policy, args.replace)
+            print(f"goosefence: froze a baseline with {count} flow(s)")
             return 0
         return run_check(args, policy, settings)
     except (GooseFenceError, netflow.CaptureError) as exc:
