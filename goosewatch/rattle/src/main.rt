@@ -7,10 +7,10 @@
 //!   Command-line interface wrapping the formally verified #![total] Rattle
 //!   core (honeypot_audit_core). Reads tab-separated security event records
 //!   from stdin or --input PATH, classifies every record via the proved core
-//!   functions, and emits tab-separated risk verdicts on stdout. Three further
+//!   functions, and emits tab-separated risk verdicts on stdout. Four further
 //!   modes explain stored verdicts (--explain), score groups of related events
-//!   (--rollup), and say how plugins are doing (--health). Every mode reads a
-//!   whole batch in one run.
+//!   (--rollup), name the direction of activity (--trend), and say how plugins
+//!   are doing (--health). Every mode reads a whole batch in one run.
 //!
 //! --classify input (10 columns per line; blank lines and # comments skipped):
 //!   event_id\tkind\tsrc_vlan\tdst_vlan\tdst_port\twan_inbound\tunknown_device\tport_sweep\tips_high_sev\tknown_noise
@@ -30,6 +30,13 @@
 //! --rollup output (6 columns per line):
 //!   group_id\tincident_priority\tpriority_label\tpattern_code\tpattern\tneeds_attention
 //!
+//! --trend input (4 columns per line; the counts are for the last 24 hours, the
+//! 24 hours before that, and everything earlier):
+//!   id\trecent\tprevious\tolder
+//!
+//! --trend output (3 columns per line):
+//!   id\ttrend_code\ttrend
+//!
 //! --health input (8 columns per line; times are milliseconds):
 //!   plugin_id\theartbeat_seen\theartbeat_age\theartbeat_ahead\trun_result\trun_age\trun_ahead\tallowed_age
 //!   run_result: 0 none, 1 ok, 2 degraded, 3 error, 4 the store could not be read
@@ -37,7 +44,7 @@
 //! --health output (7 columns per line):
 //!   plugin_id\theartbeat_code\theartbeat_freshness\trun_code\trun_freshness\thealth_code\thealth
 //!
-//! In --explain, --rollup and --health, counts and times above the u32 limit are
+//! In every mode but --classify, counts and times above the u32 limit are
 //! capped to it, so a very large group is still scored.
 //!
 //! Safety & Security Model:
@@ -52,7 +59,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::process;
 
-const VERSION: &str = "1.2.0";
+const VERSION: &str = "1.3.0";
 
 /// What to do with the input rows.
 #[derive(Clone, Copy, PartialEq)]
@@ -60,6 +67,7 @@ enum Mode {
     Classify,
     Explain,
     Rollup,
+    Trend,
     Health,
 }
 
@@ -105,6 +113,7 @@ fn print_usage() {
     println!("  honeypot-audit --classify [--input PATH] [--summary]");
     println!("  honeypot-audit --explain  [--input PATH] [--summary]");
     println!("  honeypot-audit --rollup   [--input PATH] [--summary]");
+    println!("  honeypot-audit --trend    [--input PATH] [--summary]");
     println!("  honeypot-audit --health   [--input PATH] [--summary]");
     println!("  honeypot-audit --help | --version");
     println!();
@@ -112,6 +121,7 @@ fn print_usage() {
     println!("  --classify        Read 10-column event TSV (stdin or --input) and emit 6-column verdict TSV");
     println!("  --explain         Read 9-column stored-verdict TSV and emit 10-column reason and action TSV");
     println!("  --rollup          Read 10-column event-group TSV and emit 6-column incident TSV");
+    println!("  --trend           Read 4-column activity-count TSV and emit 3-column trend TSV");
     println!("  --health          Read 8-column plugin-report TSV and emit 7-column plugin health TSV");
     println!("  --input PATH      Read event TSV from PATH instead of stdin");
     println!("  --summary         Print aggregate counts to stderr when done");
@@ -122,7 +132,7 @@ fn print_usage() {
 /// Records the chosen mode, refusing two different ones.
 fn choose_mode(current: Option<Mode>, wanted: Mode) -> Result<Option<Mode>, String> {
     match current {
-        Some(m) if m != wanted => Err("choose only one of --classify, --explain, --rollup, --health".to_string()),
+        Some(m) if m != wanted => Err("choose only one of --classify, --explain, --rollup, --trend, --health".to_string()),
         _ => Ok(Some(wanted)),
     }
 }
@@ -152,6 +162,9 @@ fn parse_args() -> Result<Config, String> {
             }
             "--rollup" => {
                 mode = choose_mode(mode, Mode::Rollup)?;
+            }
+            "--trend" => {
+                mode = choose_mode(mode, Mode::Trend)?;
             }
             "--health" => {
                 mode = choose_mode(mode, Mode::Health)?;
@@ -525,6 +538,32 @@ fn rollup_row(cols: &[&str]) -> Option<String> {
     ))
 }
 
+/// Name of a verified trend (0..=4).
+fn trend_name(code: u8) -> &'static str {
+    match code {
+        honeypot_audit_core::TREND_QUIET => "quiet",
+        honeypot_audit_core::TREND_NEW => "new",
+        honeypot_audit_core::TREND_RISING => "rising",
+        honeypot_audit_core::TREND_FALLING => "falling",
+        honeypot_audit_core::TREND_STEADY => "steady",
+        _ => "unknown",
+    }
+}
+
+/// Names the direction of one kind of activity. Returns None if the row is malformed.
+fn trend_row(cols: &[&str]) -> Option<String> {
+    if cols.len() < 4 {
+        return None;
+    }
+    let recent = parse_count(cols[1])?;
+    let previous = parse_count(cols[2])?;
+    let older = parse_count(cols[3])?;
+
+    // Invoke the formally verified #![total] Rattle core function.
+    let trend = honeypot_audit_core::activity_trend(recent, previous, older);
+    Some(format!("{}\t{}\t{}", cols[0].trim(), trend, trend_name(trend)))
+}
+
 /// Name of a verified freshness code (0..=3).
 fn freshness_name(code: u8) -> &'static str {
     match code {
@@ -582,7 +621,7 @@ fn health_row(cols: &[&str]) -> Option<String> {
     ))
 }
 
-/// Runs --explain, --rollup or --health over every line. Malformed rows are
+/// Runs every mode but --classify over every line. Malformed rows are
 /// counted and skipped with a warning, like in --classify.
 fn process_rows<R: BufRead, W: Write>(
     mode: Mode,
@@ -599,6 +638,8 @@ fn process_rows<R: BufRead, W: Write>(
         let cols: Vec<&str> = line.split('\t').collect();
         let row = if mode == Mode::Explain {
             explain_row(&cols)
+        } else if mode == Mode::Trend {
+            trend_row(&cols)
         } else if mode == Mode::Health {
             health_row(&cols)
         } else {

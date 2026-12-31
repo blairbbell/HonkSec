@@ -4,10 +4,10 @@
 File: test_goosewatch_explain.py
 Project: HonkSec / GooseWatch web tests
 Purpose:
-  The explain, rollup and plugin health wrapper, web/goosewatch_explain.py:
+  The explain, rollup, trend and plugin health wrapper, web/goosewatch_explain.py:
     - the Python fallback gives the same answers as the verified scorer for
-      every kind, flags mask, risk level and port, and every rollup and health
-      branch;
+      every kind, flags mask, risk level and port, and every rollup, trend and
+      health branch;
     - a batch starts one scorer process, and an empty batch starts none;
     - a missing, old, slow or misbehaving scorer leads to the fallback;
     - bad rows are skipped without failing the batch.
@@ -50,10 +50,11 @@ spec.loader.exec_module(ge)
 
 SCORER = shutil.which(os.environ.get("GOOSEWATCH_RATTLE_BIN") or "") or ""
 
-# SHA-256 of the compiled scorer's output for explain_grid() and rollup_grid().
+# SHA-256 of the compiled scorer's output for explain_grid(), rollup_grid() and trend_grid().
 RECORDED = {
     "--explain": "73108ba8c024d67aec96a184150b88191f1a7c85b6b3f9951bd78207bd0af494",
     "--rollup": "17cf831ecd555ce8695d0a27e15ac58ed0e0e702ca8d59da53b553f015d1cdcd",
+    "--trend": "0e396caed1e59ef272a50b80f44b9a3ce9e1d81f768701bfe59feae0474fb2bb",
     "--health": "03c130042cd0ef95f4afd14dad1a92e47defa7aabb452043ebf54ae50324c5e9",
 }
 
@@ -61,6 +62,7 @@ EXPLAIN_COLUMNS = ("kind", "src_vlan", "dst_vlan", "dst_port", "flags_mask", "ri
                    "repeat_count_24h", "distinct_ports_24h")
 ROLLUP_COLUMNS = ("hit_count", "distinct_ports", "distinct_targets", "max_risk_code", "any_cross_vlan",
                   "any_lateral_port", "any_unknown_device", "span_minutes", "any_wan_inbound")
+TREND_COLUMNS = ("recent", "previous", "older")
 
 EVENT = {"event_id": "e1", "kind": "honeypot", "src_vlan": 2, "dst_vlan": 3, "dst_port": 22,
          "flags_mask": 1 + 2 + 4 + 16, "risk_code": 4, "repeat_count_24h": 12, "distinct_ports_24h": 1}
@@ -91,6 +93,13 @@ def rollup_grid() -> list[dict]:
     return [dict(zip(ROLLUP_COLUMNS, row)) for row in rows]
 
 
+def trend_grid() -> list[dict]:
+    """Every small pair of counts, with and without older events, and the count limit."""
+    big = 2**32 - 1
+    counts = (*range(12), big // 2, big - 1, big)
+    return [dict(zip(TREND_COLUMNS, row)) for row in itertools.product(counts, counts, (0, 1, big))]
+
+
 def health_grid() -> list[dict]:
     """Every run result, with both times never, on each side of the limit, and on each side of the clock slack."""
     limit = 900_000
@@ -115,6 +124,8 @@ def as_tsv(mode: str, results: list[dict]) -> str:
             cols = [i, r["service_code"], r["service_category"], r["primary_reason_code"], r["primary_reason"],
                     r["contributing_mask"], ",".join(r["contributing_reasons"]) or "none", r["action_code"],
                     r["suggested_action"], r["verdict_consistent"]]
+        elif mode == "--trend":
+            cols = [i, r["trend_code"], r["trend"]]
         elif mode == "--health":
             code = {name: number for number, name in ge.FRESHNESS.items()}
             cols = [i, code[r["heartbeat"]], r["heartbeat"], code[r["run"]], r["run"], r["health_code"], r["health"]]
@@ -132,6 +143,7 @@ def run_scorer(mode: str, text: str) -> subprocess.CompletedProcess:
 MODES = [
     ("--explain", ge.explain_events, explain_grid, EXPLAIN_COLUMNS),
     ("--rollup", ge.rollup_groups, rollup_grid, ROLLUP_COLUMNS),
+    ("--trend", ge.trend_counts, trend_grid, TREND_COLUMNS),
     ("--health", ge.plugin_states, health_grid, HEALTH_COLUMNS),
 ]
 
@@ -187,7 +199,7 @@ class Parity(unittest.TestCase):
         source = (ROOT / "goosewatch" / "rattle" / "src" / "main.rt").read_text(encoding="utf-8")
         core = (ROOT / "goosewatch" / "rattle" / "core" / "src" / "lib.rt").read_text(encoding="utf-8")
         for prefix, names in (("SERVICE", ge.SERVICES), ("REASON", ge.REASONS),
-                              ("ACTION", ge.ACTIONS), ("PATTERN", ge.PATTERNS)):
+                              ("ACTION", ge.ACTIONS), ("PATTERN", ge.PATTERNS), ("TREND", ge.TRENDS)):
             for code, name in names.items():
                 constant = f"{prefix}_{'NONE' if name == 'no_action' else name.upper()}"
                 self.assertIn(f"pub const {constant}: u8 = {code};", core)
@@ -238,6 +250,15 @@ class Meaning(unittest.TestCase):
             "pattern": "port_sweep", "needs_attention": 1})
         self.assertEqual(self.rollup(any_wan_inbound=1)["pattern"], "wan_scanner_burst")
         self.assertEqual(self.rollup(any_wan_inbound=1)["incident_priority"], 2)
+
+    def test_trend(self) -> None:
+        cases = [((0, 0, 9), "quiet"), ((1, 0, 0), "new"), ((50, 0, 0), "new"), ((1, 0, 9), "steady"),
+                 ((4, 0, 9), "rising"), ((4, 2, 0), "rising"), ((3, 1, 0), "steady"), ((5, 3, 0), "steady"),
+                 ((2, 4, 0), "falling"), ((0, 4, 0), "falling"), ((0, 3, 0), "steady"), ((3, 4, 0), "steady")]
+        items = [dict(zip(TREND_COLUMNS, counts), id=i) for i, (counts, _) in enumerate(cases)]
+        results = ge.trend_counts(items, binary="").results
+        self.assertEqual([r["trend"] for r in results], [trend for _, trend in cases])
+        self.assertEqual([r["id"] for r in results], list(range(len(cases))))
 
     def test_plugin_health_never_hides_a_problem(self) -> None:
         rows = health_grid()
@@ -300,6 +321,7 @@ class Scorer(unittest.TestCase):
             "    i, *row = map(int, line.split('\\t'))\n    row = tuple(row)\n"
             "    if sys.argv[1] == '--explain':\n        s, p, m, a, c = g._explain_python(row)\n"
             "        out = (i, s, g.SERVICES[s], p, g.REASONS[p], m, g._reasons_csv(m), a, g.ACTIONS[a], c)\n"
+            "    elif sys.argv[1] == '--trend':\n        t, = g._trend_python(row)\n        out = (i, t, g.TRENDS[t])\n"
             "    else:\n        r, p, n = g._rollup_python(row)\n"
             "        out = (i, r, g.PRIORITIES[r], p, g.PATTERNS[p], n)\n    print(*out, sep='\\t')")
 
@@ -316,6 +338,8 @@ class Scorer(unittest.TestCase):
         self.assertEqual(self.starts(), ["--explain"])
         self.assertEqual(ge.rollup_groups([GROUP] * 500, binary=binary).engine, "rattle")
         self.assertEqual(self.starts(), ["--explain", "--rollup"])
+        self.assertEqual(ge.trend_counts([{"recent": 1}] * 500, binary=binary).engine, "rattle")
+        self.assertEqual(self.starts(), ["--explain", "--rollup", "--trend"])
 
     def test_nothing_to_do_starts_nothing(self) -> None:
         binary = self.working()

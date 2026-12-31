@@ -31,8 +31,9 @@ UniFi's built-in security log is hard to search, and its retention is short (sys
 | `rattle/` | Rattle + AnTT | Formally verified `honeypot-audit` classifier CLI. Reads 10-column event TSV, writes 6-column verdict TSV. Also explains stored verdicts, scores groups of events and rates the health of plugins. |
 | `collector/goosewatch-collector.py` | Python 3.9+ (stdlib only) | Polls UniFi, enriches, detects sweeps, applies noise logic, classifies via Rattle, archives to SQLite + FTS5. |
 | `web/goosewatch_plain_english.py` | Python 3.9+ (stdlib only) | Wording for the explanations the web UI shows. |
+| `web/goosewatch_context.py` | Python 3.9+ (stdlib only) | Finds related events of all tools, repeats, cached facts, and GooseChain links for one event. Optional. |
 | `web/goosewatch-web.py` | Python 3.9+ (stdlib only) | Serves the SPA and JSON API; manages suppression rules and re-scores affected events via Rattle. |
-| `web/goosewatch_explain.py` | Python 3.9+ (stdlib only) | Runs the scorer's explain and rollup modes one batch at a time, with a Python fallback when the scorer is missing. |
+| `web/goosewatch_explain.py` | Python 3.9+ (stdlib only) | Runs the scorer's explain, rollup, trend and health modes one batch at a time, with a Python fallback when the scorer is missing. |
 | `web/goosewatch_plugin_health.py` | Python 3.9+ (stdlib only) | Works out the health of each plugin from its own reports and the local health database, and the wording for it. Optional. |
 
 ### Event kinds
@@ -60,6 +61,7 @@ UniFi's built-in security log is hard to search, and its retention is short (sys
 | `primary_reason(...)` | `result <= 13`. A HIGH or CRITICAL event always gets a honeypot, severe IPS, sweep or cross-VLAN lateral reason, or `unexplained_verdict`. "Routine" and "known noise" are only given for INFO and LOW. |
 | `contributing_mask(...)` | Fits in 12 bits, lists only reasons that apply, and never repeats the primary one. |
 | `suggested_action(...)` | `result <= 7`. `urgent_containment` is given **iff** risk is CRITICAL, and MEDIUM or higher never gets "no action" or "ignore". |
+| `activity_trend(...)` | Result equals `specs.trend`, `result <= 4`, and "new" is only given when nothing older is stored. |
 | `incident_pattern(...)` | Result equals `specs.pattern`, and `result <= 5`. |
 | `incident_priority(...)` | `result <= 4`, never below the group's highest risk, at most one step above it, and never raised for INFO or LOW groups. |
 
@@ -130,6 +132,15 @@ Patterns: `0` single_hit, `1` repeated_probe, `2` port_sweep (5 or more ports), 
 printf 'e1\thoneypot\t2\t3\t22\t23\t4\t12\t1\n' | honeypot-audit --explain
 printf 'g1\t9\t6\t1\t2\t0\t0\t0\t5\t0\n' | honeypot-audit --rollup
 ```
+
+`honeypot-audit --trend` compares one kind of activity in the last 24 hours (`recent`) with the 24 hours before (`previous`) and everything earlier (`older`).
+
+```
+input:   id  recent  previous  older
+output:  id  trend_code  trend
+```
+
+Trends, first match wins: `0` quiet (none in 48 hours), `1` new (nothing before the last 24 hours), `2` rising (4 or more, and at least twice as many as before), `3` falling (there were 4 or more, and at most half are left), `4` steady (anything else, so small counts are never called a trend).
 
 `honeypot-audit --health` rates plugins. It decides whether a report is on time, and which state follows from that and the result of the latest run.
 
@@ -276,6 +287,23 @@ The reasons, service category, and suggested action come from `honeypot-audit --
 
 Install `goosewatch_explain.py` and `goosewatch_plain_english.py` in the same folder as `goosewatch-web.py`. Without them the dashboard still works, and shows the raw fields. Plugin explanations and payload checks also need the [`honksec_common`](../honksec_common/README.md#using-it) folder.
 
+### Context from other tools
+
+Below the event's own details, the drawer shows how it relates to what every tool has stored:
+
+- **How often this happens:** the same type of event from the same tool and source: first and last time, the last 24 hours against the 24 hours before, and whether it is new, rising, steady or falling. Tools that update one entry in place, such as GooseChain and the group status of GooseDown, have no such history.
+- **What is already known:** identity, exposure, known flaws and reputation of the source and the target, with the time each was recorded. These are cached answers of GooseEggs, GooseSupply, GooseEdge, Greenbone and GooseIntel; opening an event looks nothing up. "Unknown" means that nothing is stored, not that it is safe.
+- **Part of:** the GooseChain incidents that list this event, or the events that a GooseChain incident lists, and a button for its burst in the event stream. GooseChain stores at most 10 event IDs per incident, so the drawer says when a list may be incomplete and offers an approximate filter.
+- **Around the same time:** up to 20 events of all tools within 24 hours before and after that share the source, the target, the container, or the VPN group that GooseDown watches, each with the reason. Click one to open it. Inbound internet sources are matched by IP, never by the gateway's MAC. An event without any address or container is not related to anything.
+
+Counts cover the events in the live database, so they leave out what was archived and pruned.
+
+**Copy link** gives an address that opens one event. While the drawer is open the address bar holds the same link (`event=`), together with the filters and the current view. Alerts in Needs Attention, the timeline of the entity view, and GooseChain incidents in an archived PelicanBrief open the same drawer. Briefs do not store event IDs, so their incidents are matched by title and entity. When the original is gone, the row says so and offers a filter labelled as approximate.
+
+Under **Columns**, both tables have an optional **Trend, 7 Days** column. It shows the last 7 days as a line, the count, and the direction. For an event it counts the same type of event from the same tool and source; for an incident, every event of the source, whatever the filters.
+
+To use this, install `goosewatch_context.py` in the same folder as `goosewatch-web.py`. The facts also need the [`honksec_common`](../honksec_common/README.md) folder, either in the repository's root or copied next to `goosewatch-web.py`. Without them the dashboard still works; the drawer says what is missing. A scorer without `--trend` is fine too: trends then come from the Python fallback.
+
 ### Plugin health and settings
 
 Each feed card shows one of five states, and **Details** opens a panel with the last heartbeat, the last successful run, the run's duration, rows and scoring engine, the latest error with secrets removed, 7 days of activity, and what to do next. Clicking the rest of the card works as before.
@@ -331,12 +359,14 @@ The event stream has a strip above it with actionable and total events for 24 ho
 | `GET /api/summary` | KPI counts, sync status, scanner/CrowdSec state, VLAN list |
 | `GET /api/feeds` | Plugins with `status` (`ONLINE` or `STALE`, as before) and, new, `health_state`, `health_reason`, `health_next_step`, `health_source`, `last_run`, `declared_interval_sec`, `allowed_age_sec`, `plugin_settings` and `activity_7d` (28 counts of 6 hours). `health_db` says whether the local health database could be read |
 | `GET /api/telemetry` | Numbers for the strip above the event stream (`source_tool`) |
-| `GET /api/events` | Search and filter (`q`, `kind`, `risk`, `vlan`, `port`, `range`, `hide_noise`, `crowdsec_only`, `only`, `rollup`, `limit`, `offset`). `only` is a comma-separated list of `actionable`, `honeypot`, `cross_vlan`, `lateral_port`, `unknown_device`, `wan_inbound`, `port_sweep`, and `suppressed`; an event must match all of them. `src` (MAC or IP), `dst` (IP), and `dst_vlan` match exactly. `explain=1` adds an `explain` object with the plain-English text to each event (`null` for plugin events). `rollup=1` folds alerts into the GooseChain incident that lists them, if that incident matches the same filters and is at least as severe; `folded_count` says how many. `sort` is `time`, `risk`, `tool`, `source`, `target`, or `port`, and `dir` is `asc` or `desc` (the default); any other value gives HTTP 400. Without them the newest events come first. Each event also has `ingested_local` |
+| `GET /api/events` | Search and filter (`q`, `kind`, `risk`, `vlan`, `port`, `range`, `hide_noise`, `crowdsec_only`, `only`, `rollup`, `limit`, `offset`). `only` is a comma-separated list of `actionable`, `honeypot`, `cross_vlan`, `lateral_port`, `unknown_device`, `wan_inbound`, `port_sweep`, and `suppressed`; an event must match all of them. `src` (MAC or IP), `dst` (IP), and `dst_vlan` match exactly. `explain=1` adds an `explain` object with the plain-English text to each event (`null` for plugin events). `rollup=1` folds alerts into the GooseChain incident that lists them, if that incident matches the same filters and is at least as severe; `folded_count` says how many. `sort` is `time`, `risk`, `tool`, `source`, `target`, or `port`, and `dir` is `asc` or `desc` (the default); any other value gives HTTP 400. Without them the newest events come first. Each event also has `ingested_local`. `trend=1` adds a `trend` object to each event: `days` (7 daily counts, oldest first), `hits_7d`, `direction`, and `in_place`; it is `null` for events without a source |
 | `GET /api/events/export` | The first 1,000 matching events as a download. Takes the filters, `rollup`, `sort`, and `dir` of `/api/events`, and `format` (`csv`, the default, or `json`). The headers `X-Total-Matching`, `X-Exported`, and `X-Export-Limit` say how much was left out, and the JSON has the same numbers. `raw_json` is not included |
-| `GET /api/incidents` | Matching events grouped into bursts per source. Takes the filters of `/api/events`, `rollup`, `limit`, and `offset`. `sort` is `priority`, `last_seen`, `hits`, `ports`, `targets`, or `duration`, with `dir` as above. To list one incident's events, pass its `group`, `first_ms`, and `last_ms` to `/api/events` as `group`, `since`, and `until` |
+| `GET /api/incidents` | Matching events grouped into bursts per source. Takes the filters of `/api/events`, `rollup`, `limit`, and `offset`. `sort` is `priority`, `last_seen`, `hits`, `ports`, `targets`, or `duration`, with `dir` as above. To list one incident's events, pass its `group`, `first_ms`, and `last_ms` to `/api/events` as `group`, `since`, and `until`. `trend=1` adds a `trend` object to each incident |
 | `GET /api/event?id=` | One event with its explanation, and its source's history and suppression rules |
 | `POST /api/ingest` | Heartbeat and events from a plugin ([format](../README.md#goosewatch-commander-plugin-contract-post-apiingest)). The reply's `validation` field lists problems in the payload |
 | `GET /api/feeds` | Registered plugins with their status, counts and `metadata`. `contract` is the plugin's checked descriptor, or `null` |
+| `GET /api/event/context?id=` | The same event in context: `related` (with `why`, `more_before`, `more_after`), `repeats`, `known`, `chain`, and `burst`. A part that could not be read is `null`. Status 501 without `goosewatch_context.py` |
+| `GET /api/briefs/<date>` | One archived PelicanBrief. Each GooseChain incident in it has a `link` with `event_id` and `state`: `exact`, `updated` (GooseChain changed it since), or `gone` |
 | `GET /api/attention` | Open HIGH/CRITICAL alerts grouped by device, with which tools agree and how the device compares with its normal (`range`, `source_tool`) |
 | `GET /api/scanners` | Top scanning devices and top probed ports |
 | `GET /api/suppressions` | List suppression rules |
