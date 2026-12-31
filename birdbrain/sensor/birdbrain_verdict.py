@@ -42,6 +42,7 @@ import dataclasses
 import json
 import os
 import sqlite3
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,27 @@ VERDICT_TO_CODE: dict[str, int] = {
     VERDICT_NOMINAL: 2,
     VERDICT_DRIFT: 3,
 }
+
+def _load_future_skew_ms() -> int:
+    """
+    Return honksec_common.clock_skew.FUTURE_SKEW_MS, the shared limit for how far
+    a timestamp may be in the future and still be trusted (the same 60 seconds
+    GooseWatch's Rattle core allows). Falls back to 60000 when the shared package
+    is not installed next to this module, so the check still applies.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    for root in (here, os.path.dirname(here), os.path.dirname(os.path.dirname(here))):
+        if os.path.isdir(os.path.join(root, "honksec_common")) and root not in sys.path:
+            sys.path.append(root)
+    try:
+        from honksec_common.clock_skew import FUTURE_SKEW_MS
+        return int(FUTURE_SKEW_MS)
+    except Exception:
+        return 60_000
+
+
+FUTURE_SKEW_MS = _load_future_skew_ms()
+
 
 # Maturity labels that can carry a frozen baseline. birdbrain.py and GooseWatch
 # store "ESTABLISHED" when they set baseline_frozen=1; "FROZEN" is also accepted.
@@ -267,9 +289,12 @@ def compute_verdict_record(
 
     if last_eval_ms > 0 and now_ms >= last_eval_ms:
         age_sec = int((now_ms - last_eval_ms) // 1000)
-    elif last_eval_ms > 0:
+    elif last_eval_ms > 0 and last_eval_ms - now_ms <= FUTURE_SKEW_MS:
+        # Slightly ahead of now: ordinary clock skew, treated as just evaluated.
         age_sec = 0
     else:
+        # Missing, or more than FUTURE_SKEW_MS in the future: the age is not
+        # known, so the verdict is stale and can never be used to quiet anything.
         age_sec = max_age_sec + 1
 
     stale = (last_eval_ms <= 0) or (age_sec > max_age_sec)
@@ -508,9 +533,12 @@ class VerdictStore:
         last_eval_ms = int(rec.get("last_evaluated_ms") or self.generated_ms or 0)
         if last_eval_ms > 0 and ts_now >= last_eval_ms:
             age_sec = int((ts_now - last_eval_ms) // 1000)
-        elif last_eval_ms > 0:
+        elif last_eval_ms > 0 and last_eval_ms - ts_now <= FUTURE_SKEW_MS:
+            # Slightly ahead of now: ordinary clock skew, treated as just evaluated.
             age_sec = 0
         else:
+            # Missing, or more than FUTURE_SKEW_MS in the future: the age is not
+            # known, so the verdict is stale and can never be used to quiet anything.
             age_sec = self.max_age_sec + 1
 
         stale = (last_eval_ms <= 0) or (age_sec > self.max_age_sec)

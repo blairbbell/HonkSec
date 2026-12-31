@@ -203,6 +203,20 @@ def _ctime_only_canary(raw_json: str) -> bool:
     return bool(same and prev.get("ctime") != curr.get("ctime"))
 
 
+def _severity_code(ev: dict) -> int:
+    """
+    Return the event severity as 0..4 (INFO..CRITICAL): the higher of the stored
+    risk label and the numeric risk code, so neither can hide a higher severity.
+    """
+    codes = {"INFO": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+    try:
+        numeric = int(ev.get("risk_code") or 0)
+    except (TypeError, ValueError):
+        numeric = 0
+    label = codes.get(str(ev.get("risk_label") or "").strip().upper(), 0)
+    return max(numeric, label)
+
+
 def risk_label_of(ev: dict) -> str:
     """Return the event severity label, falling back to the numeric risk code."""
     label = str(ev.get("risk_label") or "").upper()
@@ -320,13 +334,21 @@ def classify_perimeter_noise(ev: dict) -> str:
             # One-time v1.1.0 watch upgrade: known socket proxies' existing
             # docker.sock mounts became tracked; not a privilege escalation.
             return "socket-proxy-watch-upgrade"
-        if "host_drift" in code and label != "CRITICAL":
+        # Host drift is routine noise only below HIGH, the same rule GooseChain
+        # uses (risk_code < 3). This used to treat HIGH host drift as noise and
+        # only kept CRITICAL. The severity is the higher of the stored label and
+        # the numeric risk code, so a HIGH in either one keeps the event visible.
+        if "host_drift" in code and _severity_code(ev) < 3:
             return "routine-maintenance-drift"
-        if "ssh_auth_anomaly" in code and "failed=0" in msg:
+        # The next three checks match GooseChain's classify_noise_event():
+        # a successful login must be recorded (accepted=), the audit code must be
+        # the UniFi "network accessed" audit event, and the CrowdSec block-list
+        # update must be a UniFi "made changes" audit event.
+        if "ssh_auth_anomaly" in code and "accepted=" in msg and "failed=0" in msg:
             return "routine-admin-ssh-login"
-        if "network_accessed" in code or "network accessed" in title:
+        if code.startswith("unifi_audit_network_accessed") or "network accessed" in title:
             return "routine-unifi-client-audit"
-        if "crowdsec-block" in msg:
+        if code.startswith("unifi_audit_made_changes") and "crowdsec-block" in msg:
             return "crowdsec-bouncer-blocklist-update"
         return ""
     if tool == "gooseedge":
