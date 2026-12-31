@@ -28,6 +28,7 @@ Purpose:
   tool is the opt-in probe command. It is off by default and needs both
   "enabled": true in the policy and --active on the command line. The optional
   GooseWatch file is only written to disk, for another process to submit.
+  With --probe-results, passive runs mark exactly those connections as known.
 
 Exit status: 0 = checked (read the report's status and findings), 2 = bad
   policy, settings or input file, 3 = the verified core could not be used,
@@ -70,6 +71,10 @@ MAX_BASELINE_FLOWS = 5000
 MAX_BASELINE_BYTES = 4 * 1024 * 1024
 MAX_FINDINGS = 1000  # listed in a report; the counts always cover everything
 MAX_EVENTS = 500     # written to the GooseWatch file
+# How an exported flow of a test connection may differ from its record. Times are those of the
+# export, which follows the connection; the volume leaves room for repeated packets, not for data.
+TEST_FLOW_BEFORE_MS, TEST_FLOW_AFTER_MS = 60_000, 15 * 60_000
+TEST_FLOW_MAX_PACKETS, TEST_FLOW_MAX_BYTES = 20, 2000
 MAX_MESSAGE = 4000   # longest event text that GooseWatch shows well
 
 DEFAULT_SENSITIVE_PORTS = "22,23,135,139,445,2375,2376,3306,3389,5432,5900,5985,5986,6379,8080,8443"
@@ -97,6 +102,8 @@ PROBE_REPORTS = ("NONE", "EVENT", "SUMMARY")  # not at all, as its own event, in
 PLAN_COLUMNS = ("endpoints_mapped", "same_vlan", "deny_match", "allow_match", "default_deny", "policy_enabled",
                 "command_enabled", "dry_run", "honeypot", "target_listed", "source_matches", "limits_remaining",
                 "written")
+# Column order of goosefence-audit --known.
+KNOWN_COLUMNS = ("exact_connection", "in_time", "without_data")
 # Column order of goosefence-audit --result.
 RESULT_COLUMNS = ("endpoints_mapped", "same_vlan", "deny_match", "allow_match", "default_deny", "restricted_source",
                   "sensitive_port", "outcome", "probe_health", "target_health")
@@ -579,10 +586,12 @@ class FlowTable:
             if len(self.flows) >= self.max_flows:
                 self.dropped_records += 1
                 return
-            entry = self.flows[key] = {"records": 0, "bytes": 0, "packets": 0, "first_ms": ts_ms, "last_ms": ts_ms}
+            entry = self.flows[key] = {"records": 0, "bytes": 0, "packets": 0, "counted": True,
+                                       "first_ms": ts_ms, "last_ms": ts_ms}
         entry["records"] += 1
         entry["bytes"] += record["bytes"] or 0
         entry["packets"] += record["pkts"] or 0
+        entry["counted"] = entry["counted"] and None not in (record["bytes"], record["pkts"])
         entry["first_ms"] = min(entry["first_ms"], ts_ms)
         entry["last_ms"] = max(entry["last_ms"], ts_ms)
         self.first_ms = ts_ms if self.first_ms is None else min(self.first_ms, ts_ms)
@@ -780,6 +789,7 @@ class Matcher:
 # tuple of names for a code, which must come with a matching "<field>_name".
 FLOW_ANSWER = {"verdict": VERDICTS, "severity": SEVERITIES, "alert": bool, "deviates": bool, "learn": bool}
 PLAN_ANSWER = {"expected": EXPECTED, "decision": DECISIONS}
+KNOWN_ANSWER = {"known": bool}
 RESULT_ANSWER = {"expected": EXPECTED, "verdict": PROBE_VERDICTS, "severity": SEVERITIES, "report": PROBE_REPORTS}
 
 
@@ -840,17 +850,20 @@ def protocol_name(number: Optional[int]) -> Optional[str]:
     return None if number is None else PROTOCOL_NAMES.get(number, str(number))
 
 
-def build_findings(matcher: Matcher, keys: list[FlowKey], answers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def build_findings(matcher: Matcher, keys: list[FlowKey], answers: list[dict[str, Any]],
+                   known: dict[FlowKey, str]) -> list[dict[str, Any]]:
     """Merge alerting flows that differ only in the source port, most severe first. The
     verdict and severity are the core's and are part of the grouping key, so merging
-    cannot change them."""
+    cannot change them. Known test connections stay apart from real traffic and come last,
+    so that they cannot push it out of a full list."""
     groups: dict[tuple, dict[str, Any]] = {}
     for key, answer in zip(keys, answers):
         if not answer["alert"]:
             continue
         src, dst, proto, _sport, dport = key
         flow = matcher.flows[key]
-        group = (src, dst, proto, dport, answer["verdict"], answer["severity"], answer["deviates"])
+        group = (src, dst, proto, dport, answer["verdict"], answer["severity"], answer["deviates"],
+                 known.get(key))
         found = groups.get(group)
         if found is None:
             a, b = matcher.vlan(src), matcher.vlan(dst)
@@ -859,6 +872,7 @@ def build_findings(matcher: Matcher, keys: list[FlowKey], answers: list[dict[str
                 "severity": answer["severity"],
                 "severity_label": SEVERITIES[answer["severity"]],
                 "deviates_from_baseline": answer["deviates"],
+                "known_test": known.get(key),
                 "src": src, "src_vlan": a.name if a else None, "src_vlan_id": a.id if a else None,
                 "dst": dst, "dst_vlan": b.name if b else None, "dst_vlan_id": b.id if b else None,
                 "protocol": protocol_name(proto), "port": dport,
@@ -872,8 +886,8 @@ def build_findings(matcher: Matcher, keys: list[FlowKey], answers: list[dict[str
             found[name] += flow[name]
         found["first_ms"] = min(found["first_ms"], flow["first_ms"])
         found["last_ms"] = max(found["last_ms"], flow["last_ms"])
-    return sorted(groups.values(), key=lambda f: (-f["severity"], -f["last_ms"], str(f["src"]), str(f["dst"]),
-                                                  str(f["protocol"]), f["port"] or 0))
+    return sorted(groups.values(), key=lambda f: (f["known_test"] is not None, -f["severity"], -f["last_ms"],
+                                                  str(f["src"]), str(f["dst"]), str(f["protocol"]), f["port"] or 0))
 
 
 def _event(finding: dict[str, Any]) -> dict[str, Any]:
@@ -883,8 +897,11 @@ def _event(finding: dict[str, Any]) -> dict[str, Any]:
         service += f"/{finding['port']}"
     source = f"{finding['src'] or 'unknown'} ({finding['src_vlan'] or 'no declared VLAN'})"
     target = f"{finding['dst'] or 'unknown'} ({finding['dst_vlan'] or 'no declared VLAN'})"
-    identity = json.dumps([finding[k] for k in ("src", "dst", "protocol", "port", "verdict", "first_ms")])
+    known = finding["known_test"]
+    identity = json.dumps([finding[k] for k in ("src", "dst", "protocol", "port", "verdict", "first_ms")]
+                          + [known] * bool(known))
     rules = f" Rule: {', '.join(finding['rules'])}." if finding["rules"] else ""
+    test = f" This is GooseFence's own test connection {known}." if known else ""
     return {
         # The same flows give the same id, so submitting a file twice adds no events.
         "id": f"{TOOL_ID}:{hashlib.sha256(identity.encode()).hexdigest()[:24]}",
@@ -894,7 +911,7 @@ def _event(finding: dict[str, Any]) -> dict[str, Any]:
         "title": f"VLAN rule check: {finding['src_vlan'] or 'unknown'} to {finding['dst_vlan'] or 'unknown'},"
                  f" {service}",
         "message": f"{source} to {target}, {service}, {finding['records']} flow record(s)."
-                   f" {finding['meaning']}{rules} Alert only, nothing was blocked.",
+                   f" {finding['meaning']}{rules}{test} Alert only, nothing was blocked.",
         "src_ip": finding["src"] or "", "src_vlan": finding["src_vlan_id"] or 0,
         "src_network": finding["src_vlan"] or "",
         "dst_ip": finding["dst"] or "", "dst_vlan": finding["dst_vlan_id"] or 0,
@@ -902,14 +919,17 @@ def _event(finding: dict[str, Any]) -> dict[str, Any]:
         "proto": (finding["protocol"] or "").upper(),
         "risk_code": finding["severity"], "risk_label": finding["severity_label"],
         "flags_mask": 0,  # GooseWatch gives the bits meanings that do not apply here
-        "flags_csv": ",".join([finding["verdict"].lower()] + ["new_to_baseline"] * finding["deviates_from_baseline"]),
-        "actionable": 1, "known_noise": 0,
+        "flags_csv": ",".join([finding["verdict"].lower()] + ["new_to_baseline"] * finding["deviates_from_baseline"]
+                              + ["known_test"] * bool(known)),
+        "actionable": int(not known), "known_noise": int(bool(known)),
+        **({"noise_reason": f"goosefence test connection {known}"} if known else {}),
     }
 
 
 def ingest_payload(report: dict[str, Any]) -> dict[str, Any]:
     """The report as a POST /api/ingest body ("GooseWatch Commander Plugin Contract")."""
-    metadata = {k: report[k] for k in ("mode", "window", "exports", "flows", "verdicts", "findings_total")}
+    metadata = {k: report[k] for k in ("mode", "window", "exports", "flows", "verdicts", "findings_total",
+                                       "known_tests")}
     metadata["learning"] = report["learning"]["enabled"]
     metadata["baseline_frozen"] = report["learning"]["baseline_frozen"]
     metadata["events_omitted"] = max(0, report["findings_total"] - MAX_EVENTS)
@@ -936,8 +956,10 @@ def _payload(report: dict[str, Any], metadata: dict[str, Any], events: list[dict
 class Run:
     """Collects exports from one source and turns them into one report."""
 
-    def __init__(self, policy: Policy, settings: Settings, mode: str) -> None:
-        """mode is "listen" or "replay" and only labels the report."""
+    def __init__(self, policy: Policy, settings: Settings, mode: str, probe_results: Collection[str] = ()) -> None:
+        """mode is "listen" or "replay" and only labels the report. probe_results names the
+        files that say which test connections to recognize; they are read at the end."""
+        self.probe_results = probe_results
         self.policy, self.settings, self.mode = policy, settings, mode
         self.started = time.monotonic()
         self.decoder = netflow.Decoder()
@@ -985,8 +1007,44 @@ class Run:
                 out.append(f"{count} {text}")
         return out
 
-    def learn(self, matcher: Matcher, keys: list[FlowKey], answers: list[dict[str, Any]]) -> dict[str, Any]:
-        """Add the flows that the core released for learning, and write a new proposal.
+    def known_tests(self, problems: list[str]) -> dict[FlowKey, str]:
+        """The flows that are recorded test connections, with the probe's id. An unusable file
+        is a problem, and its connections are then reported like any other traffic."""
+        records: dict[FlowKey, list[tuple[str, int]]] = {}
+        for name in self.probe_results:
+            try:
+                results = load_results(Path(name), self.policy)["results"].values()
+            except GooseFenceError as exc:
+                problems.append(f"no test connection was recognized from a result file: {exc}")
+                continue
+            for r in results:
+                if r["src_port"] is not None:
+                    tcp = PROTOCOLS["tcp"]
+                    for key in ((r["src"], r["dst"], tcp, r["src_port"], r["port"]),
+                                (r["dst"], r["src"], tcp, r["port"], r["src_port"])):  # and the answers to it
+                        records.setdefault(key, []).append((r["id"], r["ts_ms"]))
+        found = [(key, probe_id, ts_ms) for key, tests in records.items() if key in self.table.flows
+                 for probe_id, ts_ms in tests]
+        if not found:
+            return {}
+        rows = []
+        for key, _probe_id, ts_ms in found:
+            flow = self.table.flows[key]
+            rows.append({
+                "exact_connection": True,  # looked up by both addresses and both ports
+                "in_time": ts_ms - TEST_FLOW_BEFORE_MS <= flow["first_ms"]
+                and flow["last_ms"] <= ts_ms + TEST_FLOW_AFTER_MS,
+                "without_data": flow["counted"] and 0 < flow["packets"] <= TEST_FLOW_MAX_PACKETS
+                and 0 < flow["bytes"] <= TEST_FLOW_MAX_BYTES,
+            })
+        answers = ask_core(rows, KNOWN_COLUMNS, KNOWN_ANSWER, self.settings.rattle_bin, self.settings.rattle_timeout,
+                           "--known")
+        return {key: probe_id for (key, probe_id, _ts_ms), answer in zip(found, answers) if answer["known"]}
+
+    def learn(self, matcher: Matcher, keys: list[FlowKey], answers: list[dict[str, Any]],
+              known: dict[FlowKey, str]) -> dict[str, Any]:
+        """Add the flows that the core released for learning, and write a new proposal. Test
+        connections are left out: the first real use of their path should still be noticed.
         The policy and the frozen baseline are not touched."""
         data_dir = self.settings.data_dir
         with data_lock(data_dir):
@@ -994,7 +1052,7 @@ class Run:
             before = len(learned.flows), learned.dropped
             for key, answer in zip(keys, answers):
                 name = matcher.baseline_key(key)
-                if answer["learn"] and name is not None:
+                if answer["learn"] and name is not None and key not in known:
                     learned.add(name, answer["verdict_name"], matcher.flows[key])
             write_json(data_dir / Baseline.LEARNED, learned.to_json("learned"))
             write_json(data_dir / Baseline.PROPOSED, learned.to_json("proposed"))
@@ -1011,12 +1069,13 @@ class Run:
         verdicts = dict.fromkeys(VERDICTS, 0)
         try:
             answers = score([matcher.flags(k) for k in keys], self.settings.rattle_bin, self.settings.rattle_timeout)
-            findings = build_findings(matcher, keys, answers)
+            known = self.known_tests(problems)
+            findings = build_findings(matcher, keys, answers, known)
             verdicts.update(Counter(a["verdict_name"] for a in answers))
             if verdicts["COULD_NOT_CHECK"]:
                 problems.append(f"{verdicts['COULD_NOT_CHECK']} flow(s) lack a field and could not be checked")
             if self.policy.learning:
-                learning.update(self.learn(matcher, keys, answers))
+                learning.update(self.learn(matcher, keys, answers, known))
                 if learning["dropped"]:
                     problems.append(f"{learning['dropped']} new flow(s) were not learned because the state is full")
         except ScorerError as exc:
@@ -1040,6 +1099,7 @@ class Run:
             "verdicts": verdicts,
             "learning": learning,
             "findings_total": len(findings),
+            "known_tests": sum(f["known_test"] is not None for f in findings),
             "findings": findings[:MAX_FINDINGS],
             "note": "Only traffic that the gateway exports is seen."
                     " No violation does not prove that a path is blocked.",
@@ -1170,7 +1230,8 @@ def send_probes(policy: Policy, settings: Settings, probes: list[Probe], command
     each one, with the switches, the source address and the limits as they are then."""
     section = policy.active
     assert section is not None
-    results = [{**describe_probe(p), "ts_ms": None, "decision": None, "outcome": "NOT_ATTEMPTED"} for p in probes]
+    results = [{**describe_probe(p), "src_port": None, "ts_ms": None, "decision": None, "outcome": "NOT_ATTEMPTED"}
+               for p in probes]
     started_ms, started = int(time.time() * 1000), time.monotonic()
     connections, stopped, status = 0, None, 0
 
@@ -1201,7 +1262,8 @@ def send_probes(policy: Policy, settings: Settings, probes: list[Probe], command
             connections += 1
             # Set together, and before connecting: an interrupted connection is on record as ERROR.
             result.update(ts_ms=int(time.time() * 1000), decision="SEND", outcome="ERROR")
-            result["outcome"] = active.connect_once(probe.src, probe.dst, probe.port, section.timeout_seconds)
+            result["outcome"], result["src_port"] = active.connect_once(probe.src, probe.dst, probe.port,
+                                                                        section.timeout_seconds)
     except KeyboardInterrupt:
         stopped = "interrupted"
     except ScorerError as exc:
@@ -1231,7 +1293,7 @@ def load_results(path: Path, policy: Policy) -> dict[str, Any]:
     found: dict[str, dict[str, Any]] = {}
     for i, item in enumerate(_list(raw["results"], f"{what}: results", MAX_PROBES, low=0)):
         where = f"{what}: results[{i}]"
-        _fields(item, where, "id src_vlan src dst_vlan dst port ts_ms decision outcome")
+        _fields(item, where, "id src_vlan src src_port dst_vlan dst port ts_ms decision outcome")
         probe = listed.get(item["id"]) if isinstance(item["id"], str) else None
         if probe is None or describe_probe(probe) != {k: item[k] for k in describe_probe(probe)}:
             raise GooseFenceError(f"{where} is not a probe of this policy")
@@ -1245,6 +1307,10 @@ def load_results(path: Path, policy: Policy) -> dict[str, Any]:
             raise GooseFenceError(f"{where} contradicts itself")
         if attempted:
             _number(item["ts_ms"], f"{where}.ts_ms", 0, 2**53)
+        if item["src_port"] is not None:
+            _number(item["src_port"], f"{where}.src_port", 1, 65535)
+        if (item["src_port"] is not None) != attempted and item["outcome"] != "ERROR":
+            raise GooseFenceError(f"{where}.src_port does not fit the outcome")
         found[probe.id] = item
     raw["results"] = found
     return raw
@@ -1466,6 +1532,9 @@ def build_parser() -> argparse.ArgumentParser:
     listen.add_argument("--capture", metavar="FILE", help="also save the exports to a new file for a later replay")
     replay = commands.add_parser("replay", help="check the exports in a capture file")
     replay.add_argument("file")
+    for command in (listen, replay):
+        command.add_argument("--probe-results", metavar="FILE", action="append", default=[],
+                             help="mark the test connections recorded in this probe result file as known (repeatable)")
     freeze_command = commands.add_parser("freeze", help="put a reviewed baseline proposal into effect")
     freeze_command.add_argument("--proposal", metavar="FILE",
                                 help=f"the reviewed file (default: {Baseline.PROPOSED} in the data folder)")
@@ -1488,7 +1557,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run_check(args: argparse.Namespace, policy: Policy, settings: Settings) -> int:
     """The listen and replay commands."""
-    run = Run(policy, settings, args.command)
+    run = Run(policy, settings, args.command, args.probe_results)
     try:
         if args.command == "replay":
             run.collect(netflow.read_capture(args.file, run.source_stats))

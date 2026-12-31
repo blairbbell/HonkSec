@@ -268,8 +268,8 @@ an ordinary user: no special rights are needed.
 ### Collect and evaluate
 
 A run writes `probe-results.json` in the data folder, or the `--results` file,
-readable by its owner only. It holds the VLAN, source address, target address,
-port, time and outcome of each probe. Fetch the files from the collecting side
+readable by its owner only. It holds the VLANs, both addresses, the source and
+target port, the time and the outcome of each probe. Fetch the files from the collecting side
 and evaluate them there with the same policy:
 
 ```sh
@@ -337,10 +337,41 @@ have sent it. If your firewall rejects instead of dropping, such a path stays at
   connection.
 - Binding to a source address does not choose the route. On a machine with
   several networks, the packets may bypass the gateway.
-- **Other tools will notice the probes.** GooseFence itself, when it listens, and
-  other HonkSec tools can report them as traffic or probing between VLANs. No
-  suppression is added for this. Compare such an alert with the source address,
-  target, port and time in the result file.
+- **Other tools will notice the probes** and can report them as probing between
+  VLANs. See the next section.
+
+### Recognize the probes in other results
+
+`listen` and `replay` can mark GooseFence's own test connections as known:
+
+```sh
+python3 goosefence/sensor/goosefence.py listen --minutes 30 --probe-results guest.json
+```
+
+The option can be repeated, and the files are read at the end of the run. A flow
+is a known test only if **all** of this is true:
+
+- protocol, both addresses and **both ports** are exactly those of one recorded
+  connection, or of the answers to it, and the policy lists that probe,
+- it was exported between 1 minute before and 15 minutes after the recorded time,
+- it had at most 20 packets and 2,000 bytes, so it carried no data worth
+  mentioning. A flow without these counters is not recognized.
+
+The verified core combines the three. A known test keeps its verdict and
+severity, but the finding names the probe in `known_test` and its GooseWatch event
+has `known_noise` set. It is never learned for a baseline. **All other traffic
+still alerts**, also between the same two machines at the same time. If a result
+file is missing or damaged, nothing is recognized from it and `problems` says so.
+
+A probe machine writes its own records. If somebody takes it over, false records
+could mark small flows from it to its listed targets as known, but nothing else.
+
+Other tools do not read these files yet. The result file is the format for it:
+`version` is 1, `kind` is `probe_results`, and each entry of `results` that has a
+`src_port` is one connection, with `src`, `src_port`, `dst`, `port`, `ts_ms` (time
+in milliseconds since 1970), `src_vlan` and `dst_vlan`. A tool should match all
+of them and never just the VLANs or the addresses. Until then, compare an alert
+with the file by hand.
 
 ## Captures
 
@@ -381,8 +412,7 @@ The tests use synthetic data only and run in FlightSchool. That sandbox has no
 Rattle toolchain, so a test-only Python copy of the decision table stands in for
 the core. No test contacts a host: the test connections use mocked sockets and a
 fake clock. To compare the compiled binary with the copy on all 32,768 flow rows
-and on all 12,288 rows each for sending a probe and for judging its result, and
-to run the other tests with it:
+and on all rows of the other modes, and to run the other tests with it:
 
 ```sh
 export GOOSEFENCE_RATTLE_BIN=/path/to/goosefence-audit

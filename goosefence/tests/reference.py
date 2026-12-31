@@ -27,6 +27,7 @@ PLAN = ("endpoints_mapped", "same_vlan", "deny_match", "allow_match", "default_d
         "command_enabled", "dry_run", "honeypot", "target_listed", "source_matches", "limits_remaining", "written")
 RESULT = ("endpoints_mapped", "same_vlan", "deny_match", "allow_match", "default_deny", "restricted_source",
           "sensitive_port", "outcome", "probe_health", "target_health")
+KNOWN = ("exact_connection", "in_time", "without_data")
 EXPECTED = ("NONE", "REACHABLE", "BLOCKED")
 DECISIONS = ("NOT_ENABLED", "SEND", "WOULD_SEND", "HONEYPOT", "NOT_LISTED", "WRONG_SOURCE", "NO_EXPECTATION",
              "CONTRADICTION", "LIMIT_REACHED")
@@ -101,10 +102,16 @@ def result(**f: int) -> dict:
             "report": (2, 0, 1, 1)[verdict], "report_name": ("SUMMARY", "NONE", "EVENT", "EVENT")[verdict]}
 
 
+def known(**f: int) -> dict:
+    """The expected answer of --known for one combination."""
+    return {"known": all(f.values())}
+
+
 MODES = {  # argument -> (columns, largest value of each, function)
     None: (FLAGS, (1,) * len(FLAGS), decide),
     "--plan": (PLAN, (1,) * 12 + (2,), plan),
     "--result": (RESULT, (1,) * 7 + (5, 3, 3), result),
+    "--known": (KNOWN, (1,) * 3, known),
 }
 
 

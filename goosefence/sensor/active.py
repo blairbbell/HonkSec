@@ -18,6 +18,7 @@ from __future__ import annotations
 import errno
 import ipaddress
 import socket
+from typing import Optional
 
 
 def _tcp_socket(address: str) -> socket.socket:
@@ -36,20 +37,24 @@ def can_bind(source: str) -> bool:
         return False
 
 
-def connect_once(source: str, target: str, port: int, timeout: float) -> str:
-    """Open one TCP connection from source, close it, and name the outcome.
+def connect_once(source: str, target: str, port: int, timeout: float) -> tuple[str, Optional[int]]:
+    """Open one TCP connection from source, close it, and name the outcome. Also returns the
+    source port that the operating system chose: it makes the connection recognizable.
 
     The operating system may repeat the opening packet within the timeout, as it does for
     every connection. ERROR stands for local trouble that says nothing about the path."""
+    source_port = None
     try:
         with _tcp_socket(target) as sock:
             sock.settimeout(timeout)
             sock.bind((source, 0))
+            source_port = sock.getsockname()[1]
             sock.connect((target, port))
-        return "CONNECTED"
+        return "CONNECTED", source_port
     except TimeoutError:
-        return "TIMED_OUT"
+        return "TIMED_OUT", source_port
     except ConnectionRefusedError:
-        return "REFUSED"
+        return "REFUSED", source_port
     except OSError as exc:
-        return "UNREACHABLE" if exc.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH) else "ERROR"
+        unreachable = exc.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH)
+        return "UNREACHABLE" if unreachable else "ERROR", source_port

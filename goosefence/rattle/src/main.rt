@@ -29,6 +29,10 @@
 //!      8: outcome 0..5        9: probe health 0..3  10: target health 0..3
 //!     {"key":...,"expected":0..2,"expected_name":...,"verdict":0..3,
 //!      "verdict_name":...,"severity":0..4,"report":0..2,"report_name":...}
+//!   With --known it reads whether an observed flow is a recorded test
+//!   connection: a key and 3 flags:
+//!      1: exact_connection    2: in_time             3: without_data
+//!     {"key":...,"known":bool}
 //!   This program opens no connection in any mode.
 //!   Unlike older HonkSec wrappers, a malformed row is an error and not
 //!   skipped: a skipped row would be a flow that nobody checked. The program
@@ -45,6 +49,7 @@ const VERSION: &str = "1.1.0";
 const FLOW_COLUMNS: [u8; 15] = [1; 15];
 const PLAN_COLUMNS: [u8; 13] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2];
 const RESULT_COLUMNS: [u8; 10] = [1, 1, 1, 1, 1, 1, 1, 5, 3, 3];
+const KNOWN_COLUMNS: [u8; 3] = [1; 3];
 
 /// What the rows on stdin describe.
 #[derive(Clone, Copy, PartialEq)]
@@ -52,6 +57,7 @@ enum Mode {
     Flow,
     Plan,
     Result,
+    Known,
 }
 
 /// Escape a string for use inside a JSON string literal.
@@ -169,6 +175,12 @@ fn probe_result(key: &str, c: &[u8]) -> String {
     )
 }
 
+/// Decide whether an observed flow is a recorded test connection (--known).
+fn known_result(key: &str, c: &[u8]) -> String {
+    let known = goosefence_audit_core::is_known_test(c[0] == 1, c[1] == 1, c[2] == 1);
+    format!("{{\"key\":\"{}\",\"known\":{}}}", key, known)
+}
+
 /// Report an unusable input line and stop with a nonzero exit status.
 fn refuse(line_no: usize, why: &str) -> ! {
     eprintln!("goosefence-audit: line {}: {}", line_no, why);
@@ -184,7 +196,7 @@ fn main() {
             process::exit(0);
         }
         if arg == "--help" || arg == "-h" {
-            println!("goosefence-audit {}: formally verified inter-VLAN flow verdicts (TSV on stdin; --plan, --result)", VERSION);
+            println!("goosefence-audit {}: formally verified inter-VLAN flow verdicts (TSV on stdin; --plan, --result, --known)", VERSION);
             process::exit(0);
         }
         if mode == Mode::Flow && arg == "--plan" {
@@ -195,6 +207,10 @@ fn main() {
             mode = Mode::Result;
             continue;
         }
+        if mode == Mode::Flow && arg == "--known" {
+            mode = Mode::Known;
+            continue;
+        }
         eprintln!("goosefence-audit: unknown argument");
         process::exit(2);
     }
@@ -203,6 +219,7 @@ fn main() {
         Mode::Flow => &FLOW_COLUMNS,
         Mode::Plan => &PLAN_COLUMNS,
         Mode::Result => &RESULT_COLUMNS,
+        Mode::Known => &KNOWN_COLUMNS,
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -239,6 +256,7 @@ fn main() {
             Mode::Flow => flow_result(&key, &codes),
             Mode::Plan => plan_result(&key, &codes),
             Mode::Result => probe_result(&key, &codes),
+            Mode::Known => known_result(&key, &codes),
         };
         let written = writeln!(out, "{}", answer);
         if written.is_err() {

@@ -11,7 +11,7 @@ Purpose:
      `bazel build //:goosefence-audit`.
   2. Safety properties of the decision table over all 32,768 flag combinations.
   3. If GOOSEFENCE_RATTLE_BIN names the compiled binary: all combinations are
-     compared with it, for flows and for test connections (--plan, --result),
+     compared with it, for flows and for test connections (the other modes),
      and bad rows must be refused. FlightSchool has no Rattle
      toolchain, so there this part is skipped.
 Run:
@@ -52,6 +52,7 @@ EXACT = {
     "probe_verdict": "expected outcome probe_health target_health",
     "probe_severity": "verdict restricted_source sensitive_port",
     "probe_report": "verdict",
+    "is_known_test": "exact_connection in_time without_data",
 }
 
 
@@ -191,14 +192,15 @@ class ProbeTables(unittest.TestCase):
 
     @unittest.skipUnless(BINARY, "GOOSEFENCE_RATTLE_BIN is not set")
     def test_compiled_binary_matches_every_combination(self):
-        for mode, rows in (("--plan", self.PLANS), ("--result", self.RESULTS)):
+        for mode, rows, count in (("--plan", self.PLANS, 12288), ("--result", self.RESULTS, 12288),
+                                  ("--known", every(*ref.MODES["--known"][:2]), 8)):
             with self.subTest(mode=mode):
                 text = "".join("\t".join([f"k{i}", *map(str, f.values())]) + "\n" for i, f in enumerate(rows))
                 proc = subprocess.run([BINARY, mode], input=text, capture_output=True, text=True, timeout=60)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual([json.loads(line) for line in proc.stdout.splitlines()],
                                  [{"key": f"k{i}", **ref.MODES[mode][2](**f)} for i, f in enumerate(rows)])
-                self.assertEqual(len(rows), 12288)
+                self.assertEqual(len(rows), count)
 
     @unittest.skipUnless(BINARY, "GOOSEFENCE_RATTLE_BIN is not set")
     def test_compiled_binary_refuses_bad_rows(self):

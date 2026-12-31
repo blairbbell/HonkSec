@@ -428,3 +428,13 @@ pub fn probe_report(verdict: u8) -> u8
         REPORT_SUMMARY
     }
 }
+
+/// Whether an observed flow is one of GooseFence's own test connections. All
+/// three are needed: both addresses and both ports are those of one recorded
+/// connection, it was seen at that time, and it is too small to have carried
+/// anything. A flow that only resembles a test is not one.
+pub fn is_known_test(exact_connection: bool, in_time: bool, without_data: bool) -> bool
+    ensures { result ≡ specs.is_known_test exact_connection in_time without_data }
+{
+    exact_connection && in_time && without_data
+}

@@ -21,6 +21,7 @@ from unittest import mock
 from harness import TS, SensorTest, gf
 
 PROBE, TARGET = "192.168.20.250", "192.168.30.10"
+SPORT = 40001  # the source port of every fake connection
 
 
 class FakeTime:
@@ -79,6 +80,10 @@ class FakeNet:
                 if address[0] not in net.local:
                     raise OSError(errno.EADDRNOTAVAIL, "not here")
                 self.source = address
+
+            def getsockname(self):
+                """The port that the system would choose."""
+                return self.source[0], SPORT
 
             def connect(self, address):
                 """Record the connection and play its outcome."""
@@ -175,8 +180,8 @@ class Sending(ProbeTest):
         _status, _err, data = self.probe("--active")
         self.assertEqual(self.net.log, [(1000.0, PROBE, 0, TARGET, 22, 2)])
         self.assertEqual(data["results"], [{
-            "id": "guest-ssh-blocked", "src_vlan": "guest", "src": PROBE, "dst_vlan": "servers", "dst": TARGET,
-            "port": 22, "ts_ms": TS + 1000_000, "decision": "SEND", "outcome": "CONNECTED"}])
+            "id": "guest-ssh-blocked", "src_vlan": "guest", "src": PROBE, "src_port": SPORT, "dst_vlan": "servers",
+            "dst": TARGET, "port": 22, "ts_ms": TS + 1000_000, "decision": "SEND", "outcome": "CONNECTED"}])
         self.assertEqual(self.net.closed, self.net.created, "every socket is closed")
 
     def test_outcomes_without_retries(self):
@@ -318,6 +323,7 @@ class Evaluating(ProbeTest):
         item = next(x for x in self.section["probes"] if x["src_vlan"] == vlan)
         attempted = outcome != "NOT_ATTEMPTED"
         entry = {**{k: v for k, v in item.items() if k != "expect"}, "ts_ms": self.NOW if attempted else None,
+                 "src_port": SPORT if attempted else None,
                  "decision": "SEND" if attempted else "WRONG_SOURCE", "outcome": outcome}
         return {"version": 1, "kind": "probe_results", "policy_sha256": gf.parse_policy(self.policy).digest,
                 "vlan": vlan, "started_ms": self.NOW, "ended_ms": self.NOW, "stopped": None, "results": [entry],
@@ -401,9 +407,10 @@ class Evaluating(ProbeTest):
 
     def test_one_summary_for_everything_untested(self):
         self.list_ports(*range(1, 7))
-        entries = [{**item, "ts_ms": self.NOW, "decision": "SEND", "outcome": outcome} for item, outcome in zip(
-            self.section["probes"], ("CONNECTED", "TIMED_OUT", "REFUSED", "UNREACHABLE", "ERROR"))]
-        entries.append({**self.section["probes"][5], "ts_ms": None, "decision": "LIMIT_REACHED",
+        outcomes = ("CONNECTED", "TIMED_OUT", "REFUSED", "UNREACHABLE", "ERROR")
+        entries = [{**item, "src_port": SPORT, "ts_ms": self.NOW, "decision": "SEND", "outcome": outcome}
+                   for item, outcome in zip(self.section["probes"], outcomes)]
+        entries.append({**self.section["probes"][5], "src_port": None, "ts_ms": None, "decision": "LIMIT_REACHED",
                         "outcome": "NOT_ATTEMPTED"})
         report, events = self.events({**self.result("CONNECTED"), "results": entries})
         self.assertEqual((report["findings_total"], report["untested_total"]), (1, 5))
@@ -466,6 +473,10 @@ class Evaluating(ProbeTest):
             "unknown outcome": {**good, "results": [{**entry, "outcome": "OPEN"}]},
             "result that was never sent": {**good, "results": [{**entry, "decision": "CONTRADICTION"}]},
             "no time": {**good, "results": [{**entry, "ts_ms": None}]},
+            "no source port": {**good, "results": [{**entry, "src_port": None}]},
+            "bad source port": {**good, "results": [{**entry, "src_port": 0}]},
+            "source port without a connection": {**good, "results": [
+                {**entry, "ts_ms": None, "decision": None, "outcome": "NOT_ATTEMPTED"}]},
             "unknown field": {**good, "results": [{**entry, "banner": "x"}]},
         }.items():
             with self.subTest(name):

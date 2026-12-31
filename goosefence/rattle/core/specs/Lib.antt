@@ -147,3 +147,8 @@ probe_severity verdict restricted_source sensitive_port =
 abbrev pub probe_report : ℕ → ℕ
 probe_report verdict =
   cond (eqb verdict 1) 0 (cond (eqb verdict 2 || eqb verdict 3) 1 2)
+
+-- A flow is a known test only with every piece of evidence.
+abbrev pub is_known_test : Bool → Bool → Bool → Bool
+is_known_test exact_connection in_time without_data =
+  exact_connection && (in_time && without_data)
